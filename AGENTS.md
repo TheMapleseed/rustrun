@@ -5,6 +5,10 @@
 - Always preserve existing indentation style in each file, and validate it with
   `make clang-format`.
 - Do not add inline comments explaining the change they belong to.
+- Rust conversion code uses edition **2024**, `cargo fmt`, and `cargo clippy`.
+  First-party crates use `#![forbid(unsafe_code)]` — no handwritten `unsafe`
+  or FFI into crun C. See [RUST_CODING.md](RUST_CODING.md) and
+  [RUST_CONVERSION.md](RUST_CONVERSION.md).
 
 ## Git Commit Rules
 

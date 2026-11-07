@@ -1,0 +1,244 @@
+//! OCI namespace name → clone/unshare flags (C `libcrun_find_namespace`).
+
+/// Raw `CLONE_NEW*` values (Linux `<sched.h>` / `linux/sched.h`).
+pub mod clone_flags {
+    pub const NEWNS: u64 = 0x0002_0000;
+    pub const NEWCGROUP: u64 = 0x0200_0000;
+    pub const NEWUTS: u64 = 0x0400_0000;
+    pub const NEWIPC: u64 = 0x0800_0000;
+    pub const NEWUSER: u64 = 0x1000_0000;
+    pub const NEWPID: u64 = 0x2000_0000;
+    pub const NEWNET: u64 = 0x4000_0000;
+    pub const NEWTIME: u64 = 0x0000_0080;
+}
+
+#[derive(Debug)]
+pub enum NamespaceError {
+    Unknown(String),
+    Io(String),
+    Message(String),
+}
+
+impl std::fmt::Display for NamespaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NamespaceError::Unknown(n) => write!(f, "unknown namespace type `{n}`"),
+            NamespaceError::Io(e) => write!(f, "{e}"),
+            NamespaceError::Message(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for NamespaceError {}
+
+/// Map OCI `linux.namespaces[].type` to CLONE_NEW* bits.
+pub fn find_namespace(name: &str) -> Result<u64, NamespaceError> {
+    match name {
+        "mount" => Ok(clone_flags::NEWNS),
+        "network" => Ok(clone_flags::NEWNET),
+        "ipc" => Ok(clone_flags::NEWIPC),
+        "pid" => Ok(clone_flags::NEWPID),
+        "uts" => Ok(clone_flags::NEWUTS),
+        "user" => Ok(clone_flags::NEWUSER),
+        "cgroup" => Ok(clone_flags::NEWCGROUP),
+        "time" => Ok(clone_flags::NEWTIME),
+        other => Err(NamespaceError::Unknown(other.to_string())),
+    }
+}
+
+/// One OCI namespace entry after validation.
+#[derive(Debug, Clone)]
+pub struct NamespaceSpec {
+    pub type_name: String,
+    pub flags: u64,
+    /// Join an existing ns via path (`/proc/.../ns/...`); `None` → create new.
+    pub path: Option<String>,
+}
+
+/// Parse OCI linux.namespaces into a plan (new vs join).
+pub fn plan_namespaces(
+    entries: &[crun_oci_spec::LinuxNamespace],
+) -> Result<(u64, Vec<NamespaceSpec>), NamespaceError> {
+    let mut flags = 0_u64;
+    let mut specs = Vec::new();
+    for ns in entries {
+        let Some(ref type_name) = ns.r#type else {
+            continue;
+        };
+        let f = find_namespace(type_name)?;
+        let path = ns.path.clone().filter(|p| !p.is_empty());
+        if path.is_none() {
+            flags |= f;
+        }
+        specs.push(NamespaceSpec {
+            type_name: type_name.clone(),
+            flags: f,
+            path,
+        });
+    }
+    Ok((flags, specs))
+}
+
+/// Enter namespaces that have an explicit path (`setns`).
+#[cfg(target_os = "linux")]
+pub fn enter_namespace_paths(specs: &[NamespaceSpec]) -> Result<(), NamespaceError> {
+    use std::fs::File;
+    use std::os::fd::AsFd;
+
+    use libcrun_sys::rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
+
+    for ns in specs {
+        let Some(ref path) = ns.path else {
+            continue;
+        };
+        let file = File::open(path)
+            .map_err(|e| NamespaceError::Message(format!("open namespace `{path}`: {e}")))?;
+        let kind = match ns.type_name.as_str() {
+            "mount" => LinkNameSpaceType::Mount,
+            "network" => LinkNameSpaceType::Network,
+            "ipc" => LinkNameSpaceType::InterProcessCommunication,
+            "pid" => LinkNameSpaceType::ProcessID,
+            "uts" => LinkNameSpaceType::HostNameAndNISDomainName,
+            "user" => LinkNameSpaceType::User,
+            "cgroup" => LinkNameSpaceType::ControlGroup,
+            "time" => LinkNameSpaceType::Time,
+            other => return Err(NamespaceError::Unknown(other.to_string())),
+        };
+        move_into_link_name_space(file.as_fd(), Some(kind))
+            .map_err(|e| NamespaceError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn enter_namespace_paths(_specs: &[NamespaceSpec]) -> Result<(), NamespaceError> {
+    Err(NamespaceError::Message(
+        "namespace enter requires Linux".into(),
+    ))
+}
+
+/// `setns` into the namespaces of an existing process (`/proc/<pid>/ns/*`).
+#[cfg(target_os = "linux")]
+pub fn join_process_namespaces(pid: i32) -> Result<(), NamespaceError> {
+    /// Pair is `(OCI type name, /proc/<pid>/ns/FILE)`. Order matches C
+    /// `libcrun_join_process`: user first when present, then the rest.
+    const JOIN_NS_TYPES: &[(&str, &str)] = &[
+        ("user", "user"),
+        ("cgroup", "cgroup"),
+        ("ipc", "ipc"),
+        ("uts", "uts"),
+        ("network", "net"),
+        ("pid", "pid"),
+        ("mount", "mnt"),
+        ("time", "time"),
+    ];
+    let mut specs = Vec::new();
+    for (type_name, ns_file) in JOIN_NS_TYPES {
+        let path = format!("/proc/{pid}/ns/{ns_file}");
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        let flags = find_namespace(type_name)?;
+        specs.push(NamespaceSpec {
+            type_name: (*type_name).to_string(),
+            flags,
+            path: Some(path),
+        });
+    }
+    if specs.is_empty() {
+        return Err(NamespaceError::Message(format!(
+            "no namespaces found for pid {pid}"
+        )));
+    }
+    enter_namespace_paths(&specs)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn join_process_namespaces(_pid: i32) -> Result<(), NamespaceError> {
+    Err(NamespaceError::Message(
+        "join namespaces requires Linux".into(),
+    ))
+}
+
+/// `unshare` the given CLONE_NEW* bits (Linux only).
+#[cfg(target_os = "linux")]
+pub fn unshare_namespaces(flags: u64) -> Result<(), NamespaceError> {
+    use libcrun_sys::rustix::thread::UnshareFlags;
+
+    let u = UnshareFlags::from_bits_truncate(flags as u32);
+    libcrun_sys::unshare(u).map_err(|e| NamespaceError::Io(e.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn unshare_namespaces(_flags: u64) -> Result<(), NamespaceError> {
+    Err(NamespaceError::Message("unshare requires Linux".into()))
+}
+
+/// Unshare `CLONE_NEWCGROUP` when requested (C `libcrun_container_enter_cgroup_ns`).
+///
+/// `EINVAL` is ignored (older kernels / nested cases), matching C.
+#[cfg(target_os = "linux")]
+pub fn enter_cgroup_ns(want: bool) -> Result<(), NamespaceError> {
+    use libcrun_sys::rustix::io::Errno;
+    use libcrun_sys::rustix::thread::UnshareFlags;
+
+    if !want {
+        return Ok(());
+    }
+    let u = UnshareFlags::from_bits_truncate(clone_flags::NEWCGROUP as u32);
+    match libcrun_sys::unshare(u) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::INVAL => Ok(()),
+        Err(e) => Err(NamespaceError::Io(e.to_string())),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn enter_cgroup_ns(_want: bool) -> Result<(), NamespaceError> {
+    Ok(())
+}
+
+/// Whether a delayed pid-namespace fork is needed (join existing pidns after
+/// mounts so `/proc` from the host stays usable during setup).
+///
+/// Full sync-socket protocol still open; this is the detection half of
+/// C `libcrun_container_delayed_pidns_fork`.
+pub fn should_delay_pidns(specs: &[NamespaceSpec]) -> bool {
+    let joining_pid = specs
+        .iter()
+        .any(|s| s.type_name == "pid" && s.path.is_some());
+    let creating_mnt = specs
+        .iter()
+        .any(|s| s.type_name == "mount" && s.path.is_none());
+    joining_pid && creating_mnt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_common_namespaces() {
+        assert_eq!(find_namespace("pid").unwrap(), clone_flags::NEWPID);
+        assert_eq!(find_namespace("mount").unwrap(), clone_flags::NEWNS);
+        assert!(find_namespace("nope").is_err());
+    }
+
+    #[test]
+    fn plan_skips_joined_from_unshare_bits() {
+        let entries = vec![
+            crun_oci_spec::LinuxNamespace {
+                r#type: Some("pid".into()),
+                path: None,
+            },
+            crun_oci_spec::LinuxNamespace {
+                r#type: Some("network".into()),
+                path: Some("/proc/1/ns/net".into()),
+            },
+        ];
+        let (flags, specs) = plan_namespaces(&entries).unwrap();
+        assert_eq!(flags, clone_flags::NEWPID);
+        assert_eq!(specs.len(), 2);
+        assert!(specs[1].path.is_some());
+    }
+}

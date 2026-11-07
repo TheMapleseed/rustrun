@@ -484,6 +484,13 @@ AC_SUBST([SANITIZER_LDFLAGS])
 
 AC_SEARCH_LIBS([argp_parse], [argp], [], [AC_MSG_ERROR([*** argp functions not found - install libargp or argp_standalone])])
 
+dnl Rust conversion is Cargo-only (`cargo build -p crun`). The Automake
+dnl product remains the C binary until the Rust binary replaces it. There is
+dnl no hybrid libcrun_rs.a link.
+AC_PATH_PROG([CARGO], [cargo])
+AC_PATH_PROG([RUSTC], [rustc])
+AM_CONDITIONAL([ENABLE_RUST], [false])
+
 AM_CONDITIONAL([PYTHON_BINDINGS], [test "x$with_python_bindings" = "xyes"])
 AM_CONDITIONAL([LUA_BINDINGS], [test "x$with_lua_bindings" = "xyes"])
 AM_CONDITIONAL([CRIU_SUPPORT], [test "x$have_criu" = "xyes"])

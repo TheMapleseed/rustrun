@@ -15,6 +15,23 @@ crun conforms to the OCI Container Runtime specifications
 
 The user documentation is available [here](crun.1.md).
 
+## Rust conversion (in progress)
+
+The product is being converted to a **pure Rust** `crun` binary (edition
+2024, no `unsafe` in first-party crates). See
+[RUST_CONVERSION.md](RUST_CONVERSION.md) and
+[RUST_CONVERSION_TODO.md](RUST_CONVERSION_TODO.md).
+
+The Automake/`src/` C tree remains the installed runtime until the Rust
+binary reaches parity. Rust work is Cargo-only:
+
+```console
+$ cargo test --workspace
+$ cargo build -p crun          # crates/crun → crun-rs
+```
+
+The existing C/Python test suites are unchanged and remain the parity bar.
+
 ## Releases
 
 Official releases of crun are available on the

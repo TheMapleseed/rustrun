@@ -1,0 +1,35 @@
+[package]
+name = "libcrun"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "libcrun Rust library API for the crun binary"
+
+[lints]
+workspace = true
+
+[lib]
+name = "crun_rs"
+crate-type = ["rlib"]
+
+[features]
+default = []
+seccomp = ["crun-seccomp/native"]
+systemd = ["crun-cgroup/systemd"]
+criu = []
+wasm = []
+
+[dependencies]
+crun-cgroup = { path = "../cgroup" }
+crun-criu = { path = "../criu" }
+crun-handlers = { path = "../handlers" }
+crun-linux = { path = "../linux" }
+crun-oci-spec = { path = "../oci-spec" }
+crun-seccomp = { path = "../seccomp" }
+crun-status = { path = "../status" }
+crun-utils = { path = "../utils" }
+libcrun-sys = { path = "../libcrun-sys" }
+serde_json = "1"

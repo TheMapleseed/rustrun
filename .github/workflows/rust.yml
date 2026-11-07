@@ -1,0 +1,68 @@
+name: Rust
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "**"
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    name: cargo ${{ matrix.cmd }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cmd: fmt
+            run: cargo fmt --all -- --check
+          - cmd: clippy
+            run: cargo clippy --workspace --all-targets -- -D warnings
+          - cmd: test
+            run: cargo test --workspace
+          - cmd: forbid-unsafe
+            run: |
+              if rg -n --glob '*.rs' -g '!**/target/**' '\bunsafe\b' crates | rg -v 'forbid\(unsafe_code\)|No `unsafe`|no `unsafe`|without unsafe'; then
+                echo "Found unsafe usage in crates/" >&2
+                exit 1
+              fi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: install ripgrep
+        if: matrix.cmd == 'forbid-unsafe'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: ${{ matrix.cmd }}
+        run: ${{ matrix.run }}
+
+  crun-rs:
+    name: build crun-rs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: install rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: build product CLI
+        run: cargo build -p crun --release

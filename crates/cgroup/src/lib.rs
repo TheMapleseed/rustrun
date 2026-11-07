@@ -1,0 +1,27 @@
+//! Cgroup management (Milestone 2+).
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+mod destroy;
+mod enter;
+mod freezer;
+mod mode;
+mod move_pid;
+mod pids;
+mod resources;
+mod systemd;
+
+pub use destroy::destroy_cgroup_path;
+pub use enter::{
+    enable_controllers, enter_cgroup, enter_cgroup_ex, enter_cgroup_optional,
+    enter_cgroup_optional_ex, make_cgroup_path, precreate_cgroup,
+};
+pub use freezer::{is_frozen, pause, pause_unpause, unpause};
+pub use mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode, detect_cgroup_mode};
+pub use move_pid::move_process_to_cgroup;
+pub use pids::read_pids_from_path;
+pub use resources::{convert_shares_to_weight, update_cgroup_resources};
+pub use systemd::{SystemdCgroupStatus, destroy_systemd_scope, enter_systemd, scope_and_slice};
+
+use crun_utils as _;
+use libcrun_sys as _;

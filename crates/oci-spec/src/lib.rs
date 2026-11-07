@@ -1,0 +1,426 @@
+//! OCI runtime-spec types for the Rust conversion.
+//!
+//! This is the start of replacing libocispec on Rust-owned paths. Types are
+//! intentionally permissive (`deny_unknown_fields` off) to accept engine
+//! extensions and nulls where the C parser did.
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Top-level OCI runtime configuration (`config.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spec {
+    pub oci_version: Option<String>,
+    pub process: Option<Process>,
+    pub root: Option<Root>,
+    pub hostname: Option<String>,
+    pub domainname: Option<String>,
+    pub mounts: Option<Vec<Mount>>,
+    pub linux: Option<Linux>,
+    pub hooks: Option<Hooks>,
+    pub annotations: Option<HashMap<String, Option<String>>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Process {
+    pub terminal: Option<bool>,
+    pub console_size: Option<ConsoleSize>,
+    pub user: Option<User>,
+    pub args: Option<Vec<String>>,
+    pub env: Option<Vec<String>>,
+    pub cwd: Option<String>,
+    pub capabilities: Option<Capabilities>,
+    pub rlimits: Option<Vec<Rlimit>>,
+    pub no_new_privileges: Option<bool>,
+    pub apparmor_profile: Option<String>,
+    pub selinux_label: Option<String>,
+    pub oom_score_adj: Option<i32>,
+    pub exec_cpu_affinity: Option<ExecCpuAffinity>,
+    pub io_priority: Option<IoPriority>,
+    pub scheduler: Option<Scheduler>,
+}
+
+/// OCI `process.execCpuAffinity`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecCpuAffinity {
+    pub initial: Option<String>,
+    #[serde(rename = "final")]
+    pub final_: Option<String>,
+}
+
+/// OCI `process.ioPriority`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IoPriority {
+    pub class: Option<String>,
+    pub priority: Option<i32>,
+}
+
+/// OCI `process.scheduler`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scheduler {
+    pub policy: Option<String>,
+    pub nice: Option<i32>,
+    pub priority: Option<u32>,
+    pub flags: Option<Vec<String>>,
+    pub runtime: Option<u64>,
+    pub deadline: Option<u64>,
+    pub period: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConsoleSize {
+    pub height: Option<u64>,
+    pub width: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct User {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    #[serde(default)]
+    pub additional_gids: Option<Vec<u32>>,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub bounding: Option<Vec<String>>,
+    pub effective: Option<Vec<String>>,
+    pub inheritable: Option<Vec<String>>,
+    pub permitted: Option<Vec<String>>,
+    pub ambient: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Rlimit {
+    #[serde(rename = "type")]
+    pub r#type: Option<String>,
+    pub hard: Option<u64>,
+    pub soft: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Root {
+    pub path: Option<String>,
+    pub readonly: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mount {
+    pub destination: Option<String>,
+    #[serde(rename = "type")]
+    pub r#type: Option<String>,
+    pub source: Option<String>,
+    pub options: Option<Vec<String>>,
+    /// Per-mount UID mappings for idmapped mounts.
+    pub uid_mappings: Option<Vec<IdMapping>>,
+    /// Per-mount GID mappings for idmapped mounts.
+    pub gid_mappings: Option<Vec<IdMapping>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Linux {
+    pub namespaces: Option<Vec<LinuxNamespace>>,
+    pub uid_mappings: Option<Vec<IdMapping>>,
+    pub gid_mappings: Option<Vec<IdMapping>>,
+    pub resources: Option<LinuxResources>,
+    pub cgroups_path: Option<String>,
+    pub devices: Option<Vec<LinuxDevice>>,
+    pub masked_paths: Option<Vec<String>>,
+    pub readonly_paths: Option<Vec<String>>,
+    pub sysctl: Option<HashMap<String, String>>,
+    pub seccomp: Option<LinuxSeccomp>,
+    pub personality: Option<LinuxPersonality>,
+    pub time_offsets: Option<LinuxTimeOffsets>,
+    pub net_devices: Option<HashMap<String, Option<LinuxNetDevice>>>,
+    pub memory_policy: Option<LinuxMemoryPolicy>,
+    pub intel_rdt: Option<LinuxIntelRdt>,
+}
+
+/// OCI `linux.intelRdt`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxIntelRdt {
+    pub clos_id: Option<String>,
+    #[serde(rename = "l3CacheSchema")]
+    pub l3_cache_schema: Option<String>,
+    #[serde(rename = "memBwSchema")]
+    pub mem_bw_schema: Option<String>,
+    pub schemata: Option<Vec<String>>,
+    pub enable_monitoring: Option<bool>,
+}
+
+/// OCI `linux.memoryPolicy`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxMemoryPolicy {
+    pub mode: Option<String>,
+    pub nodes: Option<String>,
+    pub flags: Option<Vec<String>>,
+}
+
+/// OCI `linux.timeOffsets`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxTimeOffsets {
+    pub monotonic: Option<LinuxTimeOffset>,
+    pub boottime: Option<LinuxTimeOffset>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinuxTimeOffset {
+    pub secs: Option<i64>,
+    pub nanosecs: Option<u32>,
+}
+
+/// OCI `linux.netDevices` entry (host interface moved into the container).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxNetDevice {
+    pub name: Option<String>,
+}
+
+/// OCI `linux.personality`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxPersonality {
+    pub domain: Option<String>,
+    pub flags: Option<Vec<String>>,
+}
+
+/// OCI `linux.seccomp`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxSeccomp {
+    pub default_action: Option<String>,
+    pub default_errno_ret: Option<u32>,
+    pub architectures: Option<Vec<String>>,
+    pub flags: Option<Vec<String>>,
+    pub listener_path: Option<String>,
+    pub listener_metadata: Option<String>,
+    pub syscalls: Option<Vec<LinuxSyscall>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxSyscall {
+    pub names: Option<Vec<String>>,
+    pub action: Option<String>,
+    pub errno_ret: Option<u32>,
+    pub args: Option<Vec<LinuxSeccompArg>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxSeccompArg {
+    pub index: Option<u32>,
+    pub value: Option<u64>,
+    pub value_two: Option<u64>,
+    pub op: Option<String>,
+}
+
+/// OCI `linux.devices` entry (device node creation).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxDevice {
+    pub path: Option<String>,
+    #[serde(rename = "type")]
+    pub r#type: Option<String>,
+    pub major: Option<i64>,
+    pub minor: Option<i64>,
+    pub file_mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinuxNamespace {
+    #[serde(rename = "type")]
+    pub r#type: Option<String>,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdMapping {
+    pub container_id: Option<u32>,
+    pub host_id: Option<u32>,
+    pub size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxResources {
+    pub devices: Option<Vec<LinuxDeviceCgroup>>,
+    pub memory: Option<LinuxMemory>,
+    pub cpu: Option<LinuxCpu>,
+    pub pids: Option<LinuxPids>,
+    pub block_io: Option<LinuxBlockIo>,
+    pub hugepage_limits: Option<Vec<LinuxHugepageLimit>>,
+    pub network: Option<serde_json::Value>,
+    /// cgroup v2 unified key/value map (`memory.max`, …).
+    pub unified: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxMemory {
+    pub limit: Option<i64>,
+    pub reservation: Option<i64>,
+    pub swap: Option<i64>,
+    pub kernel: Option<i64>,
+    pub kernel_tcp: Option<i64>,
+    pub swappiness: Option<u64>,
+    pub disable_oom_killer: Option<bool>,
+    pub use_hierarchy: Option<bool>,
+    pub check_before_update: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxCpu {
+    pub shares: Option<u64>,
+    pub quota: Option<i64>,
+    pub burst: Option<i64>,
+    pub period: Option<u64>,
+    pub realtime_runtime: Option<i64>,
+    pub realtime_period: Option<u64>,
+    pub cpus: Option<String>,
+    pub mems: Option<String>,
+    pub idle: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinuxPids {
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxBlockIo {
+    pub weight: Option<u16>,
+    pub leaf_weight: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxHugepageLimit {
+    pub page_size: Option<String>,
+    pub limit: Option<u64>,
+}
+
+impl LinuxResources {
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinuxDeviceCgroup {
+    pub allow: Option<bool>,
+    #[serde(rename = "type")]
+    pub r#type: Option<String>,
+    pub major: Option<i64>,
+    pub minor: Option<i64>,
+    pub access: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hooks {
+    pub prestart: Option<Vec<Hook>>,
+    pub create_runtime: Option<Vec<Hook>>,
+    pub create_container: Option<Vec<Hook>>,
+    pub start_container: Option<Vec<Hook>>,
+    pub poststart: Option<Vec<Hook>>,
+    pub poststop: Option<Vec<Hook>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hook {
+    pub path: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub env: Option<Vec<String>>,
+    pub timeout: Option<i32>,
+}
+
+impl Process {
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+impl Spec {
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    pub fn annotation(&self, key: &str) -> Option<&str> {
+        self.annotations
+            .as_ref()?
+            .get(key)
+            .and_then(|v| v.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"{
+        "ociVersion": "1.0.0",
+        "process": {
+            "args": ["true"],
+            "cwd": "/"
+        },
+        "root": {
+            "path": "rootfs"
+        },
+        "annotations": {
+            "run.oci.test": "1",
+            "run.oci.null": null
+        }
+    }"#;
+
+    #[test]
+    fn parse_minimal_spec() {
+        let s = Spec::from_json(MINIMAL).expect("parse");
+        assert_eq!(s.oci_version.as_deref(), Some("1.0.0"));
+        assert_eq!(s.process.as_ref().unwrap().cwd.as_deref(), Some("/"));
+        assert_eq!(s.annotation("run.oci.test"), Some("1"));
+        assert_eq!(s.annotation("run.oci.null"), None);
+        assert_eq!(s.annotation("missing"), None);
+    }
+
+    #[test]
+    fn round_trip_preserves_args() {
+        let s = Spec::from_json(MINIMAL).unwrap();
+        let json = s.to_json().unwrap();
+        let s2 = Spec::from_json(&json).unwrap();
+        assert_eq!(
+            s2.process.as_ref().unwrap().args.as_ref().unwrap()[0],
+            "true"
+        );
+    }
+}

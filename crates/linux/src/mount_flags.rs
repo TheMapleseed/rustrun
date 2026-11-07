@@ -1,0 +1,201 @@
+//! OCI/crun mount option string → MS_* flag bits (C `libcrun_str2mount_flags`).
+//!
+//! Stored as raw `u64` so this module compiles on non-Linux hosts; convert with
+//! rustix `MountFlags` only at the Linux mount call site.
+
+bitflags::bitflags! {
+    /// Extra crun mount options beyond kernel MS_* bits.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct ExtraMountFlags: u32 {
+        const TMPCOPYUP = 1 << 0;
+        const RECURSIVE = 1 << 1;
+        const IDMAP = 1 << 2;
+        const COPY_SYMLINK = 1 << 3;
+        const SRC_NOFOLLOW = 1 << 4;
+        const DEST_NOFOLLOW = 1 << 5;
+    }
+}
+
+/// Linux `MS_*` values used by crun (from `<sys/mount.h>`).
+pub mod ms {
+    pub const RDONLY: u64 = 1;
+    pub const NOSUID: u64 = 2;
+    pub const NODEV: u64 = 4;
+    pub const NOEXEC: u64 = 8;
+    pub const SYNCHRONOUS: u64 = 16;
+    pub const REMOUNT: u64 = 32;
+    pub const MANDLOCK: u64 = 64;
+    pub const DIRSYNC: u64 = 128;
+    pub const NOATIME: u64 = 1024;
+    pub const NODIRATIME: u64 = 2048;
+    pub const BIND: u64 = 4096;
+    pub const REC: u64 = 16384;
+    pub const SILENT: u64 = 32768;
+    pub const POSIXACL: u64 = 1 << 16;
+    pub const UNBINDABLE: u64 = 1 << 17;
+    pub const PRIVATE: u64 = 1 << 18;
+    pub const SLAVE: u64 = 1 << 19;
+    pub const SHARED: u64 = 1 << 20;
+    pub const RELATIME: u64 = 1 << 21;
+    pub const STRICTATIME: u64 = 1 << 24;
+    pub const LAZYTIME: u64 = 1 << 25;
+}
+
+const PROPAGATION: u64 = ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE | ms::REC;
+
+#[derive(Debug, Clone, Copy)]
+struct MountOption {
+    clear: bool,
+    flags: u64,
+    extra: ExtraMountFlags,
+}
+
+/// Parsed aggregate of OCI mount `options`.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedMountOptions {
+    pub flags: u64,
+    pub propagation: u64,
+    pub extra: ExtraMountFlags,
+    /// Data/options not consumed as flags (e.g. `size=…` for tmpfs).
+    pub data: Vec<String>,
+}
+
+fn lookup(name: &str) -> Option<MountOption> {
+    let (clear, flags, extra) = match name {
+        "defaults" => (false, 0, ExtraMountFlags::empty()),
+        "bind" => (false, ms::BIND, ExtraMountFlags::empty()),
+        "rbind" => (false, ms::BIND | ms::REC, ExtraMountFlags::empty()),
+        "ro" => (false, ms::RDONLY, ExtraMountFlags::empty()),
+        "rw" => (true, ms::RDONLY, ExtraMountFlags::empty()),
+        "suid" => (true, ms::NOSUID, ExtraMountFlags::empty()),
+        "nosuid" => (false, ms::NOSUID, ExtraMountFlags::empty()),
+        "dev" => (true, ms::NODEV, ExtraMountFlags::empty()),
+        "nodev" => (false, ms::NODEV, ExtraMountFlags::empty()),
+        "exec" => (true, ms::NOEXEC, ExtraMountFlags::empty()),
+        "noexec" => (false, ms::NOEXEC, ExtraMountFlags::empty()),
+        "sync" => (false, ms::SYNCHRONOUS, ExtraMountFlags::empty()),
+        "async" => (true, ms::SYNCHRONOUS, ExtraMountFlags::empty()),
+        "dirsync" => (false, ms::DIRSYNC, ExtraMountFlags::empty()),
+        "remount" => (false, ms::REMOUNT, ExtraMountFlags::empty()),
+        "mand" => (false, ms::MANDLOCK, ExtraMountFlags::empty()),
+        "nomand" => (true, ms::MANDLOCK, ExtraMountFlags::empty()),
+        "atime" => (true, ms::NOATIME, ExtraMountFlags::empty()),
+        "noatime" => (false, ms::NOATIME, ExtraMountFlags::empty()),
+        "diratime" => (true, ms::NODIRATIME, ExtraMountFlags::empty()),
+        "nodiratime" => (false, ms::NODIRATIME, ExtraMountFlags::empty()),
+        "relatime" => (false, ms::RELATIME, ExtraMountFlags::empty()),
+        "norelatime" => (true, ms::RELATIME, ExtraMountFlags::empty()),
+        "strictatime" => (false, ms::STRICTATIME, ExtraMountFlags::empty()),
+        "nostrictatime" => (true, ms::STRICTATIME, ExtraMountFlags::empty()),
+        "shared" => (false, ms::SHARED, ExtraMountFlags::empty()),
+        "rshared" => (false, ms::SHARED | ms::REC, ExtraMountFlags::empty()),
+        "slave" => (false, ms::SLAVE, ExtraMountFlags::empty()),
+        "rslave" => (false, ms::SLAVE | ms::REC, ExtraMountFlags::empty()),
+        "private" => (false, ms::PRIVATE, ExtraMountFlags::empty()),
+        "rprivate" => (false, ms::PRIVATE | ms::REC, ExtraMountFlags::empty()),
+        "unbindable" => (false, ms::UNBINDABLE, ExtraMountFlags::empty()),
+        "runbindable" => (false, ms::UNBINDABLE | ms::REC, ExtraMountFlags::empty()),
+        "rro" => (false, ms::RDONLY, ExtraMountFlags::RECURSIVE),
+        "rrw" => (true, ms::RDONLY, ExtraMountFlags::RECURSIVE),
+        "rnosuid" => (false, ms::NOSUID, ExtraMountFlags::RECURSIVE),
+        "rsuid" => (true, ms::NOSUID, ExtraMountFlags::RECURSIVE),
+        "rnodev" => (false, ms::NODEV, ExtraMountFlags::RECURSIVE),
+        "rdev" => (true, ms::NODEV, ExtraMountFlags::RECURSIVE),
+        "rnoexec" => (false, ms::NOEXEC, ExtraMountFlags::RECURSIVE),
+        "rexec" => (true, ms::NOEXEC, ExtraMountFlags::RECURSIVE),
+        "tmpcopyup" => (false, 0, ExtraMountFlags::TMPCOPYUP),
+        "idmap" => (false, 0, ExtraMountFlags::IDMAP),
+        "copy-symlink" => (false, 0, ExtraMountFlags::COPY_SYMLINK),
+        "src-nofollow" => (false, 0, ExtraMountFlags::SRC_NOFOLLOW),
+        "dest-nofollow" => (false, 0, ExtraMountFlags::DEST_NOFOLLOW),
+        "iversion" | "noiversion" | "silent" | "loud" => (false, 0, ExtraMountFlags::empty()),
+        _ => return None,
+    };
+    Some(MountOption {
+        clear,
+        flags,
+        extra,
+    })
+}
+
+/// Whether `options` describe a bind/rbind mount (C `is_bind_mount`).
+///
+/// Returns `(is_bind, recursive, src_nofollow)`.
+pub fn is_bind_mount(options: Option<&[String]>) -> (bool, bool, bool) {
+    let Some(options) = options else {
+        return (false, false, false);
+    };
+    let mut is_bind = false;
+    let mut recursive = false;
+    let mut src_nofollow = false;
+    for opt in options {
+        match opt.as_str() {
+            "bind" => is_bind = true,
+            "rbind" => {
+                is_bind = true;
+                recursive = true;
+            }
+            "src-nofollow" => src_nofollow = true,
+            _ => {}
+        }
+    }
+    (is_bind, recursive, src_nofollow)
+}
+
+/// Parse OCI mount options into kernel flags + leftover data strings.
+pub fn parse_mount_options(options: &[String]) -> ParsedMountOptions {
+    let mut out = ParsedMountOptions::default();
+    for opt in options {
+        if let Some(o) = lookup(opt) {
+            out.extra |= o.extra;
+            if o.flags != 0 && (o.flags & !PROPAGATION) == 0 {
+                if !o.clear {
+                    out.propagation |= o.flags;
+                }
+            } else if o.clear {
+                out.flags &= !o.flags;
+            } else {
+                out.flags |= o.flags;
+            }
+        } else {
+            out.data.push(opt.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bind_ro() {
+        let opts = parse_mount_options(&[
+            "rbind".into(),
+            "ro".into(),
+            "nosuid".into(),
+            "size=64m".into(),
+        ]);
+        assert_eq!(opts.flags & ms::BIND, ms::BIND);
+        assert_eq!(opts.flags & ms::RDONLY, ms::RDONLY);
+        assert_eq!(opts.flags & ms::NOSUID, ms::NOSUID);
+        assert_eq!(opts.flags & ms::REC, ms::REC);
+        assert_eq!(opts.data, vec!["size=64m".to_string()]);
+    }
+
+    #[test]
+    fn rw_clears_ro() {
+        let opts = parse_mount_options(&["ro".into(), "rw".into()]);
+        assert_eq!(opts.flags & ms::RDONLY, 0);
+    }
+
+    #[test]
+    fn detects_bind_mount() {
+        assert_eq!(
+            is_bind_mount(Some(&["rbind".into(), "src-nofollow".into()])),
+            (true, true, true)
+        );
+        assert_eq!(is_bind_mount(Some(&["ro".into()])), (false, false, false));
+        assert_eq!(is_bind_mount(Some(&["bind".into()])), (true, false, false));
+    }
+}

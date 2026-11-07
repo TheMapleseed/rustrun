@@ -1,0 +1,3 @@
+# Workspace clippy configuration for the Rust conversion.
+# Keep additive; do not weaken -D warnings in CI once that job lands.
+msrv = "1.85"

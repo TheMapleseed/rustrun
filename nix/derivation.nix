@@ -19,9 +19,11 @@ with pkgs; stdenv.mkDerivation {
     autoreconfHook
     autoPatchelfHook
     bash
+    cargo
     git
     pkg-config
     python3
+    rustc
     which
   ];
   buildInputs = [

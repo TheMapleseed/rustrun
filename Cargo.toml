@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crun",
+    "crates/libcrun",
+    "crates/libcrun-sys",
+    "crates/utils",
+    "crates/oci-spec",
+    "crates/status",
+    "crates/cgroup",
+    "crates/linux",
+    "crates/seccomp",
+    "crates/criu",
+    "crates/handlers",
+]
+# Existing out-of-tree plugin; keep independent of the conversion workspace.
+exclude = ["contrib/seccomp-notify-plugin-rust"]
+
+[workspace.package]
+edition = "2024"
+license = "LGPL-2.1-or-later"
+repository = "https://github.com/containers/crun"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

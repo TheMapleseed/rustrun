@@ -1,0 +1,18 @@
+[package]
+name = "crun-linux"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Linux namespace, mount, device, and pivot helpers for crun"
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags = "2"
+crun-oci-spec = { path = "../oci-spec" }
+crun-utils = { path = "../utils" }
+libcrun-sys = { path = "../libcrun-sys" }

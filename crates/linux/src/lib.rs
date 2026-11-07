@@ -1,0 +1,89 @@
+//! Linux isolation primitives (namespaces, mounts, signals, pivot, exec).
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+mod caps;
+mod descriptors;
+mod devices;
+mod exec;
+mod groups;
+mod idmap;
+mod intelrdt;
+mod io_priority;
+mod keyring;
+mod lsm;
+mod mempolicy;
+mod mount;
+mod mount_flags;
+mod namespace;
+mod network;
+mod notify;
+mod paths;
+mod personality;
+mod pidfd;
+mod pivot;
+mod rlimits;
+mod rootfs;
+mod runtime_mounts;
+mod scheduler;
+mod signal;
+mod sysctl;
+mod terminal;
+mod terminal_proxy;
+mod timens;
+mod userns;
+
+pub use caps::{CapsError, apply_capabilities, apply_process_security};
+pub use descriptors::{
+    DescriptorsError, parse_external_descriptors, restore_external_descriptors,
+    save_external_descriptors,
+};
+pub use devices::{DeviceError, create_default_devices, create_oci_devices, setup_devices};
+pub use exec::{ExecError, close_preserved_fds, exec_process, exec_process_with_annotations};
+pub use groups::{GroupsError, set_container_groups};
+pub use idmap::{
+    IdmapError, IdmapMountMaps, IdmapOption, apply_idmapped_bind, find_idmap_option,
+    format_id_mappings, parse_idmapped_mount_option,
+};
+pub use intelrdt::{
+    IntelRdtActions, IntelRdtError, apply_intelrdt, clean_l3_cache_schema, destroy_intelrdt,
+    update_intel_rdt,
+};
+pub use io_priority::{IoPriorityError, set_io_priority};
+pub use keyring::{KeyringError, create_keyring};
+pub use lsm::{LsmError, apply_process_lsm, set_apparmor_profile, set_selinux_label};
+pub use mempolicy::{MempolicyError, set_mempolicy};
+pub use mount::{MountError, do_bind_mount, get_bind_mount, mount_bind, mount_fs};
+pub use mount_flags::{
+    ExtraMountFlags, ParsedMountOptions, is_bind_mount, ms, parse_mount_options,
+};
+pub use namespace::{
+    NamespaceError, NamespaceSpec, clone_flags, enter_cgroup_ns, enter_namespace_paths,
+    find_namespace, join_process_namespaces, plan_namespaces, should_delay_pidns,
+    unshare_namespaces,
+};
+pub use network::{NetworkError, configure_network, move_network_devices};
+pub use notify::{NotifyError, NotifySocket, create_notify_socket, recv_ready, wait_ready};
+pub use paths::{PathsError, apply_masked_and_readonly_paths, mask_path, readonly_path};
+pub use personality::{PersonalityError, set_personality};
+pub use pidfd::{PidfdError, handle_pidfd_receiver};
+pub use pivot::{PivotError, do_pivot_root, reopen_dev_null};
+pub use rlimits::{RlimitError, set_rlimits};
+pub use rootfs::{RootfsError, apply_mount, apply_mounts};
+pub use runtime_mounts::{RuntimeMountError, destroy_runtime_mounts, make_runtime_mounts};
+pub use scheduler::{
+    SchedulerError, apply_exec_cpu_affinity_final, apply_exec_cpu_affinity_initial,
+    cpuset_string_to_bitmask, reset_cpu_affinity, set_cpu_affinity_from_string, set_scheduler,
+};
+pub use signal::{SignalError, kill_cgroup_procs, kill_pid, parse_signal};
+pub use sysctl::{SysctlError, set_oom_score_adj, set_sysctl};
+pub use terminal::{
+    TerminalError, new_terminal, send_master_to_console_socket, set_terminal, setup_size,
+};
+pub use terminal_proxy::{ProxyError, wait_with_terminal_proxy};
+pub use timens::{TimensError, apply_time_offsets};
+pub use userns::{UsernsError, write_id_mappings};
+
+use crun_utils as _;
+use libcrun_sys as _;

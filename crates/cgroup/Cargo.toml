@@ -1,0 +1,22 @@
+[package]
+name = "crun-cgroup"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "cgroupfs and systemd cgroup backends for crun"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+systemd = ["dep:zbus"]
+
+[dependencies]
+crun-oci-spec = { path = "../oci-spec" }
+crun-utils = { path = "../utils" }
+libcrun-sys = { path = "../libcrun-sys" }
+zbus = { version = "5", default-features = false, features = ["blocking-api"], optional = true }

@@ -334,6 +334,10 @@ int libcrun_container_restore (libcrun_context_t *ctx, const char *id,
    array and each string with free().  */
 char **libcrun_context_get_handler_feature_tags (libcrun_context_t *ctx, libcrun_error_t *err);
 
+/* Temporary Rust conversion scaffold.  Present when built with --enable-rust
+   (auto when cargo/rustc are found).  Returns the scaffold ABI version (0).  */
+unsigned int crun_rs_scaffold_version (void);
+
 #ifdef __cplusplus
 }
 #endif

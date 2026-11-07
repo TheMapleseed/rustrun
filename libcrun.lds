@@ -112,5 +112,8 @@ LIBCRUN_1.0 {
         /* Handlers.  */
         libcrun_context_get_handler_feature_tags;
 
+        /* Temporary Rust conversion scaffold.  */
+        crun_rs_scaffold_version;
+
   local: *;
 };

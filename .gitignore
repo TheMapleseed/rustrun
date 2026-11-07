@@ -74,6 +74,11 @@ test-suite.log
 .cache/
 compile_commands.json
 
+# Rust / Cargo (workspace lockfile is committed)
+/target/
+/rust-target/
+**/*.rs.bk
+
 # LuaRocks development files
 /luarocks
 /lua_modules

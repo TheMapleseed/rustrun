@@ -1,0 +1,157 @@
+//! Safe wrappers for Linux syscalls not yet covered by rustix.
+
+use std::ffi::CString;
+use std::os::raw::{c_char, c_long, c_ulong};
+
+use rustix::io::Errno;
+
+/// `PER_LINUX` — native Linux personality.
+pub const PER_LINUX: c_ulong = 0;
+/// `PER_LINUX32` — 32-bit personality on 64-bit kernels.
+pub const PER_LINUX32: c_ulong = 8;
+
+const KEYCTL_JOIN_SESSION_KEYRING: c_ulong = 1;
+
+/// `personality(2)` — set the process execution domain.
+pub fn personality(persona: c_ulong) -> Result<c_ulong, Errno> {
+    // SAFETY: personality takes only an integer domain value.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::personality(persona) };
+    if ret < 0 {
+        Err(errno_last())
+    } else {
+        Ok(ret as c_ulong)
+    }
+}
+
+/// `keyctl(KEYCTL_JOIN_SESSION_KEYRING, name)` — join/create a session keyring.
+pub fn keyctl_join_session_keyring(name: Option<&str>) -> Result<c_long, Errno> {
+    let c_name = match name {
+        Some(n) if !n.is_empty() => Some(CString::new(n).map_err(|_| Errno::INVAL)?),
+        _ => None,
+    };
+    let ptr = c_name
+        .as_ref()
+        .map(|s| s.as_ptr())
+        .unwrap_or(std::ptr::null());
+    // SAFETY: KEYCTL_JOIN_SESSION_KEYRING with optional C string; remaining args unused.
+    #[allow(unsafe_code)]
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_JOIN_SESSION_KEYRING,
+            ptr as c_ulong,
+            0_u64,
+            0_u64,
+            0_u64,
+        )
+    };
+    if ret < 0 { Err(errno_last()) } else { Ok(ret) }
+}
+
+/// Bring up the loopback interface (`lo`) in the current netns.
+pub fn set_loopback_up() -> Result<(), Errno> {
+    // SAFETY: open an AF_INET datagram socket for ioctl.
+    #[allow(unsafe_code)]
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock < 0 {
+        return Err(errno_last());
+    }
+    let mut ifr = Ifreq::lo_up();
+    // SAFETY: sock owned by us; ifr has name "lo" and IFF_UP|IFF_RUNNING.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS, &mut ifr as *mut _) };
+    // SAFETY: close the socket we opened.
+    #[allow(unsafe_code)]
+    let _ = unsafe { libc::close(sock) };
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+}
+
+fn errno_last() -> Errno {
+    Errno::from_raw_os_error(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL),
+    )
+}
+
+/// `CLOSE_RANGE_CLOEXEC` — mark fds CLOEXEC instead of closing.
+pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
+/// `close_range(first, last, flags)` — close or CLOEXEC a range of fds.
+pub fn close_range(first: u32, last: u32, flags: u32) -> Result<(), Errno> {
+    // SAFETY: close_range syscall; EINVAL/ENOSYS/EPERM mean unsupported.
+    #[allow(unsafe_code)]
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first as libc::c_uint,
+            last as libc::c_uint,
+            flags as libc::c_uint,
+        )
+    };
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+}
+
+/// Close (or mark CLOEXEC) all fds ≥ `n` (C `mark_or_close_fds_ge_than`).
+///
+/// Prefers `close_range`; falls back to scanning `/proc/self/fd`.
+pub fn mark_or_close_fds_ge(n: i32, close_now: bool) -> Result<(), Errno> {
+    let flags = if close_now { 0 } else { CLOSE_RANGE_CLOEXEC };
+    match close_range(n as u32, u32::MAX, flags) {
+        Ok(()) => return Ok(()),
+        Err(e) if e == Errno::INVAL || e == Errno::NOSYS || e == Errno::PERM => {}
+        Err(e) => return Err(e),
+    }
+
+    let dir = std::fs::read_dir("/proc/self/fd").map_err(|_| errno_last())?;
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with('.') {
+            continue;
+        }
+        let Ok(fd) = s.parse::<i32>() else {
+            continue;
+        };
+        if fd < n {
+            continue;
+        }
+        if close_now {
+            // SAFETY: close an fd we found in /proc/self/fd (best-effort).
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::close(fd);
+            }
+        } else {
+            // SAFETY: F_SETFD CLOEXEC on that fd.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[repr(C)]
+struct Ifreq {
+    name: [c_char; libc::IF_NAMESIZE],
+    flags: libc::c_short,
+    _pad: [u8; 22],
+}
+
+impl Ifreq {
+    fn lo_up() -> Self {
+        let mut name = [0; libc::IF_NAMESIZE];
+        name[0] = b'l' as c_char;
+        name[1] = b'o' as c_char;
+        Self {
+            name,
+            flags: (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short,
+            _pad: [0; 22],
+        }
+    }
+}

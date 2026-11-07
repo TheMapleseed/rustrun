@@ -1,0 +1,79 @@
+//! Safe OS facade for the crun Rust conversion (`rustix` + thin Linux wrappers).
+//!
+//! Business crates must not write `unsafe`. Syscall edges that rustix only
+//! exposes as `unsafe` (fork / unshare) are wrapped here as safe APIs with
+//! documented caller obligations.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![deny(unsafe_code)]
+
+pub use rustix;
+
+#[cfg(target_os = "linux")]
+mod linux_affinity;
+#[cfg(target_os = "linux")]
+mod linux_fdpass;
+#[cfg(target_os = "linux")]
+mod linux_ioprio;
+#[cfg(target_os = "linux")]
+mod linux_mempolicy;
+#[cfg(target_os = "linux")]
+mod linux_misc;
+#[cfg(target_os = "linux")]
+mod linux_mount;
+#[cfg(target_os = "linux")]
+mod linux_netlink;
+#[cfg(target_os = "linux")]
+mod linux_pidfd;
+#[cfg(target_os = "linux")]
+mod linux_process;
+#[cfg(target_os = "linux")]
+mod linux_resctrl;
+#[cfg(target_os = "linux")]
+mod linux_sched;
+#[cfg(target_os = "linux")]
+mod linux_term;
+
+#[cfg(target_os = "linux")]
+pub use linux_affinity::{reset_cpu_affinity_mask, set_cpu_affinity_bytes};
+#[cfg(target_os = "linux")]
+pub use linux_fdpass::{recv_fd, recv_fd_as, send_fd, send_fd_as};
+#[cfg(target_os = "linux")]
+pub use linux_ioprio::{
+    IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, IOPRIO_CLASS_NONE, IOPRIO_CLASS_RT, IOPRIO_WHO_PROCESS,
+    ioprio_prio_value, ioprio_set,
+};
+#[cfg(target_os = "linux")]
+pub use linux_mempolicy::set_mempolicy;
+#[cfg(target_os = "linux")]
+pub use linux_misc::{
+    CLOSE_RANGE_CLOEXEC, PER_LINUX, PER_LINUX32, close_range, keyctl_join_session_keyring,
+    mark_or_close_fds_ge, personality, set_loopback_up,
+};
+#[cfg(target_os = "linux")]
+pub use linux_mount::{
+    AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, MOUNT_ATTR_IDMAP,
+    MOUNT_ATTR_RDONLY, MountAttr, OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, mount_setattr, open_tree,
+};
+#[cfg(target_os = "linux")]
+pub use linux_netlink::{
+    SavedIfAddr, configure_saved_addrs, get_permanent_global_addrs, if_nametoindex,
+    move_link_to_netns, open_netlink_route, set_named_interface_up,
+};
+#[cfg(target_os = "linux")]
+pub use linux_pidfd::pidfd_open;
+#[cfg(target_os = "linux")]
+pub use linux_process::{
+    CLONE_INTO_CGROUP, Clone3Args, ForkResult, clone3, clone3_or_fork, fork, unshare,
+};
+#[cfg(target_os = "linux")]
+pub use linux_resctrl::is_resctrl_mounted;
+#[cfg(target_os = "linux")]
+pub use linux_sched::{
+    SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_FLAG_DL_OVERRUN, SCHED_FLAG_KEEP_PARAMS,
+    SCHED_FLAG_KEEP_POLICY, SCHED_FLAG_RECLAIM, SCHED_FLAG_RESET_ON_FORK,
+    SCHED_FLAG_UTIL_CLAMP_MAX, SCHED_FLAG_UTIL_CLAMP_MIN, SCHED_IDLE, SCHED_OTHER, SCHED_RR,
+    SchedAttr, sched_setattr,
+};
+#[cfg(target_os = "linux")]
+pub use linux_term::{dup_to_stdio, ioctl_tiocgptpeer, ioctl_tiocsctty, ioctl_tiocswinsz};

@@ -1,0 +1,16 @@
+[package]
+name = "crun-oci-spec"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "OCI runtime-spec types for crun (serde; replaces libocispec on Rust paths)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

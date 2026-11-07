@@ -50,10 +50,10 @@ libcrun_SOURCES = src/libcrun/utils.c \
 		src/libcrun/chroot_realpath.c \
 		src/libcrun/cloned_binary.c \
 		src/libcrun/container.c \
+		src/libcrun/features.c \
 		src/libcrun/criu.c \
 		src/libcrun/custom-handler.c \
 		src/libcrun/ebpf.c \
-		src/libcrun/error.c \
 		src/libcrun/handlers/handler-utils.c \
 		src/libcrun/handlers/krun.c \
 		src/libcrun/handlers/mono.c \
@@ -71,11 +71,16 @@ libcrun_SOURCES = src/libcrun/utils.c \
 		src/libcrun/seccomp.c \
 		src/libcrun/seccomp_notify.c \
 		src/libcrun/signals.c \
-		src/libcrun/spec.c \
 		src/libcrun/status.c \
 		src/libcrun/net_device.c \
 		src/libcrun/terminal.c
 
+# Full C sources until the Rust `crates/crun` binary replaces this tree.
+# Rust conversion is Cargo-only (no hybrid libcrun_rs.a link).
+libcrun_SOURCES += src/libcrun/error.c \
+		src/libcrun/context.c \
+		src/libcrun/spec.c \
+		src/libcrun/container_load.c
 
 libocispec/libocispec.la:
 	$(MAKE) $(AM_MAKEFLAGS) -C libocispec libocispec.la
@@ -183,7 +188,28 @@ crun_LDFLAGS = -Wl,--as-needed $(CRUN_LDFLAGS) $(SANITIZER_LDFLAGS)
 endif
 endif
 
-EXTRA_DIST = COPYING COPYING.libcrun README.md NEWS SECURITY.md THREAT_MODEL.md crun.keyring rpm/crun.spec autogen.sh \
+EXTRA_DIST = COPYING COPYING.libcrun README.md NEWS SECURITY.md THREAT_MODEL.md \
+	RUST_CONVERSION.md RUST_CONVERSION_TODO.md RUST_CODING.md \
+	Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml \
+	crates/libcrun-sys/Cargo.toml crates/libcrun-sys/src/lib.rs \
+	crates/utils/Cargo.toml crates/utils/src/lib.rs \
+	crates/oci-spec/Cargo.toml crates/oci-spec/src/lib.rs \
+	crates/status/Cargo.toml crates/status/src/lib.rs \
+	crates/cgroup/Cargo.toml crates/cgroup/src/lib.rs \
+	crates/linux/Cargo.toml crates/linux/src/lib.rs \
+	crates/seccomp/Cargo.toml crates/seccomp/src/lib.rs \
+	crates/criu/Cargo.toml crates/criu/src/lib.rs \
+	crates/handlers/Cargo.toml crates/handlers/src/lib.rs \
+	crates/libcrun/Cargo.toml crates/libcrun/src/lib.rs \
+	crates/libcrun/src/error.rs crates/libcrun/src/context.rs crates/libcrun/src/spec.rs \
+	crates/libcrun/src/container.rs \
+	src/libcrun/context.c src/libcrun/container_load.c src/libcrun/container_oci_bridge.c \
+	src/libcrun/features.c \
+	crates/crun/Cargo.toml crates/crun/src/main.rs \
+	build-aux/build-rust.sh docs/abi-checklist.md docs/annotations-inventory.md \
+	docs/status-layout.md tests/abi/smoke.c \
+	src/libcrun/rust_scaffold.c src/libcrun/error_vararg.c \
+	crun.keyring rpm/crun.spec autogen.sh \
 	src/libcrun/blake3/blake3_impl.h src/libcrun/blake3/blake3.h \
 	src/crun.h src/crun_utils.h src/list.h src/run.h src/run_create.h src/delete.h src/kill.h src/pause.h src/unpause.h \
 	src/create.h src/start.h src/state.h src/exec.h src/oci_features.h src/spec.h src/update.h src/ps.h src/mounts.h \

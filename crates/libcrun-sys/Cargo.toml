@@ -1,0 +1,18 @@
+[package]
+name = "libcrun-sys"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Safe syscall facade (rustix) for the crun Rust conversion"
+
+[lints]
+workspace = true
+
+[dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "thread", "stdio", "mount", "runtime", "system", "net", "pty", "event"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -1,0 +1,145 @@
+//! Safe wrappers around Linux process/namespace primitives.
+
+use std::os::fd::RawFd;
+
+use rustix::io::Errno;
+use rustix::process::Pid;
+use rustix::thread::UnshareFlags;
+
+/// Outcome of [`fork`] / [`clone3`].
+#[derive(Debug)]
+pub enum ForkResult {
+    /// Running in the parent; holds the child's pid.
+    Parent(Pid),
+    /// Running in the child.
+    Child,
+}
+
+/// `CLONE_INTO_CGROUP` — place the child into `clone_args.cgroup` (Linux 5.7+).
+pub const CLONE_INTO_CGROUP: u64 = 0x2000_0000_00;
+
+/// Arguments for [`clone3`] (subset of `clone_args`).
+#[derive(Debug, Clone, Default)]
+pub struct Clone3Args {
+    /// `clone_args.flags` (e.g. [`CLONE_INTO_CGROUP`]); `exit_signal` is always `SIGCHLD`.
+    pub flags: u64,
+    /// Cgroup directory fd when [`CLONE_INTO_CGROUP`] is set.
+    pub cgroup_fd: Option<RawFd>,
+}
+
+#[repr(C, align(8))]
+struct KernelClone3Args {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+/// `fork(2)` — caller must only use async-signal-safe ops in the child until
+/// `exec`, and must not hold locks / thread state that fork would corrupt.
+///
+/// Preferred call site: single-threaded create path before extra threads.
+pub fn fork() -> Result<ForkResult, Errno> {
+    // SAFETY: rustix documents the same obligations as libc fork; we surface
+    // them on this safe API for the create/exec path which is single-threaded.
+    #[allow(unsafe_code)]
+    match unsafe { rustix::runtime::kernel_fork() } {
+        Ok(rustix::runtime::Fork::ParentOf(pid)) => Ok(ForkResult::Parent(pid)),
+        Ok(rustix::runtime::Fork::Child(_)) => Ok(ForkResult::Child),
+        Err(e) => Err(e),
+    }
+}
+
+/// `clone3(2)` with `SIGCHLD`.
+///
+/// Returns `(result, used_clone3)`. On `ENOSYS`/`EINVAL`, falls back to [`fork`]
+/// and returns `used_clone3 = false`.
+///
+/// Same async-signal-safety obligations as [`fork`] in the child.
+pub fn clone3(args: &Clone3Args) -> Result<(ForkResult, bool), Errno> {
+    let mut kargs = KernelClone3Args {
+        flags: args.flags,
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: 0,
+    };
+    if args.flags & CLONE_INTO_CGROUP != 0 {
+        let fd = args.cgroup_fd.ok_or(Errno::INVAL)?;
+        if fd < 0 {
+            return Err(Errno::BADF);
+        }
+        kargs.cgroup = fd as u64;
+    }
+
+    // SAFETY: clone3 with a stackless child (like fork); single-threaded create path.
+    #[allow(unsafe_code)]
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            std::ptr::addr_of!(kargs),
+            core::mem::size_of::<KernelClone3Args>(),
+        )
+    };
+    if ret < 0 {
+        let err = Errno::from_raw_os_error(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ENOSYS),
+        );
+        if err == Errno::NOSYS || err == Errno::INVAL {
+            return Ok((fork()?, false));
+        }
+        return Err(err);
+    }
+    let result = if ret == 0 {
+        ForkResult::Child
+    } else {
+        let pid = Pid::from_raw(ret as i32).ok_or(Errno::INVAL)?;
+        ForkResult::Parent(pid)
+    };
+    Ok((result, true))
+}
+
+/// Clone into `cgroup_fd` when possible; otherwise plain [`fork`].
+///
+/// The bool is `true` when the child was placed into the cgroup by `CLONE_INTO_CGROUP`.
+pub fn clone3_or_fork(cgroup_fd: Option<RawFd>) -> Result<(ForkResult, bool), Errno> {
+    match cgroup_fd {
+        Some(fd) => {
+            let args = Clone3Args {
+                flags: CLONE_INTO_CGROUP,
+                cgroup_fd: Some(fd),
+            };
+            let (result, used) = clone3(&args)?;
+            Ok((result, used))
+        }
+        None => Ok((fork()?, false)),
+    }
+}
+
+/// `unshare(2)` without `CLONE_FILES` — safe for our create path (no FD-table
+/// split across threads).
+pub fn unshare(flags: UnshareFlags) -> Result<(), Errno> {
+    if flags.contains(UnshareFlags::FILES) {
+        return Err(Errno::INVAL);
+    }
+    // SAFETY: FILES is rejected above; remaining flags do not split the FD table.
+    #[allow(unsafe_code)]
+    unsafe {
+        rustix::thread::unshare_unsafe(flags)
+    }
+}
