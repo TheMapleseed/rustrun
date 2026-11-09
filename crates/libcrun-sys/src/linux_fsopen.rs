@@ -1,0 +1,135 @@
+//! `fsopen` / `fsconfig` / `fsmount` (new mount API).
+
+use std::ffi::CString;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+
+use rustix::io::Errno;
+
+/// `FSOPEN_CLOEXEC`
+pub const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
+/// `FSMOUNT_CLOEXEC`
+pub const FSMOUNT_CLOEXEC: u32 = 0x0000_0001;
+
+/// `FSCONFIG_SET_FLAG`
+pub const FSCONFIG_SET_FLAG: u32 = 0;
+/// `FSCONFIG_SET_STRING`
+pub const FSCONFIG_SET_STRING: u32 = 1;
+/// `FSCONFIG_SET_BINARY`
+pub const FSCONFIG_SET_BINARY: u32 = 2;
+/// `FSCONFIG_SET_PATH`
+pub const FSCONFIG_SET_PATH: u32 = 3;
+/// `FSCONFIG_SET_PATH_EMPTY`
+pub const FSCONFIG_SET_PATH_EMPTY: u32 = 4;
+/// `FSCONFIG_SET_FD`
+pub const FSCONFIG_SET_FD: u32 = 5;
+/// `FSCONFIG_CMD_CREATE`
+pub const FSCONFIG_CMD_CREATE: u32 = 6;
+/// `FSCONFIG_CMD_RECONFIGURE`
+pub const FSCONFIG_CMD_RECONFIGURE: u32 = 7;
+
+fn errno_last() -> Errno {
+    Errno::from_raw_os_error(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL),
+    )
+}
+
+/// `fsopen(fs_name, flags)`.
+pub fn fsopen(fs_name: &str, flags: u32) -> Result<OwnedFd, Errno> {
+    let name = CString::new(fs_name).map_err(|_| Errno::INVAL)?;
+    // SAFETY: fsopen with NUL-terminated fs name.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::syscall(libc::SYS_fsopen, name.as_ptr(), flags as libc::c_uint) };
+    if ret < 0 {
+        return Err(errno_last());
+    }
+    // SAFETY: fresh fd from fsopen.
+    #[allow(unsafe_code)]
+    Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) })
+}
+
+/// `fsconfig(fd, cmd, key, value, aux)`.
+pub fn fsconfig(
+    fd: impl std::os::fd::AsFd,
+    cmd: u32,
+    key: Option<&str>,
+    value: Option<&str>,
+    aux: i32,
+) -> Result<(), Errno> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let key_c = key
+        .map(CString::new)
+        .transpose()
+        .map_err(|_| Errno::INVAL)?;
+    let val_c = value
+        .map(CString::new)
+        .transpose()
+        .map_err(|_| Errno::INVAL)?;
+    let key_ptr = key_c
+        .as_ref()
+        .map(|c| c.as_ptr())
+        .unwrap_or(std::ptr::null());
+    let val_ptr = val_c
+        .as_ref()
+        .map(|c| c.as_ptr())
+        .unwrap_or(std::ptr::null());
+    // SAFETY: fsconfig with optional NUL-terminated strings.
+    #[allow(unsafe_code)]
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            fd.as_fd().as_raw_fd(),
+            cmd as libc::c_uint,
+            key_ptr,
+            val_ptr,
+            aux as libc::c_int,
+        )
+    };
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+}
+
+/// `fsmount(fs_fd, flags, attr_flags)`.
+pub fn fsmount(
+    fs_fd: impl std::os::fd::AsFd,
+    flags: u32,
+    attr_flags: u32,
+) -> Result<OwnedFd, Errno> {
+    use std::os::fd::{AsFd, AsRawFd};
+    // SAFETY: fsmount on an open fscontext fd.
+    #[allow(unsafe_code)]
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_fsmount,
+            fs_fd.as_fd().as_raw_fd(),
+            flags as libc::c_uint,
+            attr_flags as libc::c_uint,
+        )
+    };
+    if ret < 0 {
+        return Err(errno_last());
+    }
+    // SAFETY: fresh mount fd from fsmount.
+    #[allow(unsafe_code)]
+    Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) })
+}
+
+/// Open a detached filesystem mount via fsopen → create → fsmount.
+///
+/// Optional `source` and `context` (`context` / `rootcontext` style) are set
+/// as string attributes when provided.
+pub fn fsopen_mount(
+    fstype: &str,
+    source: Option<&str>,
+    context_key: Option<&str>,
+    context_val: Option<&str>,
+) -> Result<OwnedFd, Errno> {
+    let fsfd = fsopen(fstype, FSOPEN_CLOEXEC)?;
+    let src = source.unwrap_or(fstype);
+    let _ = fsconfig(&fsfd, FSCONFIG_SET_STRING, Some("source"), Some(src), 0);
+    if let (Some(key), Some(val)) = (context_key, context_val) {
+        let _ = fsconfig(&fsfd, FSCONFIG_SET_STRING, Some(key), Some(val), 0);
+    }
+    fsconfig(&fsfd, FSCONFIG_CMD_CREATE, None, None, 0)?;
+    fsmount(&fsfd, FSMOUNT_CLOEXEC, 0)
+}

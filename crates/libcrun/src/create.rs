@@ -93,7 +93,18 @@ impl RuntimeContext {
     ///
     /// When `notify_socket` is set, binds that path before create and waits for
     /// `READY=1` after start (systemd notify parity).
+    ///
+    /// With `prefork` (and not `detach`), forks a steward that runs the
+    /// container and reports the exit status (C `LIBCRUN_RUN_OPTIONS_PREFORK`).
     pub fn run(&self, id: &str, bundle: &str) -> Result<i32> {
+        #[cfg(target_os = "linux")]
+        if self.prefork && !self.detach {
+            return run_with_prefork(self, id, bundle);
+        }
+        self.run_direct(id, bundle)
+    }
+
+    fn run_direct(&self, id: &str, bundle: &str) -> Result<i32> {
         let notify_sock = bind_notify_socket(self.notify_socket.as_deref())?;
         let terminal_master = self.create(id, bundle)?;
         self.start(id)?;
@@ -139,10 +150,23 @@ impl RuntimeContext {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
 fn wait_for_file(
     path: &std::path::Path,
     child: libcrun_sys::rustix::process::Pid,
     secs: u64,
+) -> Result<()> {
+    wait_for_file_opts(path, child, secs, false)
+}
+
+/// Wait for `path` to appear. When `allow_child_exit`, the watched process may
+/// exit once the file exists (used for the pidns intermediate).
+#[cfg(target_os = "linux")]
+fn wait_for_file_opts(
+    path: &std::path::Path,
+    child: libcrun_sys::rustix::process::Pid,
+    secs: u64,
+    allow_child_exit: bool,
 ) -> Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let deadline = SystemTime::now()
@@ -158,6 +182,9 @@ fn wait_for_file(
             libcrun_sys::rustix::process::WaitOptions::NOHANG,
         ) {
             Ok(Some(_)) => {
+                if allow_child_exit && path.exists() {
+                    return Ok(());
+                }
                 return Err(Error::Message("container init exited during create".into()));
             }
             Ok(None) => {}
@@ -178,17 +205,64 @@ fn wait_for_file(
     }
 }
 
+/// Prefork steward for `run` (C `LIBCRUN_RUN_OPTIONS_PREFORK` without detach).
+#[cfg(target_os = "linux")]
+fn run_with_prefork(ctx: &RuntimeContext, id: &str, bundle: &str) -> Result<i32> {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+
+    use libcrun_sys::{ForkResult, fork};
+
+    let (r, w): (OwnedFd, OwnedFd) =
+        libcrun_sys::rustix::pipe::pipe_with(libcrun_sys::rustix::pipe::PipeFlags::CLOEXEC)
+            .map_err(|e| Error::Message(format!("prefork pipe: {e}")))?;
+    let mut parent_r = std::fs::File::from(r);
+    let mut child_w = std::fs::File::from(w);
+
+    match fork().map_err(|e| Error::Message(format!("prefork: {e}")))? {
+        ForkResult::Parent(child) => {
+            drop(child_w);
+            // Reap steward; exit status is delivered on the pipe.
+            let _ = wait_container_exit(i64::from(child.as_raw_nonzero().get()));
+            let mut buf = [0_u8; 4];
+            parent_r
+                .read_exact(&mut buf)
+                .map_err(|e| Error::Message(format!("prefork read status: {e}")))?;
+            Ok(i32::from_le_bytes(buf))
+        }
+        ForkResult::Child => {
+            drop(parent_r);
+            // Become session leader so the steward is not tied to the caller tty.
+            let _ = libcrun_sys::rustix::process::setsid();
+            let code = match ctx.run_direct(id, bundle) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("crun-rs prefork: {e}");
+                    if !ctx.keep {
+                        let _ = ctx.delete(id, true);
+                    }
+                    -1
+                }
+            };
+            let _ = child_w.write_all(&code.to_le_bytes());
+            drop(child_w);
+            std::process::exit(if code < 0 { 1 } else { 0 });
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Option<OwnedFd>> {
     use std::os::fd::{AsFd, AsRawFd};
 
     use crun_linux::{
-        apply_masked_and_readonly_paths, apply_mounts, clone_flags, do_pivot_root,
-        enter_namespace_paths, exec_process_with_annotations, plan_namespaces, setup_devices,
-        unshare_namespaces, write_id_mappings,
+        ApplyMountsOpts, apply_deferred_proc_mounts, apply_masked_and_readonly_paths,
+        apply_mounts_with_opts, clone_flags, do_pivot_root, enter_namespace_paths,
+        exec_process_with_annotations, needs_pidns_fork, plan_namespaces, setup_devices,
+        should_delay_pidns, unshare_namespaces, write_id_mappings,
     };
     use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
-    use libcrun_sys::{ForkResult, clone3_or_fork};
+    use libcrun_sys::{ForkResult, clone3_or_fork, fork};
 
     let namespaces = prepared
         .container
@@ -199,6 +273,12 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
         .unwrap_or(&[]);
     let (unshare_flags, specs) =
         plan_namespaces(namespaces).map_err(|e| Error::Message(e.to_string()))?;
+    let delay_pidns = should_delay_pidns(&specs, prepared.container.spec.hooks.as_ref());
+    let pidns_path = specs
+        .iter()
+        .find(|s| s.type_name == "pid" && s.path.is_some())
+        .and_then(|s| s.path.clone());
+    let do_pidns_fork = needs_pidns_fork(&specs, unshare_flags) || delay_pidns;
 
     let rootfs = prepared
         .container
@@ -223,6 +303,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
     let sync_userns = prepared.state_dir.join("userns-wait");
     let sync_maps = prepared.state_dir.join("userns-done");
     let sync_ok = prepared.state_dir.join("create-sync");
+    let sync_init_pid = prepared.state_dir.join("init-pid");
     let need_userns = unshare_flags & clone_flags::NEWUSER != 0;
     let created_netns = unshare_flags & clone_flags::NEWNET != 0
         || specs
@@ -280,7 +361,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
 
     match fork_result {
         ForkResult::Parent(child) => {
-            let pid = child.as_raw_nonzero().get() as i64;
+            let intermediate_pid = child.as_raw_nonzero().get() as i64;
             let parent_console = console_pair.map(|(a, b)| {
                 drop(b);
                 a
@@ -290,13 +371,31 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                 let linux = prepared.container.spec.linux.as_ref();
                 let uids = linux.and_then(|l| l.uid_mappings.as_deref()).unwrap_or(&[]);
                 let gids = linux.and_then(|l| l.gid_mappings.as_deref()).unwrap_or(&[]);
-                write_id_mappings(pid as i32, uids, gids)
+                write_id_mappings(intermediate_pid as i32, uids, gids)
                     .map_err(|e| Error::Message(e.to_string()))?;
                 fs::write(&sync_maps, b"ok")?;
                 let _ = fs::remove_file(&sync_userns);
             }
 
-            wait_for_file(&sync_ok, child, 60)?;
+            // When a pidns fork is required, the intermediate exits after writing
+            // the real init pid; then wait for sync_ok against that init.
+            let pid = if do_pidns_fork {
+                wait_for_file_opts(&sync_init_pid, child, 60, true)?;
+                let raw = fs::read_to_string(&sync_init_pid)
+                    .map_err(|e| Error::Message(format!("read init-pid: {e}")))?;
+                let init = raw
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| Error::Message(format!("invalid init-pid `{raw}`")))?;
+                let init_pid = libcrun_sys::rustix::process::Pid::from_raw(init as i32)
+                    .ok_or_else(|| Error::Message("invalid init pid".into()))?;
+                wait_for_file(&sync_ok, init_pid, 60)?;
+                let _ = fs::remove_file(&sync_init_pid);
+                init
+            } else {
+                wait_for_file(&sync_ok, child, 60)?;
+                intermediate_pid
+            };
 
             let terminal_master = if let Some(ref sock) = parent_console {
                 Some(
@@ -311,21 +410,25 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
             let resources = linux.and_then(|l| l.resources.as_ref());
             let cgroups_path = linux.and_then(|l| l.cgroups_path.as_deref());
 
-            let (cgroup_path, scope) = if force_no_cgroup {
+            let (mut cgroup_path, scope) = if force_no_cgroup {
                 (String::new(), String::new())
             } else if systemd_cgroup {
+                let subgroup = crate::annotations::systemd_subgroup(
+                    prepared.container.spec.annotations.as_ref(),
+                );
                 let st = crun_cgroup::enter_systemd(
                     &prepared.id,
                     cgroups_path,
                     pid as i32,
                     resources,
                     false,
+                    subgroup,
                 )
                 .map_err(|e| Error::Message(e.to_string()))?;
                 (st.path, st.scope)
             } else {
                 let path = if let Some(ref p) = pre_path {
-                    if joined_cgroup {
+                    if joined_cgroup && !do_pidns_fork {
                         if let Some(res) = resources {
                             let _ = crun_cgroup::update_cgroup_resources(p, res);
                         }
@@ -346,12 +449,22 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                         cgroups_path,
                         pid as i32,
                         resources,
-                        joined_cgroup,
+                        joined_cgroup && !do_pidns_fork,
                     )
                     .map_err(|e| Error::Message(e.to_string()))?
                 };
                 (path, String::new())
             };
+
+            if let Some(delegated) = crun_cgroup::apply_delegate_cgroup(
+                pid as i32,
+                &cgroup_path,
+                crate::annotations::delegate_cgroup(prepared.container.spec.annotations.as_ref()),
+            )
+            .map_err(|e| Error::Message(e.to_string()))?
+            {
+                cgroup_path = delegated;
+            }
 
             if let Some(ref devices) = linux.and_then(|l| l.net_devices.as_ref()) {
                 crun_linux::move_network_devices(devices, pid as i32)
@@ -431,12 +544,24 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                 b
             });
             let child_result = (|| -> Result<()> {
-                enter_namespace_paths(&specs).map_err(|e| Error::Message(e.to_string()))?;
+                // When delaying pidns, join every path except pid first.
+                let early_specs: Vec<_> = if delay_pidns {
+                    specs
+                        .iter()
+                        .filter(|s| s.type_name != "pid")
+                        .cloned()
+                        .collect()
+                } else {
+                    specs.clone()
+                };
+                enter_namespace_paths(&early_specs).map_err(|e| Error::Message(e.to_string()))?;
 
                 let mut flags = unshare_flags;
                 // Delay cgroup ns until after mounts/pivot (C enter_cgroup_ns).
                 let want_cgroupns = flags & clone_flags::NEWCGROUP != 0;
                 flags &= !clone_flags::NEWCGROUP;
+                // NEWPID only takes effect for children — unshare now, fork later.
+                let unshared_pidns = flags & clone_flags::NEWPID != 0;
                 if need_userns {
                     unshare_namespaces(clone_flags::NEWUSER)
                         .map_err(|e| Error::Message(e.to_string()))?;
@@ -456,6 +581,9 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                 if flags != 0 {
                     unshare_namespaces(flags).map_err(|e| Error::Message(e.to_string()))?;
                 }
+                debug_assert!(
+                    unshared_pidns || !do_pidns_fork || delay_pidns || pidns_path.is_some()
+                );
 
                 if let Some(ref linux) = prepared.container.spec.linux {
                     if let Some(ref offsets) = linux.time_offsets {
@@ -482,6 +610,19 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                     || specs
                         .iter()
                         .any(|s| s.type_name == "mount" && s.path.is_none());
+                let defer_proc = do_pidns_fork || delay_pidns;
+                let mut deferred_proc: Vec<crun_oci_spec::Mount> = Vec::new();
+                let mount_opts = {
+                    let ann = prepared.container.spec.annotations.as_ref();
+                    let linux = prepared.container.spec.linux.as_ref();
+                    ApplyMountsOpts {
+                        prefer_fsopen: true,
+                        defer_proc,
+                        context_type: crate::annotations::mount_context_type(ann),
+                        mount_label: linux.and_then(|l| l.mount_label.as_deref()),
+                        force_cgroup_v1_dest: crate::annotations::force_cgroup_v1_dest(ann),
+                    }
+                };
                 if has_mnt {
                     // Make rootfs a mount point (C: MS_BIND|MS_REC|MS_PRIVATE on itself).
                     let root = rootfs_path.to_string_lossy();
@@ -494,11 +635,12 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                         .map_err(|e| Error::Message(e.to_string()))?;
                     if let Some(ref mounts) = prepared.container.spec.mounts {
                         let linux = prepared.container.spec.linux.as_ref();
-                        apply_mounts(
+                        deferred_proc = apply_mounts_with_opts(
                             &rootfs_path,
                             mounts,
                             linux.and_then(|l| l.uid_mappings.as_deref()),
                             linux.and_then(|l| l.gid_mappings.as_deref()),
+                            &mount_opts,
                         )
                         .map_err(|e| Error::Message(e.to_string()))?;
                     }
@@ -543,6 +685,45 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
 
                 crun_linux::enter_cgroup_ns(want_cgroupns)
                     .map_err(|e| Error::Message(e.to_string()))?;
+
+                // Delayed join of an existing pidns after mounts/pivot.
+                if delay_pidns {
+                    if let Some(ref path) = pidns_path {
+                        let delayed = [crun_linux::NamespaceSpec {
+                            type_name: "pid".into(),
+                            flags: clone_flags::NEWPID,
+                            path: Some(path.clone()),
+                        }];
+                        enter_namespace_paths(&delayed)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                }
+
+                // setns/unshare(NEWPID) only affects children — fork so init is in the pidns.
+                if do_pidns_fork {
+                    match fork().map_err(|e| Error::Message(format!("pidns fork: {e}")))? {
+                        ForkResult::Parent(init) => {
+                            let init_i = i64::from(init.as_raw_nonzero().get());
+                            fs::write(&sync_init_pid, format!("{init_i}"))?;
+                            // Intermediate exits; parent watches init via sync_init_pid.
+                            std::process::exit(0);
+                        }
+                        ForkResult::Child => {}
+                    }
+                }
+
+                // Proc mounts opened/moved after the process is in the target pidns.
+                if !deferred_proc.is_empty() {
+                    let mut proc_opts = mount_opts.clone();
+                    proc_opts.defer_proc = false;
+                    proc_opts.prefer_fsopen = true;
+                    apply_deferred_proc_mounts(
+                        std::path::Path::new("/"),
+                        &deferred_proc,
+                        &proc_opts,
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))?;
+                }
 
                 if let Some(ref hostname) = prepared.container.spec.hostname {
                     libcrun_sys::rustix::system::sethostname(hostname.as_bytes())
@@ -634,7 +815,11 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                     .linux
                     .as_ref()
                     .and_then(|l| l.seccomp.as_ref());
-                crun_seccomp::apply_seccomp(seccomp).map_err(|e| Error::Message(e.to_string()))?;
+                let fail_unknown = crate::annotations::seccomp_fail_unknown_syscall(
+                    prepared.container.spec.annotations.as_ref(),
+                );
+                crun_seccomp::apply_seccomp(seccomp, fail_unknown)
+                    .map_err(|e| Error::Message(e.to_string()))?;
 
                 crun_linux::apply_process_lsm(&process)
                     .map_err(|e| Error::Message(e.to_string()))?;
@@ -753,7 +938,11 @@ fn validate_terminal_options(ctx: &RuntimeContext, prepared: &PreparedCreate) ->
         .as_ref()
         .and_then(|p| p.terminal)
         == Some(true);
-    if wants_tty && ctx.detach && ctx.console_socket.is_none() {
+    if !wants_tty || ctx.console_socket.is_some() {
+        return Ok(());
+    }
+    // Non-detach `run` can use an internal socketpair; create/detach need the socket.
+    if ctx.detach {
         return Err(Error::Message(
             "use --console-socket with --detach when a terminal is used".into(),
         ));

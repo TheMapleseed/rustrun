@@ -22,11 +22,17 @@ impl std::fmt::Display for SeccompError {
 impl std::error::Error for SeccompError {}
 
 /// Apply OCI seccomp profile to the current process (no-op if `None`).
-pub fn apply_seccomp(seccomp: Option<&LinuxSeccomp>) -> Result<(), SeccompError> {
+///
+/// When `fail_unknown_syscall` is true (`run.oci.seccomp_fail_unknown_syscall`),
+/// unknown syscall names are hard errors instead of warnings.
+pub fn apply_seccomp(
+    seccomp: Option<&LinuxSeccomp>,
+    fail_unknown_syscall: bool,
+) -> Result<(), SeccompError> {
     let Some(seccomp) = seccomp else {
         return Ok(());
     };
-    apply_seccomp_inner(seccomp)
+    apply_seccomp_inner(seccomp, fail_unknown_syscall)
 }
 
 #[cfg(feature = "native")]
@@ -96,7 +102,10 @@ fn parse_compare_op(op: &str) -> Result<libseccomp::ScmpCompareOp, SeccompError>
 }
 
 #[cfg(feature = "native")]
-fn apply_seccomp_inner(seccomp: &LinuxSeccomp) -> Result<(), SeccompError> {
+fn apply_seccomp_inner(
+    seccomp: &LinuxSeccomp,
+    fail_unknown_syscall: bool,
+) -> Result<(), SeccompError> {
     use libseccomp::{ScmpFilterContext, ScmpSyscall};
 
     let default_errno = seccomp.default_errno_ret.unwrap_or(1);
@@ -154,6 +163,11 @@ fn apply_seccomp_inner(seccomp: &LinuxSeccomp) -> Result<(), SeccompError> {
             for name in names {
                 let syscall = match ScmpSyscall::from_name(name) {
                     Ok(s) => s,
+                    Err(_) if fail_unknown_syscall => {
+                        return Err(SeccompError::Message(format!(
+                            "unknown seccomp syscall `{name}`"
+                        )));
+                    }
                     Err(_) => {
                         eprintln!("crun-rs: unknown seccomp syscall `{name}` ignored");
                         continue;
@@ -237,7 +251,10 @@ fn send_listener_fd(
 }
 
 #[cfg(not(feature = "native"))]
-fn apply_seccomp_inner(_seccomp: &LinuxSeccomp) -> Result<(), SeccompError> {
+fn apply_seccomp_inner(
+    _seccomp: &LinuxSeccomp,
+    _fail_unknown_syscall: bool,
+) -> Result<(), SeccompError> {
     Err(SeccompError::Message(
         "seccomp support not built (enable crun-seccomp feature `native`)".into(),
     ))
@@ -249,6 +266,6 @@ mod tests {
 
     #[test]
     fn none_is_ok() {
-        assert!(apply_seccomp(None).is_ok());
+        assert!(apply_seccomp(None, false).is_ok());
     }
 }

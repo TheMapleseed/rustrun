@@ -18,6 +18,8 @@ impl RuntimeContext {
         let mounts = load_mounts_file(file)?;
         crun_linux::make_runtime_mounts(status.pid as i32, &mounts)
             .map_err(|e| Error::Message(e.to_string()))?;
+        crun_linux::restrict_mounts_in_container(status.pid as i32, &mounts)
+            .map_err(|e| Error::Message(e.to_string()))?;
         Ok(())
     }
 

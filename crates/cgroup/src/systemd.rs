@@ -49,6 +49,9 @@ pub struct SystemdCgroupStatus {
 }
 
 /// Move `pid` into a transient systemd scope (feature `systemd`).
+///
+/// When `subgroup` is set (`run.oci.systemd.subgroup`), creates that directory
+/// under the scope and moves `pid` into it.
 #[cfg(feature = "systemd")]
 pub fn enter_systemd(
     id: &str,
@@ -56,6 +59,7 @@ pub fn enter_systemd(
     pid: i32,
     resources: Option<&LinuxResources>,
     user: bool,
+    subgroup: Option<&str>,
 ) -> Result<SystemdCgroupStatus, CgroupError> {
     use zbus::blocking::Connection;
     use zbus::zvariant::{ObjectPath, OwnedValue, Value};
@@ -105,7 +109,15 @@ pub fn enter_systemd(
         )
         .map_err(|e| CgroupError::Message(format!("StartTransientUnit `{scope}`: {e}")))?;
 
-    let path = read_unified_cgroup_for_pid(pid).unwrap_or_else(|| format!("/{scope}"));
+    let mut path = read_unified_cgroup_for_pid(pid).unwrap_or_else(|| format!("/{scope}"));
+    if let Some(sub) = subgroup.filter(|s| !s.is_empty() && *s != ".") {
+        let sub_path = format!("{}/{}", path.trim_end_matches('/'), sub.trim_matches('/'));
+        let abs = format!("{}{}", crate::mode::CGROUP_ROOT, sub_path);
+        std::fs::create_dir_all(&abs)
+            .map_err(|e| CgroupError::Message(format!("create systemd subgroup `{abs}`: {e}")))?;
+        crate::move_pid::move_process_to_cgroup(pid, &sub_path, None)?;
+        path = sub_path;
+    }
     if let Some(res) = resources {
         let _ = update_cgroup_resources(&path, res);
     }
@@ -130,6 +142,7 @@ pub fn enter_systemd(
     _pid: i32,
     _resources: Option<&LinuxResources>,
     _user: bool,
+    _subgroup: Option<&str>,
 ) -> Result<SystemdCgroupStatus, CgroupError> {
     Err(CgroupError::Message(
         "systemd cgroup support not built (enable crun-cgroup feature `systemd`)".into(),

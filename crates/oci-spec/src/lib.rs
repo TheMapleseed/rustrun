@@ -137,6 +137,7 @@ pub struct Linux {
     pub devices: Option<Vec<LinuxDevice>>,
     pub masked_paths: Option<Vec<String>>,
     pub readonly_paths: Option<Vec<String>>,
+    pub mount_label: Option<String>,
     pub sysctl: Option<HashMap<String, String>>,
     pub seccomp: Option<LinuxSeccomp>,
     pub personality: Option<LinuxPersonality>,

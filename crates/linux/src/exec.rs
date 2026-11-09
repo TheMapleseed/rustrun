@@ -69,8 +69,7 @@ pub fn exec_process_with_annotations(
         .map_err(|e| ExecError::Message(e.to_string()))?;
 
     let cwd = process.cwd.as_deref().unwrap_or("/");
-    libcrun_sys::rustix::process::chdir(cwd)
-        .map_err(|e| ExecError::Message(format!("chdir `{cwd}`: {e}")))?;
+    crate::chdir::safe_chdir(cwd).map_err(|e| ExecError::Message(e.to_string()))?;
 
     let mut cmd = Command::new(OsStr::new(&args[0]));
     if args.len() > 1 {
@@ -80,7 +79,8 @@ pub fn exec_process_with_annotations(
     for (k, v) in env_map(process) {
         cmd.env(k, v);
     }
-    cmd.current_dir(cwd);
+    // cwd already applied via safe_chdir; keep Command consistent.
+    cmd.current_dir(".");
 
     let err = cmd.exec();
     Err(ExecError::Message(format!("exec `{}`: {err}", args[0])))

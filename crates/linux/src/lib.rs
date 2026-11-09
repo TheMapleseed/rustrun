@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod caps;
+mod chdir;
 mod descriptors;
 mod devices;
 mod exec;
@@ -35,6 +36,7 @@ mod timens;
 mod userns;
 
 pub use caps::{CapsError, apply_capabilities, apply_process_security};
+pub use chdir::{ChdirError, safe_chdir};
 pub use descriptors::{
     DescriptorsError, parse_external_descriptors, restore_external_descriptors,
     save_external_descriptors,
@@ -60,7 +62,7 @@ pub use mount_flags::{
 };
 pub use namespace::{
     NamespaceError, NamespaceSpec, clone_flags, enter_cgroup_ns, enter_namespace_paths,
-    find_namespace, join_process_namespaces, plan_namespaces, should_delay_pidns,
+    find_namespace, join_process_namespaces, needs_pidns_fork, plan_namespaces, should_delay_pidns,
     unshare_namespaces,
 };
 pub use network::{NetworkError, configure_network, move_network_devices};
@@ -70,8 +72,13 @@ pub use personality::{PersonalityError, set_personality};
 pub use pidfd::{PidfdError, handle_pidfd_receiver};
 pub use pivot::{PivotError, do_pivot_root, reopen_dev_null};
 pub use rlimits::{RlimitError, set_rlimits};
-pub use rootfs::{RootfsError, apply_mount, apply_mounts};
-pub use runtime_mounts::{RuntimeMountError, destroy_runtime_mounts, make_runtime_mounts};
+pub use rootfs::{
+    ApplyMountsOpts, RootfsError, apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts,
+    apply_mounts, apply_mounts_with_opts, is_proc_mount, partition_proc_mounts,
+};
+pub use runtime_mounts::{
+    RuntimeMountError, destroy_runtime_mounts, make_runtime_mounts, restrict_mounts_in_container,
+};
 pub use scheduler::{
     SchedulerError, apply_exec_cpu_affinity_final, apply_exec_cpu_affinity_initial,
     cpuset_string_to_bitmask, reset_cpu_affinity, set_cpu_affinity_from_string, set_scheduler,
@@ -83,7 +90,7 @@ pub use terminal::{
 };
 pub use terminal_proxy::{ProxyError, wait_with_terminal_proxy};
 pub use timens::{TimensError, apply_time_offsets};
-pub use userns::{UsernsError, write_id_mappings};
+pub use userns::{UsernsError, write_id_mappings, write_id_mappings_with_host};
 
 use crun_utils as _;
 use libcrun_sys as _;

@@ -14,6 +14,8 @@ mod linux_affinity;
 #[cfg(target_os = "linux")]
 mod linux_fdpass;
 #[cfg(target_os = "linux")]
+mod linux_fsopen;
+#[cfg(target_os = "linux")]
 mod linux_ioprio;
 #[cfg(target_os = "linux")]
 mod linux_mempolicy;
@@ -23,6 +25,8 @@ mod linux_misc;
 mod linux_mount;
 #[cfg(target_os = "linux")]
 mod linux_netlink;
+#[cfg(target_os = "linux")]
+mod linux_openat2;
 #[cfg(target_os = "linux")]
 mod linux_pidfd;
 #[cfg(target_os = "linux")]
@@ -38,6 +42,11 @@ mod linux_term;
 pub use linux_affinity::{reset_cpu_affinity_mask, set_cpu_affinity_bytes};
 #[cfg(target_os = "linux")]
 pub use linux_fdpass::{recv_fd, recv_fd_as, send_fd, send_fd_as};
+#[cfg(target_os = "linux")]
+pub use linux_fsopen::{
+    FSCONFIG_CMD_CREATE, FSCONFIG_SET_FLAG, FSCONFIG_SET_STRING, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC,
+    fsconfig, fsmount, fsopen, fsopen_mount,
+};
 #[cfg(target_os = "linux")]
 pub use linux_ioprio::{
     IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, IOPRIO_CLASS_NONE, IOPRIO_CLASS_RT, IOPRIO_WHO_PROCESS,
@@ -59,6 +68,11 @@ pub use linux_mount::{
 pub use linux_netlink::{
     SavedIfAddr, configure_saved_addrs, get_permanent_global_addrs, if_nametoindex,
     move_link_to_netns, open_netlink_route, set_named_interface_up,
+};
+#[cfg(target_os = "linux")]
+pub use linux_openat2::{
+    RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
+    openat2,
 };
 #[cfg(target_os = "linux")]
 pub use linux_pidfd::pidfd_open;

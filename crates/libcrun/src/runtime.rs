@@ -35,6 +35,11 @@ pub struct RuntimeContext {
     pub config: String,
     /// On `run`, do not delete the container after it exits (C `--keep`).
     pub keep: bool,
+    /// Prefork steward process before create/run (C `LIBCRUN_*_OPTIONS_PREFORK`).
+    ///
+    /// When set on `run` without `--detach`, an intermediate child becomes a
+    /// session leader and reports the exit status over a pipe.
+    pub prefork: bool,
 }
 
 impl Default for RuntimeContext {
@@ -54,6 +59,7 @@ impl Default for RuntimeContext {
             console_socket: None,
             config: "config.json".into(),
             keep: false,
+            prefork: false,
         }
     }
 }

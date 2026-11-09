@@ -198,19 +198,39 @@ pub fn enter_cgroup_ns(_want: bool) -> Result<(), NamespaceError> {
     Ok(())
 }
 
-/// Whether a delayed pid-namespace fork is needed (join existing pidns after
-/// mounts so `/proc` from the host stays usable during setup).
+/// Whether a delayed pid-namespace join is desirable (join existing pidns after
+/// mounts so host `/proc` stays usable during setup).
 ///
-/// Full sync-socket protocol still open; this is the detection half of
-/// C `libcrun_container_delayed_pidns_fork`.
-pub fn should_delay_pidns(specs: &[NamespaceSpec]) -> bool {
+/// Mirrors C `can_delay_pidns_fork`: disabled when early hooks need the
+/// container PID before pivot.
+pub fn should_delay_pidns(specs: &[NamespaceSpec], hooks: Option<&crun_oci_spec::Hooks>) -> bool {
     let joining_pid = specs
         .iter()
         .any(|s| s.type_name == "pid" && s.path.is_some());
     let creating_mnt = specs
         .iter()
         .any(|s| s.type_name == "mount" && s.path.is_none());
-    joining_pid && creating_mnt
+    if !(joining_pid && creating_mnt) {
+        return false;
+    }
+    if let Some(h) = hooks {
+        let early = h.prestart.as_ref().is_some_and(|v| !v.is_empty())
+            || h.create_runtime.as_ref().is_some_and(|v| !v.is_empty())
+            || h.create_container.as_ref().is_some_and(|v| !v.is_empty());
+        if early {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when the create path must fork after entering/creating a PID namespace
+/// (setns/unshare NEWPID only affect children).
+pub fn needs_pidns_fork(specs: &[NamespaceSpec], unshare_flags: u64) -> bool {
+    (unshare_flags & clone_flags::NEWPID) != 0
+        || specs
+            .iter()
+            .any(|s| s.type_name == "pid" && s.path.is_some())
 }
 
 #[cfg(test)]
@@ -240,5 +260,23 @@ mod tests {
         assert_eq!(flags, clone_flags::NEWPID);
         assert_eq!(specs.len(), 2);
         assert!(specs[1].path.is_some());
+    }
+
+    #[test]
+    fn delay_pidns_when_joining_pid_and_creating_mnt() {
+        let specs = vec![
+            NamespaceSpec {
+                type_name: "pid".into(),
+                flags: clone_flags::NEWPID,
+                path: Some("/proc/1/ns/pid".into()),
+            },
+            NamespaceSpec {
+                type_name: "mount".into(),
+                flags: clone_flags::NEWNS,
+                path: None,
+            },
+        ];
+        assert!(should_delay_pidns(&specs, None));
+        assert!(needs_pidns_fork(&specs, 0));
     }
 }

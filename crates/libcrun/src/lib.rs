@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod annotations;
 mod container_api;
 mod create;
 mod error;
@@ -17,6 +18,10 @@ mod runtime;
 mod spec;
 mod start;
 
+pub use annotations::{
+    delegate_cgroup, find_annotation, force_cgroup_v1, force_cgroup_v1_dest, handler_name,
+    mount_context_type, seccomp_fail_unknown_syscall, systemd_subgroup,
+};
 pub use container_api::{Container, LoadError};
 pub use error::{Error, Result};
 pub use exec::ExecOptions;

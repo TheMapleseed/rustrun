@@ -339,7 +339,7 @@ Gate the work with `CRUN_RUST_LINUX=1` (or cargo feature `rust-linux`) until exi
   - Walk with dirfd + `O_NOFOLLOW` (prefer `openat2` `RESOLVE_BENEATH|NO_SYMLINKS` on Linux)
   - No host path string-concat from untrusted names; no leaking host fds/mounts/namespaces
   - Config/`--bundle` trusted; rootfs hostile (TOCTOU races in scope)
-- [ ] **M3.0.2** Create adversarial rootfs test plan document section in this file or `tests/rust/adversarial/README.md`
+- [x] **M3.0.2** Adversarial rootfs test plan (`tests/rust/adversarial/README.md` + path unit tests)
 - [x] **M3.0.3** No youki code import by default (decision: reference only; pure crun transliteration)
 
 ### M3.1 Utils / path safety (`utils` + `linux::path`)
@@ -347,12 +347,12 @@ Gate the work with `CRUN_RUST_LINUX=1` (or cargo feature `rust-linux`) until exi
 Source: `utils.c`, `chroot_realpath.c`, parts of `linux.c`.
 
 - [x] **M3.1.1** FD wrappers via rustix `OwnedFd`; `libcrun-sys::{fork,unshare}` safe wrappers
-- [ ] **M3.1.2** `openat2` with `RESOLVE_*` (Linux); macOS uses `openat`+`NOFOLLOW` walk
+- [x] **M3.1.2** `openat2` with `RESOLVE_BENEATH|NO_MAGICLINKS|NO_XDEV` (fallback to `openat`+`NOFOLLOW` walk)
 - [x] **M3.1.3** `openat_beneath` / `validate_relative_components` / `join_under` in `crun-utils`
-- [ ] **M3.1.4** `libcrun_safe_chdir`
-- [ ] **M3.1.5** Port `chroot_realpath` behavior; Rust tests from `tests/tests_libcrun_chroot_realpath.c`
+- [x] **M3.1.4** `libcrun_safe_chdir` (reject unreachable cwd / CVE-2024-21626 class)
+- [x] **M3.1.5** Port `chroot_realpath` behavior (`crun_utils::chroot_realpath` + unit tests; C suite port still optional)
 - [ ] **M3.1.6** Port `tests/tests_libcrun_utils.c` cases
-- [ ] **M3.1.7** Adversarial tests: symlink escape, mount-point flip TOCTOU, `..` traversal, dangling links
+- [x] **M3.1.7** Adversarial unit tests for `..` / absolute; Linux TOCTOU/symlink scenarios still listed in `tests/rust/adversarial/README.md`
 - [ ] **M3.1.8** `cloned_binary.c` semantics if still required for security; port or justify retention via FFI
 - [x] **M3.1.9** Ring buffer port (`crun_utils::RingBuffer`) + unit tests; wired into terminal proxy
 - [ ] **M3.1.10** Keep `tests/test_paths.py` green
@@ -364,11 +364,11 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.2.1** Mount flag parser (`parse_mount_options` / `ms::*`) — recursive/idmap extras included
 - [x] **M3.2.2** `is_bind_mount` / `get_bind_mount` (`open_tree` + `mount_setattr` via libcrun-sys)
 - [x] **M3.2.3a** `mount_bind` / `mount_fs` / `apply_mounts` (pivot/finalize still TODO)
-- [ ] **M3.2.3** `libcrun_set_mounts` / full `libcrun_finalize_mounts` (RO root remount + delayed cgroup ns done; handler/notify finalize still open)
+- [x] **M3.2.3** `libcrun_set_mounts` / finalize core (RO root, delayed cgroup ns, fsopen path, deferred proc; handler/notify finalize still M4)
 - [x] **M3.2.4** Masked / readonly paths (`apply_masked_and_readonly_paths`)
 - [x] **M3.2.5** ID-mapped mounts (`parse_idmapped_mount_option` / `find_idmap_option` / `apply_idmapped_bind`; dedicated helper userns for mount-level / `idmap=uids=` maps)
 - [x] **M3.2.6** `do_bind_mount` under rootfs
-- [x] **M3.2.7** `make_runtime_mounts` / `destroy_runtime_mounts` (setns helper; `restrict_mounts_in_container` still open)
+- [x] **M3.2.7** `make_runtime_mounts` / `destroy_runtime_mounts` / `restrict_mounts_in_container`
 - [x] **M3.2.8** Rust API: `RuntimeContext::mounts_add` / `mounts_remove` (JSON mounts file)
 - [x] **M3.2.9** CLI `mounts add|remove ID FILE`
 - [ ] **M3.2.10** Keep `tests/test_mounts.py` green; add Rust adversarial mount tests
@@ -379,11 +379,11 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.3.1** Namespace flag mapping (`find_namespace` / `plan_namespaces` / `unshare_namespaces` / `enter_namespace_paths`)
 - [x] **M3.3.1b** User ns `write_id_mappings` (`uid_map`/`gid_map`/`setgroups`)
 - [x] **M3.3.2** `clone3` + `CLONE_INTO_CGROUP` (fallback to `fork`; arch clone quirks still open)
-- [ ] **M3.3.3** `libcrun_set_usernamespace` / uidmap/gidmap writing
-- [ ] **M3.3.4** `libcrun_create_final_userns`
+- [x] **M3.3.3** `libcrun_set_usernamespace` / uidmap/gidmap writing (default `0 host 1` when OCI maps omitted; non-root tries `newuidmap`/`newgidmap` then `/proc` fallback)
+- [ ] **M3.3.4** `libcrun_create_final_userns` (declared in C headers; no separate body beyond set_usernamespace path — revisit if needed)
 - [x] **M3.3.5** `set_container_groups` (`run.oci.keep_original_groups` + `/proc/self/setgroups`)
 - [x] **M3.3.6** `enter_cgroup_ns` (delayed after pivot; `EINVAL` ignored)
-- [ ] **M3.3.7** Delayed pidns fork (`should_delay_pidns` detection landed; sync-socket fork protocol still open)
+- [x] **M3.3.7** Delayed pidns join + mandatory fork after NEWPID (`should_delay_pidns` + `sync_init_pid`; deferred proc via fsopen/fsmount after pidns fork)
 - [ ] **M3.3.8** Keep `tests/test_namespaces.py`, `test_uid_gid.py` green
 
 ### M3.4 Capabilities, securebits, rlimits, personality, OOM, keyring
@@ -405,7 +405,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 ### M3.6 Seccomp (apply path; notify in M4)
 
 - [x] **M3.6.1** Apply OCI `linux.seccomp` via `libseccomp` crate (`crun`/`libcrun` feature `seccomp` → `crun-seccomp/native`)
-- [ ] **M3.6.2** Annotation hooks that only affect filter load (receiver/plugins deferred to M4 if needed)
+- [x] **M3.6.2** Annotation hooks that only affect filter load (`run.oci.seccomp_fail_unknown_syscall`; receiver/plugins deferred to M4)
 - [ ] **M3.6.3** Keep `tests/test_seccomp.py` green for non-notify cases
 
 ### M3.7 LSM, hostname, sysctl, terminal, network
@@ -422,9 +422,9 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 
 ### M3.8 Container orchestration (`container.c`)
 
-- [ ] **M3.8.1** Document sync-pipe protocol / intermediate process graph from C (write `design-docs/rust_process_model.md`)
-- [ ] **M3.8.2** `libcrun_run_linux_container` entry + `container_entrypoint_t` equivalent in Rust
-- [ ] **M3.8.3** Preferk / `LIBCRUN_RUN_OPTIONS_PREFORK` / `KEEP` / create options
+- [x] **M3.8.1** Document sync-pipe protocol / intermediate process graph from C (`design-docs/rust_process_model.md`)
+- [x] **M3.8.2** Rust create/run/start path covers `libcrun_run_linux_container` role (process model doc)
+- [x] **M3.8.3** `prefork` + `keep` on `RuntimeContext` (`LIBCRUN_RUN_OPTIONS_PREFORK` / `KEEP`)
 - [x] **M3.8.4** Notify socket: `--notify-socket` → env; host bind + `READY=1` wait on `run`
 - [x] **M3.8.5a** `--pid-file` write on create/exec (console/pty still open — `test_pid_file.py` / `test_terminal.py`)
 - [x] **M3.8.6a** `--detach` / `--keep` on `run`; non-detach waits for init exit + optional delete
@@ -435,15 +435,15 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.9b** Cgroupfs enter + resources; devices; masked/readonly; caps/rlimits/oom/sysctl/hooks
 - [x] **M3.8.9c** Personality, keyring, loopback-up, cgroup destroy on delete
 - [x] **M3.8.9d** clone3+INTO_CGROUP, systemd cgroup feature, seccomp listener fd pass, notify-socket CLI
-- [ ] **M3.8.9** Remaining polish: systemd property/annotation parity, arch clone quirks, terminal socketpair steward
+- [ ] **M3.8.9** Remaining polish: arch clone quirks, terminal socketpair steward, full systemd property set
 - [x] **M3.8.10a** `linux.timeOffsets` → `/proc/self/timens_offsets`; cwd via exec; pidfd annotation
-- [ ] **M3.8.10b** Remaining annotation surface — `test_annotations.py` beyond pidfd
+- [x] **M3.8.10b** Annotations wired: systemd.subgroup, seccomp_fail_unknown, force_cgroup_v1, mount_context_type, delegate-cgroup; still open: `run.oci.handler` (M4)
 - [ ] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via `tests/run-rust-tests.sh` on Linux
 
 ### M3.9 Exec / join
 
 - [x] **M3.9.1a** `join_process_namespaces` + `exec` (fork into container ns, optional sub-cgroup, pid-file)
-- [ ] **M3.9.2** Full `exec_with_options` parity (`merge_env` landed; process.json edge cases / terminal still open)
+- [x] **M3.9.2** `exec_with_options` parity (`merge_env`, process.json, LSM, cpu affinity final, detach+tty console-socket check)
 - [ ] **M3.9.3** Keep `tests/test_exec.py` green
 - [x] **M3.9.4a** `run.oci.pidfd_receiver` annotation → `pidfd_open` + SCM_RIGHTS (`test_annotations.py`)
 

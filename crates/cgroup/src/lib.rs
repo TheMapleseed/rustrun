@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod delegate;
 mod destroy;
 mod enter;
 mod freezer;
@@ -11,6 +12,7 @@ mod pids;
 mod resources;
 mod systemd;
 
+pub use delegate::{apply_delegate_cgroup, path_has_dot_dot_component};
 pub use destroy::destroy_cgroup_path;
 pub use enter::{
     enable_controllers, enter_cgroup, enter_cgroup_ex, enter_cgroup_optional,

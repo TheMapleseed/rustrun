@@ -181,6 +181,12 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     ForkResult::Child => {
                         libcrun_sys::rustix::process::setsid()
                             .map_err(|e| Error::Message(format!("setsid: {e}")))?;
+                        if process.terminal == Some(true) && ctx.console_socket.is_none() && detach
+                        {
+                            return Err(Error::Message(
+                                "use --console-socket with --detach when a terminal is used".into(),
+                            ));
+                        }
                         if let Some(master) = crun_linux::set_terminal(&process)
                             .map_err(|e| Error::Message(e.to_string()))?
                         {
@@ -194,11 +200,15 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                 std::mem::forget(master);
                             }
                         }
+                        crun_linux::apply_process_lsm(&process)
+                            .map_err(|e| Error::Message(e.to_string()))?;
                         crun_linux::apply_exec_cpu_affinity_initial(&process)
                             .map_err(|e| Error::Message(e.to_string()))?;
                         crun_linux::close_preserved_fds(preserve_fds, false)
                             .map_err(|e| Error::Message(e.to_string()))?;
                         crun_linux::close_preserved_fds(preserve_fds, true)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        crun_linux::apply_exec_cpu_affinity_final(&process)
                             .map_err(|e| Error::Message(e.to_string()))?;
                         exec_process_with_annotations(&process, annotations.as_ref())
                             .map_err(|e| Error::Message(e.to_string()))

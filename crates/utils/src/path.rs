@@ -71,6 +71,10 @@ pub fn join_under(root: &Path, rel: &Path) -> Result<PathBuf, PathError> {
 
 /// Open `rel` beneath `root_fd` one component at a time with `O_NOFOLLOW`.
 ///
+/// On Linux, prefers `openat2` with `RESOLVE_BENEATH|NO_MAGICLINKS|NO_XDEV`
+/// when the relative path has no `..` (already validated). Falls back to the
+/// component walk when `openat2` is unavailable.
+///
 /// Intermediate components are opened as directories. The final open uses `flags`
 /// plus `CLOEXEC|NOFOLLOW`. Symlink escapes via intermediate names fail.
 pub fn openat_beneath(
@@ -80,6 +84,14 @@ pub fn openat_beneath(
     mode: Mode,
 ) -> Result<OwnedFd, PathError> {
     validate_relative_components(rel)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(fd) = try_openat2_beneath(root_fd.as_fd(), rel, flags, mode)? {
+            return Ok(fd);
+        }
+    }
+
     let comps: Vec<_> = rel
         .components()
         .filter_map(|c| match c {
@@ -120,6 +132,39 @@ pub fn openat_beneath(
     ))
 }
 
+#[cfg(target_os = "linux")]
+fn try_openat2_beneath(
+    root_fd: std::os::fd::BorrowedFd<'_>,
+    rel: &Path,
+    flags: OFlags,
+    mode: Mode,
+) -> Result<Option<OwnedFd>, PathError> {
+    use libcrun_sys::rustix::io::Errno;
+    use libcrun_sys::{RESOLVE_BENEATH, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_XDEV, openat2};
+
+    let Some(rel_s) = rel.to_str() else {
+        return Ok(None);
+    };
+    if rel_s.is_empty() {
+        return Ok(None);
+    }
+    // rustix OFlags/Mode are bitflags; convert via bits() for the syscall.
+    let oflags =
+        u64::from(flags.bits()) | u64::from(libcrun_sys::rustix::fs::OFlags::CLOEXEC.bits());
+    let resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
+    match openat2(
+        Some(root_fd),
+        rel_s,
+        oflags,
+        u64::from(mode.as_raw_mode()),
+        resolve,
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e) if e == Errno::NOSYS || e == Errno::INVAL || e == Errno::OPNOTSUPP => Ok(None),
+        Err(e) => Err(PathError::Io(e)),
+    }
+}
+
 /// Open a path relative to the process cwd (trusted paths only).
 pub fn open_cwd(path: impl AsRef<Path>, flags: OFlags, mode: Mode) -> Result<OwnedFd, PathError> {
     fs::openat(CWD, path.as_ref(), flags | OFlags::CLOEXEC, mode).map_err(Into::into)
@@ -140,5 +185,29 @@ mod tests {
     fn join_under_ok() {
         let p = join_under(Path::new("/rootfs"), Path::new("etc/passwd")).unwrap();
         assert_eq!(p, PathBuf::from("/rootfs/etc/passwd"));
+    }
+
+    #[test]
+    fn adversarial_dotdot_variants() {
+        for bad in ["..", "../", "a/../b", "foo/../../etc", "./../x"] {
+            assert!(
+                validate_relative_components(Path::new(bad)).is_err(),
+                "expected reject for `{bad}`"
+            );
+            assert!(
+                join_under(Path::new("/rootfs"), Path::new(bad)).is_err(),
+                "expected join reject for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_absolute_and_empty_ok() {
+        assert!(validate_relative_components(Path::new("/abs")).is_err());
+        assert!(validate_relative_components(Path::new("")).is_ok());
+        assert!(validate_relative_components(Path::new(".")).is_ok());
+        assert!(validate_relative_components(Path::new("a/./b")).is_ok());
+        let p = join_under(Path::new("/rootfs"), Path::new("a/./b")).unwrap();
+        assert_eq!(p, PathBuf::from("/rootfs/a/b"));
     }
 }

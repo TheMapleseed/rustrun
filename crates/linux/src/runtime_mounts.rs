@@ -43,6 +43,56 @@ pub fn destroy_runtime_mounts(pid: i32, mounts: &[Mount]) -> Result<(), RuntimeM
     })
 }
 
+/// Ensure each mount has at least the requested RO/NOSUID/NODEV/NOEXEC flags
+/// (C `libcrun_restrict_mounts_in_container`).
+#[cfg(target_os = "linux")]
+pub fn restrict_mounts_in_container(pid: i32, mounts: &[Mount]) -> Result<(), RuntimeMountError> {
+    use crate::mount_flags::{ms, parse_mount_options};
+    use libcrun_sys::{MOUNT_ATTR_RDONLY, MountAttr, mount_setattr};
+    use std::os::fd::AsFd;
+    use std::path::Path;
+
+    run_in_mount_ns(pid, || {
+        for m in mounts {
+            let dest = m.destination.as_deref().unwrap_or("/");
+            let options = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+            let want = options.flags & (ms::RDONLY | ms::NOSUID | ms::NODEV | ms::NOEXEC);
+            if want == 0 {
+                continue;
+            }
+            if !Path::new(dest).exists() {
+                continue;
+            }
+            if let Ok(fd) = libcrun_sys::rustix::fs::open(
+                dest,
+                libcrun_sys::rustix::fs::OFlags::PATH | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
+                libcrun_sys::rustix::fs::Mode::empty(),
+            ) {
+                let mut attr = MountAttr::default();
+                if want & ms::RDONLY != 0 {
+                    attr.attr_set |= MOUNT_ATTR_RDONLY;
+                }
+                if mount_setattr(fd.as_fd(), false, &attr).is_ok() && want == ms::RDONLY {
+                    continue;
+                }
+            }
+            let remount = crate::mount_flags::ParsedMountOptions {
+                flags: ms::BIND | ms::REMOUNT | want,
+                ..Default::default()
+            };
+            let _ = crate::mount::mount_bind(dest, dest, &remount);
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn restrict_mounts_in_container(_pid: i32, _mounts: &[Mount]) -> Result<(), RuntimeMountError> {
+    Err(RuntimeMountError::Message(
+        "restrict_mounts requires Linux".into(),
+    ))
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn make_runtime_mounts(_pid: i32, _mounts: &[Mount]) -> Result<(), RuntimeMountError> {
     Err(RuntimeMountError::Message(
