@@ -40,6 +40,8 @@ pub struct RuntimeContext {
     /// When set on `run` without `--detach`, an intermediate child becomes a
     /// session leader and reports the exit status over a pipe.
     pub prefork: bool,
+    /// Explicit global handler name (C `context->handler` / argv0 `crun-wasm`).
+    pub handler: Option<String>,
 }
 
 impl Default for RuntimeContext {
@@ -60,6 +62,7 @@ impl Default for RuntimeContext {
             config: "config.json".into(),
             keep: false,
             prefork: false,
+            handler: None,
         }
     }
 }
@@ -78,6 +81,22 @@ pub struct ListRow {
 impl RuntimeContext {
     pub fn store(&self) -> StatusStore {
         StatusStore::new(self.state_root.as_deref())
+    }
+
+    /// Resolve a custom handler for `container` (C `libcrun_configure_handler`).
+    pub fn configure_handler(
+        &self,
+        annotations: Option<&std::collections::HashMap<String, Option<String>>>,
+        process_args: Option<&[String]>,
+    ) -> crate::Result<Option<crun_handlers::HandlerInstance>> {
+        let manager = crun_handlers::HandlerManager::new();
+        let view = crun_handlers::HandlerContainerView {
+            annotations,
+            process_args,
+        };
+        manager
+            .configure(self.handler.as_deref(), &view)
+            .map_err(|e| crate::Error::Message(e.to_string()))
     }
 
     pub fn read_status(&self, id: &str) -> Result<StatusFile> {

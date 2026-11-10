@@ -489,8 +489,8 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 
 ### M4.3 Custom handler framework
 
-- [ ] **M4.3.1** Port `custom-handler.c` + `handler-utils.c` loader model
-- [ ] **M4.3.2** Feature tags plumbing into `features` JSON + `libcrun_context_get_handler_feature_tags`
+- [x] **M4.3.1** Port `custom-handler.c` + `handler-utils.c` loader model (Rust `HandlerManager` / `wasm_can_handle_container`; per-handler SO loading + Wasm*/krun still open under M4.4)
+- [ ] **M4.3.2** Feature tags plumbing into `features` JSON + `libcrun_context_get_handler_feature_tags` (version line tags wired; features JSON wasm annotation still feature-gated)
 - [ ] **M4.3.3** Port `tests/tests_libcrun_custom_handler.c`; keep `test_custom_handler.py`
 
 ### M4.4 Individual handlers (optional features)
@@ -522,13 +522,13 @@ Each handler: Cargo feature, FFI bindings, CI job or documented manual test, no 
 
 ### M5.1 CRIU
 
-- [ ] **M5.1.1** Port `criu.c` options mapping (`libcrun_checkpoint_restore_options_s` fields 1:1)
-- [ ] **M5.1.2** Manage cgroups modes + network lock methods enums
-- [ ] **M5.1.3** Feature detect parity: join_ns, pre_dump, network_lock_skip, config_file (from configure.ac CRIU version checks)
-- [ ] **M5.1.4** `libcrun_container_checkpoint` / `restore` + linux helpers
-- [ ] **M5.1.5** CLI `checkpoint` / `restore` flag parity (`src/checkpoint.c`, `src/restore.c`)
+- [x] **M5.1.1** Port `criu.c` options mapping (`libcrun_checkpoint_restore_options_s` fields 1:1)
+- [x] **M5.1.2** Manage cgroups modes + network lock methods enums
+- [ ] **M5.1.3** Feature detect parity: join_ns, pre_dump, network_lock_skip, config_file (from configure.ac CRIU version checks) — pre_dump / LSM / network_lock blocked on rust-criu public setters
+- [x] **M5.1.4** `libcrun_container_checkpoint` / `restore` + linux helpers (native dump/restore via rust-criu; systemd proxy; prepare_restore_mounts; masked paths; seccomp.bpf + keyring)
+- [x] **M5.1.5** CLI `checkpoint` / `restore` flag parity (`src/checkpoint.c`, `src/restore.c`)
 - [ ] **M5.1.6** Keep `tests/test_checkpoint_restore.py` green
-- [ ] **M5.1.7** Feature `criu` gated builds
+- [x] **M5.1.7** Feature `criu` gated builds
 
 ### M5.2 Bindings
 

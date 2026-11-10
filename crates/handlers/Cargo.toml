@@ -11,5 +11,11 @@ description = "Custom handlers (Wasm, krun, mono, spin) for crun"
 [lints]
 workspace = true
 
+[features]
+default = []
+# Individual handlers (M4.4) register via these features later.
+wasm = []
+krun = []
+
 [dependencies]
 libcrun-sys = { path = "../libcrun-sys" }

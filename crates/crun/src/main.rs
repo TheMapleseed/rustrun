@@ -24,6 +24,8 @@ struct GlobalOpts {
     debug: bool,
     log: Option<String>,
     log_format: Option<String>,
+    /// Global handler from argv0 (`krun` / `crun-wasm`) — C `fill_handler_from_argv0`.
+    handler: Option<String>,
 }
 
 fn print_usage() {
@@ -73,19 +75,36 @@ Commands:
 fn feature_tag_line() -> String {
     let mut tags = Vec::new();
     if cfg!(feature = "systemd") {
-        tags.push("+SYSTEMD");
+        tags.push("+SYSTEMD".to_string());
     }
-    tags.push("+SELINUX");
-    tags.push("+APPARMOR");
-    tags.push("+CAP");
+    tags.push("+SELINUX".into());
+    tags.push("+APPARMOR".into());
+    tags.push("+CAP".into());
     if cfg!(feature = "seccomp") {
-        tags.push("+SECCOMP");
+        tags.push("+SECCOMP".into());
     }
     if cfg!(feature = "criu") {
-        tags.push("+CRIU");
+        tags.push("+CRIU".into());
     }
-    tags.push("+JSON_C");
+    tags.push("+JSON_C".into());
+    for t in crun_rs::HandlerManager::new().feature_tags() {
+        tags.push(format!("+{t}"));
+    }
     tags.join(" ")
+}
+
+/// C `fill_handler_from_argv0`: `krun` → handler `krun`; `crun-NAME` → `NAME`.
+fn handler_from_argv0(argv0: &str) -> Option<String> {
+    let base = std::path::Path::new(argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(argv0);
+    if base == "krun" {
+        return Some("krun".into());
+    }
+    base.strip_prefix("crun-")
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_string)
 }
 
 fn print_version(root: Option<&str>) {
@@ -273,6 +292,7 @@ fn context_from(opts: &GlobalOpts) -> RuntimeContext {
         force_no_cgroup: opts.force_no_cgroup,
         notify_socket: opts.notify_socket.clone(),
         preserve_fds: listen_fds_for_self(),
+        handler: opts.handler.clone(),
         ..RuntimeContext::default()
     }
 }
@@ -1658,14 +1678,18 @@ fn cmd_restore(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let argv0 = env::args().next().unwrap_or_else(|| "crun".into());
     let args: Vec<String> = env::args().skip(1).collect();
-    let (globals, rest) = match parse_global(&args) {
+    let (mut globals, rest) = match parse_global(&args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("crun: {e}");
             return ExitCode::from(1);
         }
     };
+    if globals.handler.is_none() {
+        globals.handler = handler_from_argv0(&argv0);
+    }
     let mut ctx = context_from(&globals);
 
     // Accept `crun --help` even when mixed with other globals already parsed.
