@@ -366,7 +366,10 @@ pub fn has_bpf_fs() -> bool {
 
 /// Pin path for a systemd scope (C `bpfprog_path_from_scope`).
 pub fn bpfprog_path_from_scope(scope: &str) -> PathBuf {
-    let flat: String = scope.chars().map(|c| if c == '.' { '_' } else { c }).collect();
+    let flat: String = scope
+        .chars()
+        .map(|c| if c == '.' { '_' } else { c })
+        .collect();
     Path::new(SYS_FS_BPF).join("crun").join(flat)
 }
 
@@ -391,9 +394,8 @@ pub fn pin_devices_program_for_systemd(
     }
     // C `CRUN_BPF_DIR` = `SYS_FS_BPF "/crun"`.
     let crun_bpf_dir = Path::new(SYS_FS_BPF).join("crun");
-    std::fs::create_dir_all(&crun_bpf_dir).map_err(|e| {
-        CgroupError::Message(format!("mkdir `{}`: {e}", crun_bpf_dir.display()))
-    })?;
+    std::fs::create_dir_all(&crun_bpf_dir)
+        .map_err(|e| CgroupError::Message(format!("mkdir `{}`: {e}", crun_bpf_dir.display())))?;
 
     let path = bpfprog_path_from_scope(scope);
     let _ = std::fs::remove_file(&path);

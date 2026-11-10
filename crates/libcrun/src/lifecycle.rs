@@ -213,7 +213,17 @@ impl RuntimeContext {
         let resources = crun_oci_spec::LinuxResources::from_json(resources_json)
             .map_err(|e| Error::Message(format!("cannot parse resources: {e}")))?;
         let status = self.store().read_status(id)?;
-        crun_cgroup::update_cgroup_resources(&status.cgroup_path, &resources)?;
+        if status.systemd_cgroup && !status.scope.is_empty() {
+            // C `libcrun_update_resources_systemd` → SetUnitProperties.
+            crun_cgroup::update_systemd_resources(
+                &status.scope,
+                &status.cgroup_path,
+                &resources,
+                false,
+            )?;
+        } else {
+            crun_cgroup::update_cgroup_resources(&status.cgroup_path, &resources)?;
+        }
         Ok(())
     }
 

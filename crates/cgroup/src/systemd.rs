@@ -113,19 +113,15 @@ pub fn enter_systemd(
     let props: Vec<(&str, Value<'_>)> = owned_props
         .iter()
         .map(|(k, v)| {
-            let value = Value::try_from(v).map_err(|e| {
-                CgroupError::Message(format!("systemd property clone: {e}"))
-            })?;
+            let value = Value::try_from(v)
+                .map_err(|e| CgroupError::Message(format!("systemd property clone: {e}")))?;
             Ok((k.as_str(), value))
         })
         .collect::<Result<Vec<_>, CgroupError>>()?;
     let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
 
     let _job: OwnedObjectPath = proxy
-        .call(
-            "StartTransientUnit",
-            &(scope.as_str(), "fail", props, aux),
-        )
+        .call("StartTransientUnit", &(scope.as_str(), "fail", props, aux))
         .map_err(|e| CgroupError::Message(format!("StartTransientUnit `{scope}`: {e}")))?;
 
     let mut path = read_unified_cgroup_for_pid(pid).unwrap_or_else(|| format!("/{scope}"));
@@ -171,8 +167,7 @@ fn append_device_props(
     let Some(res) = resources else {
         return Ok(false);
     };
-    let device_rules: &[crun_oci_spec::LinuxDeviceCgroup] =
-        res.devices.as_deref().unwrap_or(&[]);
+    let device_rules: &[crun_oci_spec::LinuxDeviceCgroup] = res.devices.as_deref().unwrap_or(&[]);
 
     // Prefer BPFProgram when possible (C `add_bpf_program`).
     if can_use_bpf_program()
@@ -327,9 +322,7 @@ fn first_non_default_device_rule(devices: &[crun_oci_spec::LinuxDeviceCgroup]) -
         ) else {
             break;
         };
-        let is_default = defaults
-            .iter()
-            .any(|(n, a)| n == &name && a == access);
+        let is_default = defaults.iter().any(|(n, a)| n == &name && a == access);
         if !is_default {
             break;
         }
@@ -356,11 +349,7 @@ fn append_resource_props(
 
     if let Some(mem) = resources.memory.as_ref() {
         if let Some(limit) = mem.limit {
-            let v = if limit < 0 {
-                u64::MAX
-            } else {
-                limit as u64
-            };
+            let v = if limit < 0 { u64::MAX } else { limit as u64 };
             props.push(("MemoryMax".into(), ov(v)?));
         }
         if let Some(res) = mem.reservation {
@@ -411,11 +400,7 @@ fn append_resource_props(
 
     if let Some(pids) = resources.pids.as_ref() {
         if let Some(limit) = pids.limit {
-            let v = if limit < 0 {
-                u64::MAX
-            } else {
-                limit as u64
-            };
+            let v = if limit < 0 { u64::MAX } else { limit as u64 };
             props.push(("TasksMax".into(), ov(v)?));
         }
     } else if let Some(v) = resources
@@ -697,10 +682,7 @@ enum AnnotationKind {
 }
 
 #[cfg(feature = "systemd")]
-fn parse_typed(
-    raw: &str,
-    kind: AnnotationKind,
-) -> Result<zbus::zvariant::OwnedValue, CgroupError> {
+fn parse_typed(raw: &str, kind: AnnotationKind) -> Result<zbus::zvariant::OwnedValue, CgroupError> {
     use zbus::zvariant::{OwnedValue, Value};
     fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
         OwnedValue::try_from(v.into())
@@ -749,6 +731,83 @@ pub fn enter_systemd(
     ))
 }
 
+/// Update resources on a live systemd scope (C `libcrun_update_resources_systemd`).
+///
+/// Calls `SetUnitProperties` with the same resource/device property set as
+/// create, then syncs remaining fields through cgroupfs.
+#[cfg(feature = "systemd")]
+pub fn update_systemd_resources(
+    scope: &str,
+    cgroup_path: &str,
+    resources: &LinuxResources,
+    user: bool,
+) -> Result<(), CgroupError> {
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{OwnedValue, Value};
+
+    if scope.is_empty() {
+        return Err(CgroupError::Message(
+            "systemd update requires a scope name".into(),
+        ));
+    }
+
+    let conn = if user {
+        Connection::session()
+    } else {
+        Connection::system()
+    }
+    .map_err(|e| CgroupError::Message(format!("systemd bus connect: {e}")))?;
+
+    let proxy = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+    )
+    .map_err(|e| CgroupError::Message(format!("systemd proxy: {e}")))?;
+
+    let mut owned_props: Vec<(String, OwnedValue)> = Vec::new();
+    append_resource_props(&mut owned_props, Some(resources))?;
+    let devices_via_bpf = append_device_props(&mut owned_props, scope, Some(resources))?;
+
+    // Runtime=true: apply immediately (C `sb` append with 1).
+    let props: Vec<(&str, Value<'_>)> = owned_props
+        .iter()
+        .map(|(k, v)| {
+            let value = Value::try_from(v)
+                .map_err(|e| CgroupError::Message(format!("systemd property clone: {e}")))?;
+            Ok((k.as_str(), value))
+        })
+        .collect::<Result<Vec<_>, CgroupError>>()?;
+
+    let _: () = proxy
+        .call("SetUnitProperties", &(scope, true, props))
+        .map_err(|e| CgroupError::Message(format!("SetUnitProperties `{scope}`: {e}")))?;
+
+    if !cgroup_path.is_empty() {
+        if devices_via_bpf {
+            let mut res_no_dev = resources.clone();
+            res_no_dev.devices = None;
+            let _ = update_cgroup_resources(cgroup_path, &res_no_dev);
+        } else {
+            let _ = update_cgroup_resources(cgroup_path, resources);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "systemd"))]
+pub fn update_systemd_resources(
+    _scope: &str,
+    _cgroup_path: &str,
+    _resources: &LinuxResources,
+    _user: bool,
+) -> Result<(), CgroupError> {
+    Err(CgroupError::Message(
+        "systemd cgroup support not built (enable crun-cgroup feature `systemd`)".into(),
+    ))
+}
+
 /// Stop a transient scope (best-effort).
 #[cfg(feature = "systemd")]
 pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError> {
@@ -777,8 +836,8 @@ pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError>
     // C unlinks the BPF pin after StopUnit regardless of stop errors.
     #[cfg(target_os = "linux")]
     crate::devices_ebpf::unlink_bpfprog_for_scope(scope);
-    let _job: OwnedObjectPath = stop_result
-        .map_err(|e| CgroupError::Message(format!("StopUnit `{scope}`: {e}")))?;
+    let _job: OwnedObjectPath =
+        stop_result.map_err(|e| CgroupError::Message(format!("StopUnit `{scope}`: {e}")))?;
     Ok(())
 }
 
@@ -810,7 +869,12 @@ mod tests {
     fn swap_max_conversion() {
         assert_eq!(memory_swap_max(Some(100), 250).unwrap(), Some(150));
         assert_eq!(memory_swap_max(Some(100), -1).unwrap(), Some(u64::MAX));
-        assert!(memory_swap_max(None, 100).unwrap_err().to_string().contains("without"));
+        assert!(
+            memory_swap_max(None, 100)
+                .unwrap_err()
+                .to_string()
+                .contains("without")
+        );
     }
 
     #[cfg(feature = "systemd")]
