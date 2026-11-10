@@ -45,6 +45,10 @@ pub fn hook_state_json(spec: &Spec, id: &str, pid: i64, bundle: &str, status: &s
 }
 
 /// Open hook stdout/stderr from `run.oci.hooks.stdout` / `run.oci.hooks.stderr`.
+///
+/// Call this before `pivot_root` / `chroot` so host annotation paths stay
+/// reachable; keep the FDs for in-container hooks (`createContainer`,
+/// `startContainer`).
 pub fn open_hooks_output(
     annotations: Option<&HashMap<String, Option<String>>>,
 ) -> Result<(Option<File>, Option<File>)> {
@@ -165,39 +169,53 @@ fn run_one_hook(
 }
 
 /// Run a hook list. When `keep_going`, log failures but continue (poststop).
+///
+/// Returns `Ok(Some(exit_code))` when `keep_going` and at least one hook failed
+/// with a process exit status (C `do_hooks` last non-zero ret). `Ok(None)` on
+/// full success. Hard errors (spawn/timeout) still return `Err` unless
+/// `keep_going`, in which case they are logged and skipped.
 pub fn run_hooks(
     hooks: Option<&[Hook]>,
     name: &str,
     keep_going: bool,
     cwd: Option<&Path>,
     stdin_json: &str,
-    annotations: Option<&HashMap<String, Option<String>>>,
-) -> Result<()> {
+    stdout: Option<&File>,
+    stderr: Option<&File>,
+) -> Result<Option<i32>> {
     let Some(list) = hooks else {
-        return Ok(());
+        return Ok(None);
     };
-    let (stdout, stderr) = open_hooks_output(annotations)?;
+    let mut last_fail: Option<i32> = None;
     for (i, hook) in list.iter().enumerate() {
-        match run_one_hook(
-            hook,
-            cwd,
-            stdin_json,
-            name,
-            i,
-            stdout.as_ref(),
-            stderr.as_ref(),
-        ) {
+        match run_one_hook(hook, cwd, stdin_json, name, i, stdout, stderr) {
             Ok(()) => {}
             Err(e) if keep_going => {
-                eprintln!("crun-rs: {e}");
+                // Match C `libcrun_warning` text for failing hooks.
+                eprintln!("{e}");
+                if let Some(code) = parse_hook_exit_code(&e.to_string()) {
+                    last_fail = Some(code);
+                } else {
+                    last_fail = last_fail.or(Some(-1));
+                }
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(last_fail)
+}
+
+fn parse_hook_exit_code(msg: &str) -> Option<i32> {
+    let marker = "(exit code: ";
+    let start = msg.rfind(marker)? + marker.len();
+    let end = msg[start..].find(')')? + start;
+    msg[start..end].parse().ok()
 }
 
 /// Convenience: pick a named stage from `Hooks`.
+///
+/// When `stdout`/`stderr` are `None`, opens from annotations (host paths —
+/// only safe before pivot / from the runtime host).
 pub fn run_named_hooks(
     hooks: Option<&Hooks>,
     stage: &str,
@@ -205,9 +223,31 @@ pub fn run_named_hooks(
     cwd: Option<&Path>,
     stdin_json: &str,
     annotations: Option<&HashMap<String, Option<String>>>,
-) -> Result<()> {
+) -> Result<Option<i32>> {
+    let (out, err) = open_hooks_output(annotations)?;
+    run_named_hooks_with_output(
+        hooks,
+        stage,
+        keep_going,
+        cwd,
+        stdin_json,
+        out.as_ref(),
+        err.as_ref(),
+    )
+}
+
+/// Like [`run_named_hooks`] but with caller-owned output FDs (for post-pivot).
+pub fn run_named_hooks_with_output(
+    hooks: Option<&Hooks>,
+    stage: &str,
+    keep_going: bool,
+    cwd: Option<&Path>,
+    stdin_json: &str,
+    stdout: Option<&File>,
+    stderr: Option<&File>,
+) -> Result<Option<i32>> {
     let Some(h) = hooks else {
-        return Ok(());
+        return Ok(None);
     };
     let list = match stage {
         "prestart" => h.prestart.as_deref(),
@@ -220,7 +260,35 @@ pub fn run_named_hooks(
             return Err(Error::Message(format!("unknown hook stage `{other}`")));
         }
     };
-    run_hooks(list, stage, keep_going, cwd, stdin_json, annotations)
+    run_hooks(list, stage, keep_going, cwd, stdin_json, stdout, stderr)
+}
+
+/// Run poststop hooks and emit C's summary warning on process exit failures.
+pub fn run_poststop_hooks(
+    hooks: Option<&Hooks>,
+    id: &str,
+    pid: i64,
+    bundle: &str,
+    spec: &Spec,
+) -> Result<()> {
+    let stdin = hook_state_json(spec, id, pid, bundle, "stopped");
+    let (out, err) = open_hooks_output(spec.annotations.as_ref())?;
+    match run_named_hooks_with_output(
+        hooks,
+        "poststop",
+        true,
+        Some(Path::new(bundle)),
+        &stdin,
+        out.as_ref(),
+        err.as_ref(),
+    )? {
+        Some(code) if code >= 0 => {
+            // Match C `libcrun_error(0, "poststop hook failed with exit code: %d", ret)`.
+            eprintln!("poststop hook failed with exit code: {code}");
+        }
+        Some(_) | None => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -236,5 +304,13 @@ mod tests {
         assert_eq!(v["id"], "id1");
         assert_eq!(v["pid"], 42);
         assert_eq!(v["status"], "created");
+    }
+
+    #[test]
+    fn parse_exit_code() {
+        assert_eq!(
+            parse_hook_exit_code("error running poststop hook #0: `/bin/false` (exit code: 1)"),
+            Some(1)
+        );
     }
 }

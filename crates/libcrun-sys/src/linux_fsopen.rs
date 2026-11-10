@@ -14,18 +14,8 @@ pub const FSMOUNT_CLOEXEC: u32 = 0x0000_0001;
 pub const FSCONFIG_SET_FLAG: u32 = 0;
 /// `FSCONFIG_SET_STRING`
 pub const FSCONFIG_SET_STRING: u32 = 1;
-/// `FSCONFIG_SET_BINARY`
-pub const FSCONFIG_SET_BINARY: u32 = 2;
-/// `FSCONFIG_SET_PATH`
-pub const FSCONFIG_SET_PATH: u32 = 3;
-/// `FSCONFIG_SET_PATH_EMPTY`
-pub const FSCONFIG_SET_PATH_EMPTY: u32 = 4;
-/// `FSCONFIG_SET_FD`
-pub const FSCONFIG_SET_FD: u32 = 5;
 /// `FSCONFIG_CMD_CREATE`
 pub const FSCONFIG_CMD_CREATE: u32 = 6;
-/// `FSCONFIG_CMD_RECONFIGURE`
-pub const FSCONFIG_CMD_RECONFIGURE: u32 = 7;
 
 fn errno_last() -> Errno {
     Errno::from_raw_os_error(
@@ -57,7 +47,7 @@ pub fn fsconfig(
     value: Option<&str>,
     aux: i32,
 ) -> Result<(), Errno> {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsRawFd;
     let key_c = key
         .map(CString::new)
         .transpose()
@@ -95,7 +85,7 @@ pub fn fsmount(
     flags: u32,
     attr_flags: u32,
 ) -> Result<OwnedFd, Errno> {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsRawFd;
     // SAFETY: fsmount on an open fscontext fd.
     #[allow(unsafe_code)]
     let ret = unsafe {
@@ -124,11 +114,30 @@ pub fn fsopen_mount(
     context_key: Option<&str>,
     context_val: Option<&str>,
 ) -> Result<OwnedFd, Errno> {
+    fsopen_mount_with_data(fstype, source, context_key, context_val, &[])
+}
+
+/// Like [`fsopen_mount`], also applying `key=value` / flag options via fsconfig
+/// (overlay `lowerdir=` / `upperdir=` / `workdir=`, tmpfs `mode=`, …).
+pub fn fsopen_mount_with_data(
+    fstype: &str,
+    source: Option<&str>,
+    context_key: Option<&str>,
+    context_val: Option<&str>,
+    data: &[String],
+) -> Result<OwnedFd, Errno> {
     let fsfd = fsopen(fstype, FSOPEN_CLOEXEC)?;
     let src = source.unwrap_or(fstype);
     let _ = fsconfig(&fsfd, FSCONFIG_SET_STRING, Some("source"), Some(src), 0);
     if let (Some(key), Some(val)) = (context_key, context_val) {
         let _ = fsconfig(&fsfd, FSCONFIG_SET_STRING, Some(key), Some(val), 0);
+    }
+    for opt in data {
+        if let Some((k, v)) = opt.split_once('=') {
+            fsconfig(&fsfd, FSCONFIG_SET_STRING, Some(k), Some(v), 0)?;
+        } else if !opt.is_empty() {
+            fsconfig(&fsfd, FSCONFIG_SET_FLAG, Some(opt.as_str()), None, 0)?;
+        }
     }
     fsconfig(&fsfd, FSCONFIG_CMD_CREATE, None, None, 0)?;
     fsmount(&fsfd, FSMOUNT_CLOEXEC, 0)

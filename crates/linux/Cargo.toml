@@ -16,3 +16,6 @@ bitflags = "2"
 crun-oci-spec = { path = "../oci-spec" }
 crun-utils = { path = "../utils" }
 libcrun-sys = { path = "../libcrun-sys" }
+
+[dev-dependencies]
+serde_json = "1"

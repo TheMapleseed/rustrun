@@ -21,16 +21,34 @@ fn rmdir_try(path: &Path) -> Result<(), std::io::Error> {
 }
 
 /// Best-effort recursive remove of empty descendant dirs then `path` itself.
+///
+/// Walks iteratively (post-order) so depth does not hold one fd per level.
 fn rmdir_all(path: &Path) -> Result<(), std::io::Error> {
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = rmdir_all(&p);
+    let mut stack: Vec<(PathBuf, bool)> = vec![(path.to_path_buf(), false)];
+    while let Some((cur, visited)) = stack.pop() {
+        if !visited {
+            stack.push((cur.clone(), true));
+            let entries = match fs::read_dir(&cur) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            };
+            let mut kids = Vec::new();
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    kids.push(p);
+                }
             }
+            // `entries` dropped with the for-loop — directory fd closed.
+            for kid in kids {
+                stack.push((kid, false));
+            }
+            continue;
         }
+        let _ = rmdir_try(&cur);
     }
-    rmdir_try(path)
+    Ok(())
 }
 
 fn kill_all_in_cgroup(cgroup_path: &str) {

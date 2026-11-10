@@ -269,6 +269,32 @@ fn diagnose_scheduler_failure(
                 attr.sched_deadline, attr.sched_period
             ));
         }
+        // sched(7): under the current implementation, all parameter values
+        // must be at least 1024 and less than 2^63.
+        const MIN: u64 = 1024;
+        const MAX: u64 = (1u64 << 63) - 1;
+        if attr.sched_runtime < MIN || attr.sched_runtime > MAX {
+            return SchedulerError::Message(format!(
+                "sched_setattr: `SCHED_DEADLINE` runtime ({}) must be between {MIN} and {MAX}",
+                attr.sched_runtime
+            ));
+        }
+        if attr.sched_deadline < MIN || attr.sched_deadline > MAX {
+            return SchedulerError::Message(format!(
+                "sched_setattr: `SCHED_DEADLINE` deadline ({}) must be between {MIN} and {MAX}",
+                attr.sched_deadline
+            ));
+        }
+        if attr.sched_period != 0 && (attr.sched_period < MIN || attr.sched_period > MAX) {
+            return SchedulerError::Message(format!(
+                "sched_setattr: `SCHED_DEADLINE` period ({}) must be between {MIN} and {MAX}",
+                attr.sched_period
+            ));
+        }
+        return SchedulerError::Message(format!(
+            "sched_setattr: invalid `SCHED_DEADLINE` parameters (runtime={}, deadline={}, period={})",
+            attr.sched_runtime, attr.sched_deadline, attr.sched_period
+        ));
     }
     SchedulerError::Message(format!("sched_setattr: {err}"))
 }
@@ -296,5 +322,34 @@ mod tests {
     fn rejects_bad() {
         assert!(cpuset_string_to_bitmask("a").is_err());
         assert!(cpuset_string_to_bitmask("3-1").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_affinity_0_1_live() {
+        // `sched_setaffinity(0, …)` is per-thread; cargo test runs on a
+        // worker thread, so read that tid's status rather than `/proc/self`.
+        set_cpu_affinity_from_string(None, Some("0-1")).unwrap();
+        let tid = libcrun_sys::rustix::thread::gettid()
+            .as_raw_nonzero()
+            .get();
+        let s = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
+        let line = s
+            .lines()
+            .find(|l| l.starts_with("Cpus_allowed_list"))
+            .unwrap();
+        assert!(
+            line.contains("0-1") || line.ends_with("\t0"),
+            "unexpected affinity line: {line}"
+        );
+    }
+
+    #[test]
+    fn parse_exec_cpu_affinity_json() {
+        let j = r#"{"args":["/init"],"cwd":"/","execCPUAffinity":{"initial":"0-1","final":"0-2"}}"#;
+        let p: crun_oci_spec::Process = serde_json::from_str(j).unwrap();
+        let a = p.exec_cpu_affinity.as_ref().expect("affinity");
+        assert_eq!(a.initial.as_deref(), Some("0-1"));
+        assert_eq!(a.final_.as_deref(), Some("0-2"));
     }
 }

@@ -160,6 +160,51 @@ pub fn restore_external_descriptors(_json: &str) -> Result<(), DescriptorsError>
     ))
 }
 
+/// Chown non-tty, non-device stdio fds to the container user (C `maybe_chown_std_streams`).
+#[cfg(target_os = "linux")]
+pub fn maybe_chown_std_streams(uid: u32, gid: u32) -> Result<(), DescriptorsError> {
+    use libcrun_sys::rustix::fs::{FileType, Gid, Uid, fchown, fstat};
+    use libcrun_sys::rustix::io::Errno;
+    use libcrun_sys::rustix::stdio::{stderr, stdin, stdout};
+
+    // C skips isatty fds; char/block devices (incl. ptys) are also skipped via fstat.
+    let streams = [(0_i32, stdin()), (1, stdout()), (2, stderr())];
+    for (fdnum, stream) in streams {
+        let st = match fstat(stream) {
+            Ok(s) => s,
+            Err(e) if e == Errno::BADF => continue,
+            Err(e) => {
+                return Err(DescriptorsError::Message(format!(
+                    "fstat fd `{fdnum}`: {e}"
+                )));
+            }
+        };
+        let ft = FileType::from_raw_mode(st.st_mode);
+        if ft == FileType::CharacterDevice || ft == FileType::BlockDevice {
+            continue;
+        }
+        match fchown(stream, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))) {
+            Ok(()) => {}
+            Err(e)
+                if e == Errno::INVAL
+                    || e == Errno::PERM
+                    || e == Errno::ROFS
+                    || e == Errno::BADF => {}
+            Err(e) => {
+                return Err(DescriptorsError::Message(format!(
+                    "fchown std stream `{fdnum}`: {e}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn maybe_chown_std_streams(_uid: u32, _gid: u32) -> Result<(), DescriptorsError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

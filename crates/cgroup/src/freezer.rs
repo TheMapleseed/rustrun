@@ -87,6 +87,16 @@ pub fn is_frozen(cgroup_path: &str) -> bool {
     }
 }
 
+/// C `libcrun_cgroup_ensure_not_frozen`: error if the cgroup exists and is frozen.
+pub fn ensure_not_frozen(cgroup_path: &str) -> Result<(), CgroupError> {
+    if is_frozen(cgroup_path) {
+        return Err(CgroupError::Message(
+            "container's cgroup unexpectedly frozen".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn probe_frozen_any(cgroup_path: &str) -> bool {
     let trimmed = cgroup_path.trim_start_matches('/');
     let candidates = [

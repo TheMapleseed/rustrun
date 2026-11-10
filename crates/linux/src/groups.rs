@@ -46,14 +46,16 @@ fn can_setgroups(
     }
 }
 
-/// Apply `process.user.additionalGids` (and primary gid/uid) with setgroups policy.
+/// Apply `process.user.additionalGids` via `setgroups` only (C
+/// `libcrun_container_setgroups`). Primary uid/gid are applied later in
+/// `libcrun_set_caps` / [`crate::caps::apply_process_security`].
 #[cfg(target_os = "linux")]
 pub fn set_container_groups(
     process: &Process,
     annotations: Option<&HashMap<String, Option<String>>>,
 ) -> Result<(), GroupsError> {
-    use libcrun_sys::rustix::process::{Gid, Uid};
-    use libcrun_sys::rustix::thread::{set_thread_gid, set_thread_groups, set_thread_uid};
+    use libcrun_sys::rustix::process::Gid;
+    use libcrun_sys::rustix::thread::set_thread_groups;
 
     let Some(ref user) = process.user else {
         return Ok(());
@@ -64,33 +66,22 @@ pub fn set_container_groups(
     if !can {
         if let Some(v) = annotation_value(annotations, "run.oci.keep_original_groups") {
             if v != "0" {
-                // Keep host groups; still drop uid/gid below.
-            } else {
-                // Unreachable: can_setgroups would be true for "0".
-            }
-        } else {
-            let primary = user.gid.unwrap_or(0);
-            for &g in additional {
-                if g != primary {
-                    return Err(GroupsError::Message(format!(
-                        "cannot set additional gid `{g}`: setgroups is denied in the user namespace"
-                    )));
-                }
+                // Keep host groups; uid/gid still applied by caps path.
+                return Ok(());
             }
         }
-    } else {
-        let list: Vec<Gid> = additional.iter().map(|g| Gid::from_raw(*g)).collect();
-        set_thread_groups(&list).map_err(|e| GroupsError::Message(format!("setgroups: {e}")))?;
+        let primary = user.gid.unwrap_or(0);
+        for &g in additional {
+            if g != primary {
+                return Err(GroupsError::Message(format!(
+                    "cannot set additional gid `{g}`: setgroups is denied in the user namespace"
+                )));
+            }
+        }
+        return Ok(());
     }
-
-    if let Some(gid) = user.gid {
-        set_thread_gid(Gid::from_raw(gid))
-            .map_err(|e| GroupsError::Message(format!("setgid: {e}")))?;
-    }
-    if let Some(uid) = user.uid {
-        set_thread_uid(Uid::from_raw(uid))
-            .map_err(|e| GroupsError::Message(format!("setuid: {e}")))?;
-    }
+    let list: Vec<Gid> = additional.iter().map(|g| Gid::from_raw(*g)).collect();
+    set_thread_groups(&list).map_err(|e| GroupsError::Message(format!("setgroups: {e}")))?;
     Ok(())
 }
 

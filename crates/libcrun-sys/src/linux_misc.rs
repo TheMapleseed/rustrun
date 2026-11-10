@@ -75,6 +75,68 @@ fn errno_last() -> Errno {
     )
 }
 
+/// `prctl(PR_SET_CHILD_SUBREAPER, 1)` — become subreaper for orphaned children.
+///
+/// Required so a pid-namespace intermediate can exit and the container init is
+/// still waitable by the runtime (C `libcrun_container_run_internal`).
+pub fn set_child_subreaper() -> Result<(), Errno> {
+    // SAFETY: PR_SET_CHILD_SUBREAPER with arg1=1; remaining args unused.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1_isize, 0, 0, 0) };
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+}
+
+static FORWARD_TO_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Signal handler that re-sends the signal to [`FORWARD_TO_PID`].
+#[allow(unsafe_code)]
+extern "C" fn forward_signal_handler(sig: libc::c_int) {
+    use std::sync::atomic::Ordering;
+    let pid = FORWARD_TO_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        // SAFETY: kill a positive pid with the same signal we received.
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+/// Install handlers that forward `SIGINT`/`SIGTERM`/`SIGUSR1`/`SIGUSR2`/
+/// `SIGHUP`/`SIGQUIT` to `pid` (C run-time signal forwarding).
+pub fn install_signal_forwarder(pid: i32) -> Result<(), Errno> {
+    use std::sync::atomic::Ordering;
+    FORWARD_TO_PID.store(pid, Ordering::SeqCst);
+    let signals = [
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+    ];
+    for sig in signals {
+        // SAFETY: install a simple SA_RESTART handler; no SA_SIGINFO.
+        #[allow(unsafe_code)]
+        let ret = unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = forward_signal_handler as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut())
+        };
+        if ret < 0 {
+            return Err(errno_last());
+        }
+    }
+    Ok(())
+}
+
+/// Clear the forwarder target (after wait completes).
+pub fn clear_signal_forwarder() {
+    use std::sync::atomic::Ordering;
+    FORWARD_TO_PID.store(0, Ordering::SeqCst);
+}
+
 /// `CLOSE_RANGE_CLOEXEC` — mark fds CLOEXEC instead of closing.
 pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 

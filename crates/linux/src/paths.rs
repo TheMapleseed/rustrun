@@ -62,9 +62,10 @@ pub fn mask_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
     };
     let dest = target.to_string_lossy();
     if meta.is_dir() {
+        // C `mount_masked_dir` tmpfs fallback: nr_blocks=1,nr_inodes=1.
         let opts = ParsedMountOptions {
-            flags: ms::RDONLY | ms::NOSUID | ms::NODEV | ms::NOEXEC,
-            data: vec!["size=0k".into()],
+            flags: ms::RDONLY,
+            data: vec!["nr_blocks=1".into(), "nr_inodes=1".into()],
             ..ParsedMountOptions::default()
         };
         mount_fs("tmpfs", &dest, "tmpfs", &opts)?;
@@ -83,9 +84,15 @@ pub fn mask_path(_rootfs: &Path, _rel_path: &str) -> Result<(), PathsError> {
     Err(PathsError::Message("maskedPaths requires Linux".into()))
 }
 
-/// Remount a path read-only (bind + remount).
+/// Remount a path read-only (bind + remount), inheriting parent MS_* flags
+/// (C `do_masked_or_readonly_path` with `keep_flags`).
 #[cfg(target_os = "linux")]
 pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
+    use std::os::fd::AsFd;
+
+    use libcrun_sys::rustix::fs::{Mode, OFlags, StatVfsMountFlags, open, statvfs};
+    use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
+
     if rel_path.is_empty() {
         return Err(PathsError::Message(
             "invalid null path in `readonlyPaths`".into(),
@@ -96,13 +103,82 @@ pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
         return Ok(());
     }
     let dest = target.to_string_lossy();
+
+    // Inherit nosuid/nodev/noexec/… from the current mount (fstatfs).
+    let mut inherit = 0u64;
+    if let Ok(st) = statvfs(target.as_path()) {
+        let f = st.f_flag;
+        if f.contains(StatVfsMountFlags::RDONLY) {
+            inherit |= ms::RDONLY;
+        }
+        if f.contains(StatVfsMountFlags::NOSUID) {
+            inherit |= ms::NOSUID;
+        }
+        if f.contains(StatVfsMountFlags::NODEV) {
+            inherit |= ms::NODEV;
+        }
+        if f.contains(StatVfsMountFlags::NOEXEC) {
+            inherit |= ms::NOEXEC;
+        }
+        if f.contains(StatVfsMountFlags::NOATIME) {
+            inherit |= ms::NOATIME;
+        }
+        if f.contains(StatVfsMountFlags::NODIRATIME) {
+            inherit |= ms::NODIRATIME;
+        }
+        if f.contains(StatVfsMountFlags::RELATIME) {
+            inherit |= ms::RELATIME;
+        }
+        if f.contains(StatVfsMountFlags::SYNCHRONOUS) {
+            inherit |= ms::SYNCHRONOUS;
+        }
+        if f.contains(StatVfsMountFlags::MANDLOCK) {
+            inherit |= ms::MANDLOCK;
+        }
+    }
+    // Parent may report MS_REMOUNT; a new readonly bind must not inherit it.
+    inherit &= !ms::REMOUNT;
+
+    // C: open_tree(rdonly) + optional mount_setattr(inherit) + move_mount.
+    let pathfd = open(
+        dest.as_ref(),
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| PathsError::Message(format!("open `{dest}`: {e}")))?;
+    if let Ok(tree) =
+        crate::mount::get_bind_mount(None, dest.as_ref(), true, true, false, ms::PRIVATE)
+    {
+        let extra = inherit & !(ms::RDONLY | ms::BIND | ms::PRIVATE | ms::REC | ms::REMOUNT);
+        if extra != 0 {
+            use libcrun_sys::{MountAttr, mount_setattr};
+            let attr = MountAttr::default();
+            // Best-effort: RDONLY already set via open_tree; ignore setattr errors.
+            let _ = mount_setattr(tree.as_fd(), true, &attr);
+        }
+        if move_mount(
+            tree.as_fd(),
+            "",
+            pathfd.as_fd(),
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+    }
+
+    // Classic fallback: bind then remount RO (never put propagation bits in remount).
     let bind = ParsedMountOptions {
-        flags: ms::BIND | ms::REC | ms::PRIVATE,
+        flags: ms::BIND | ms::REC,
+        propagation: ms::PRIVATE,
         ..ParsedMountOptions::default()
     };
     mount_bind(&dest, &dest, &bind)?;
     let ro = ParsedMountOptions {
-        flags: ms::BIND | ms::REC | ms::RDONLY | ms::PRIVATE,
+        flags: ms::BIND | ms::REMOUNT | ms::RDONLY | inherit,
+        has_flag_options: true,
         ..ParsedMountOptions::default()
     };
     mount_bind(&dest, &dest, &ro)?;

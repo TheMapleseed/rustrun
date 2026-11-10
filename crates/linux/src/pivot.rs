@@ -17,20 +17,48 @@ impl std::fmt::Display for PivotError {
 
 impl std::error::Error for PivotError {}
 
-/// Enter `rootfs` as the new `/` (C `do_pivot` / chroot fallback).
+/// How to enter the container rootfs (C `do_pivot` / `move_root` / `chroot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PivotMode {
+    /// Classic `pivot_root(".")`.
+    Pivot,
+    /// C `--no-pivot`: `MS_MOVE` + `chroot` (requires a private mount namespace).
+    MoveRoot,
+    /// Plain `chroot` (no mount ns, or userns under nested Docker/OrbStack).
+    Chroot,
+}
+
+/// Enter `rootfs` as the new `/`.
 #[cfg(target_os = "linux")]
 pub fn do_pivot_root(rootfs: &Path, no_pivot: bool) -> Result<(), PivotError> {
+    do_pivot_root_with_mode(
+        rootfs,
+        if no_pivot {
+            PivotMode::Chroot
+        } else {
+            PivotMode::Pivot
+        },
+    )
+}
+
+/// Enter `rootfs` using an explicit [`PivotMode`].
+#[cfg(target_os = "linux")]
+pub fn do_pivot_root_with_mode(rootfs: &Path, mode: PivotMode) -> Result<(), PivotError> {
     use std::os::fd::AsFd;
 
     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
     use libcrun_sys::rustix::mount::{MountPropagationFlags, UnmountFlags, mount_change, unmount};
     use libcrun_sys::rustix::process::{chdir, chroot, fchdir, pivot_root};
 
-    if no_pivot {
-        chroot(rootfs).map_err(|e| PivotError::Message(format!("chroot: {e}")))?;
-        chdir("/").map_err(|e| PivotError::Message(format!("chdir /: {e}")))?;
-        reopen_dev_null()?;
-        return Ok(());
+    match mode {
+        PivotMode::Chroot => {
+            chroot(rootfs).map_err(|e| PivotError::Message(format!("chroot: {e}")))?;
+            chdir("/").map_err(|e| PivotError::Message(format!("chdir /: {e}")))?;
+            reopen_dev_null()?;
+            return Ok(());
+        }
+        PivotMode::MoveRoot => return move_root(rootfs),
+        PivotMode::Pivot => {}
     }
 
     let oldroot = open(
@@ -56,6 +84,9 @@ pub fn do_pivot_root(rootfs: &Path, no_pivot: bool) -> Result<(), PivotError> {
     )
     .map_err(|e| PivotError::Message(format!("make oldroot private: {e}")))?;
 
+    // C requires the first umount to succeed, then drains leftovers.
+    unmount(".", UnmountFlags::DETACH)
+        .map_err(|e| PivotError::Message(format!("umount2 oldroot: {e}")))?;
     loop {
         match unmount(".", UnmountFlags::DETACH) {
             Ok(()) => {}
@@ -71,27 +102,82 @@ pub fn do_pivot_root(rootfs: &Path, no_pivot: bool) -> Result<(), PivotError> {
     Ok(())
 }
 
+/// C `move_root`: hide host `/proc`/`/sys`, `MS_MOVE` rootfs onto `/`, chroot.
+///
+/// Only safe inside a private mount namespace — never call without `CLONE_NEWNS`.
+#[cfg(target_os = "linux")]
+fn move_root(rootfs: &Path) -> Result<(), PivotError> {
+    use libcrun_sys::rustix::mount::mount_move;
+    use libcrun_sys::rustix::process::{chdir, chroot};
+
+    chdir(rootfs).map_err(|e| PivotError::Message(format!("chdir rootfs: {e}")))?;
+
+    umount_or_hide("/sys")?;
+    umount_or_hide("/proc")?;
+
+    match mount_move(".", "/") {
+        Ok(()) => {}
+        Err(_) => {
+            mount_move(rootfs, "/")
+                .map_err(|e| PivotError::Message(format!("mount MS_MOVE to `/`: {e}")))?;
+        }
+    }
+
+    chroot(".").map_err(|e| PivotError::Message(format!("chroot: {e}")))?;
+    chdir("/").map_err(|e| PivotError::Message(format!("chdir /: {e}")))?;
+    reopen_dev_null()?;
+    Ok(())
+}
+
+/// C `umount_or_hide`: detach, or cover with an empty tmpfs when locked.
+#[cfg(target_os = "linux")]
+fn umount_or_hide(target: &str) -> Result<(), PivotError> {
+    use std::ffi::CStr;
+
+    use libcrun_sys::rustix::io::Errno;
+    use libcrun_sys::rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
+
+    match unmount(target, UnmountFlags::DETACH) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::INVAL => {
+            let data = CStr::from_bytes_with_nul(b"size=0k\0").unwrap();
+            mount("tmpfs", target, "tmpfs", MountFlags::empty(), Some(data))
+                .map_err(|e2| PivotError::Message(format!("hide `{target}` with tmpfs: {e2}")))?;
+            Ok(())
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 /// Re-point stdin/out/err at container `/dev/null` when they were host null.
+///
+/// Matches C `libcrun_reopen_dev_null`: fail if `/dev/null` cannot be opened
+/// with `O_NOFOLLOW` or is not the null device (blocks symlink breakouts).
 #[cfg(target_os = "linux")]
 pub fn reopen_dev_null() -> Result<(), PivotError> {
-    use libcrun_sys::rustix::fs::{Mode, OFlags, fstat, major, minor, open};
+    use libcrun_sys::rustix::fs::{FileType, Mode, OFlags, fstat, major, minor, open};
     use libcrun_sys::rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout, stderr, stdin, stdout};
 
-    let null = match open(
+    let null = open(
         "/dev/null",
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(_) => return Ok(()), // Best-effort; container may lack /dev/null yet.
-    };
-    let null_stat = match fstat(&null) {
-        Ok(s) => s,
-        Err(_) => return Ok(()),
-    };
+    )
+    .map_err(|e| PivotError::Message(format!("open `/dev/null`: {e}")))?;
+    let null_stat = fstat(&null).map_err(|e| PivotError::Message(format!("stat `/dev/null`: {e}")))?;
+    let is_dev_null = FileType::from_raw_mode(null_stat.st_mode) == FileType::CharacterDevice
+        && major(null_stat.st_rdev) == 1
+        && minor(null_stat.st_rdev) == 3;
+    if !is_dev_null {
+        return Err(PivotError::Message(
+            "`/dev/null` is not the null device".into(),
+        ));
+    }
 
     let is_null = |st: &libcrun_sys::rustix::fs::Stat| {
-        st.st_rdev == null_stat.st_rdev || (major(st.st_rdev) == 1 && minor(st.st_rdev) == 3)
+        FileType::from_raw_mode(st.st_mode) == FileType::CharacterDevice
+            && major(st.st_rdev) == 1
+            && minor(st.st_rdev) == 3
     };
 
     if let Ok(st) = fstat(stdin()) {
@@ -114,6 +200,11 @@ pub fn reopen_dev_null() -> Result<(), PivotError> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn do_pivot_root(_rootfs: &Path, _no_pivot: bool) -> Result<(), PivotError> {
+    Err(PivotError::Message("pivot_root requires Linux".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn do_pivot_root_with_mode(_rootfs: &Path, _mode: PivotMode) -> Result<(), PivotError> {
     Err(PivotError::Message("pivot_root requires Linux".into()))
 }
 

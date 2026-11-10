@@ -39,6 +39,8 @@ pub struct Process {
     pub apparmor_profile: Option<String>,
     pub selinux_label: Option<String>,
     pub oom_score_adj: Option<i32>,
+    /// OCI spells this `execCPUAffinity` (acronym), not serde camelCase.
+    #[serde(rename = "execCPUAffinity", default)]
     pub exec_cpu_affinity: Option<ExecCpuAffinity>,
     pub io_priority: Option<IoPriority>,
     pub scheduler: Option<Scheduler>,
@@ -81,12 +83,15 @@ pub struct ConsoleSize {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct User {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     #[serde(default)]
     pub additional_gids: Option<Vec<u32>>,
     pub username: Option<String>,
+    /// Process file-creation mask (`process.user.umask`).
+    pub umask: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -138,6 +143,8 @@ pub struct Linux {
     pub masked_paths: Option<Vec<String>>,
     pub readonly_paths: Option<Vec<String>>,
     pub mount_label: Option<String>,
+    /// Root filesystem mount propagation (`rprivate`, `rshared`, `rslave`, …).
+    pub rootfs_propagation: Option<String>,
     pub sysctl: Option<HashMap<String, String>>,
     pub seccomp: Option<LinuxSeccomp>,
     pub personality: Option<LinuxPersonality>,
@@ -251,9 +258,12 @@ pub struct LinuxNamespace {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct IdMapping {
+    /// OCI `containerID` (capital `ID`, not camelCase `containerId`).
+    #[serde(rename = "containerID", alias = "containerId")]
     pub container_id: Option<u32>,
+    /// OCI `hostID`.
+    #[serde(rename = "hostID", alias = "hostId")]
     pub host_id: Option<u32>,
     pub size: Option<u32>,
 }
@@ -423,5 +433,52 @@ mod tests {
             s2.process.as_ref().unwrap().args.as_ref().unwrap()[0],
             "true"
         );
+    }
+
+    #[test]
+    fn linux_camel_case_mappings() {
+        let j = r#"{
+            "ociVersion": "1.0.0",
+            "process": { "args": ["true"], "cwd": "/" },
+            "root": { "path": "rootfs" },
+            "linux": {
+                "uidMappings": [{"containerID": 0, "hostID": 0, "size": 4294967295}],
+                "gidMappings": [{"containerID": 0, "hostID": 0, "size": 4294967295}],
+                "maskedPaths": ["/proc/acpi"]
+            }
+        }"#;
+        let s = Spec::from_json(j).expect("parse");
+        let linux = s.linux.as_ref().unwrap();
+        assert_eq!(
+            linux.uid_mappings.as_ref().unwrap()[0].size,
+            Some(4294967295)
+        );
+        assert_eq!(
+            linux.uid_mappings.as_ref().unwrap()[0].container_id,
+            Some(0)
+        );
+        assert_eq!(linux.uid_mappings.as_ref().unwrap()[0].host_id, Some(0));
+        assert_eq!(linux.masked_paths.as_ref().unwrap()[0], "/proc/acpi");
+    }
+
+    #[test]
+    fn id_mapping_parses_oci_capital_id() {
+        let j = r#"{
+            "ociVersion": "1.0.0",
+            "linux": {
+                "uidMappings": [
+                    {"containerID": 0, "hostID": 0, "size": 1000},
+                    {"containerID": 1000, "hostID": 2000, "size": 1000}
+                ]
+            }
+        }"#;
+        let s = Spec::from_json(j).expect("parse");
+        let maps = s.linux.as_ref().unwrap().uid_mappings.as_ref().unwrap();
+        assert_eq!(maps[0].container_id, Some(0));
+        assert_eq!(maps[0].host_id, Some(0));
+        assert_eq!(maps[0].size, Some(1000));
+        assert_eq!(maps[1].container_id, Some(1000));
+        assert_eq!(maps[1].host_id, Some(2000));
+        assert_eq!(maps[1].size, Some(1000));
     }
 }

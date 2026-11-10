@@ -58,7 +58,9 @@ impl RuntimeContext {
 
         if force {
             let _ = kill_pid(status.pid, Signal::KILL);
-            if !status.cgroup_path.is_empty() {
+            if status.cgroup_path.is_empty() {
+                let _ = Self::warn_no_cgroup_no_pidns_at(&store, id);
+            } else {
                 let _ = kill_cgroup_procs(&status.cgroup_path, Signal::KILL);
             }
         }
@@ -66,15 +68,12 @@ impl RuntimeContext {
         let config_path = store.state_dir(id)?.join("config.json");
         if let Ok(json) = std::fs::read_to_string(&config_path) {
             if let Ok(spec) = crate::oci_spec::Spec::from_json(&json) {
-                let stdin =
-                    crate::hooks::hook_state_json(&spec, id, status.pid, &status.bundle, "stopped");
-                let _ = crate::hooks::run_named_hooks(
+                let _ = crate::hooks::run_poststop_hooks(
                     spec.hooks.as_ref(),
-                    "poststop",
-                    true,
-                    Some(std::path::Path::new(&status.bundle)),
-                    &stdin,
-                    spec.annotations.as_ref(),
+                    id,
+                    status.pid,
+                    &status.bundle,
+                    &spec,
                 );
                 let _ = crun_linux::destroy_intelrdt(
                     id,
@@ -88,6 +87,17 @@ impl RuntimeContext {
         }
         if !status.cgroup_path.is_empty() {
             let _ = crun_cgroup::destroy_cgroup_path(&status.cgroup_path);
+        }
+
+        // C `unmount_host_mntns_rootfs`: detach rootfs bind (+ nested mounts)
+        // created without a private mount namespace.
+        if status.rootfs_mount_id != 0 {
+            let rootfs = if status.rootfs.starts_with('/') {
+                std::path::PathBuf::from(&status.rootfs)
+            } else {
+                std::path::Path::new(&status.bundle).join(&status.rootfs)
+            };
+            crun_linux::unmount_host_mntns_rootfs(&rootfs, status.rootfs_mount_id);
         }
 
         match store.delete_status(id) {
@@ -115,7 +125,9 @@ impl RuntimeContext {
         let sig = parse_signal(signal)?;
         let status = self.store().read_status(id)?;
         if status.cgroup_path.is_empty() {
-            return self.kill(id, signal);
+            self.kill(id, signal)?;
+            self.warn_no_cgroup_no_pidns(id)?;
+            return Ok(());
         }
         match kill_cgroup_procs(&status.cgroup_path, sig) {
             Ok(()) => Ok(()),
@@ -125,6 +137,42 @@ impl RuntimeContext {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// C `NO_CGROUP_NO_PIDNS_KILL_MSG` when kill/delete can only reach init.
+    fn warn_no_cgroup_no_pidns(&self, id: &str) -> Result<()> {
+        Self::warn_no_cgroup_no_pidns_at(&self.store(), id)
+    }
+
+    fn warn_no_cgroup_no_pidns_at(store: &crate::status::StatusStore, id: &str) -> Result<()> {
+        let dir = store.state_dir(id).ok();
+        let Some(dir) = dir else {
+            return Ok(());
+        };
+        let config_path = dir.join("config.json");
+        let Ok(json) = std::fs::read_to_string(config_path) else {
+            return Ok(());
+        };
+        let Ok(spec) = crate::oci_spec::Spec::from_json(&json) else {
+            return Ok(());
+        };
+        let has_new_pidns = spec
+            .linux
+            .as_ref()
+            .and_then(|l| l.namespaces.as_ref())
+            .is_some_and(|ns| {
+                ns.iter().any(|n| {
+                    n.r#type.as_deref() == Some("pid")
+                        && n.path.as_ref().is_none_or(|p| p.is_empty())
+                })
+            });
+        if !has_new_pidns {
+            // Match C `libcrun_error(0, …)` — printed to stderr as a warning.
+            eprintln!(
+                "the container has no cgroup and no private PID namespace, so only its init process is signaled"
+            );
+        }
+        Ok(())
     }
 
     fn require_running(&self, id: &str) -> Result<crate::status::StatusFile> {

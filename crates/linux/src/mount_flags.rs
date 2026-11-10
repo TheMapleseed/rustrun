@@ -58,6 +58,9 @@ pub struct ParsedMountOptions {
     pub extra: ExtraMountFlags,
     /// Data/options not consumed as flags (e.g. `size=…` for tmpfs).
     pub data: Vec<String>,
+    /// True when any option other than bind/rbind/propagation was parsed
+    /// (C `has_mount_flag_options`) — including clears like `dev`/`suid`/`exec`.
+    pub has_flag_options: bool,
 }
 
 fn lookup(name: &str) -> Option<MountOption> {
@@ -153,8 +156,15 @@ pub fn parse_mount_options(options: &[String]) -> ParsedMountOptions {
                     out.propagation |= o.flags;
                 }
             } else if o.clear {
+                // Clear options (dev/suid/exec/rw/…) still count as flag options.
+                if o.flags & !(ms::BIND | PROPAGATION) != 0 {
+                    out.has_flag_options = true;
+                }
                 out.flags &= !o.flags;
             } else {
+                if o.flags & !(ms::BIND | PROPAGATION) != 0 {
+                    out.has_flag_options = true;
+                }
                 out.flags |= o.flags;
             }
         } else {

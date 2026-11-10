@@ -122,7 +122,7 @@ fn apply_seccomp_inner(
         for arch in arches {
             let a = parse_arch(arch)?;
             match ctx.add_arch(a) {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(e) if e.to_string().contains("Exist") => {}
                 Err(e) => {
                     return Err(SeccompError::Message(format!(
@@ -237,16 +237,15 @@ fn apply_seccomp_inner(
 #[cfg(feature = "native")]
 fn send_listener_fd(
     listener_path: &str,
-    notify_fd: impl std::os::fd::AsFd,
+    notify_fd: std::os::fd::RawFd,
     metadata: &str,
 ) -> Result<(), SeccompError> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     let stream = UnixStream::connect(listener_path).map_err(|e| {
         SeccompError::Message(format!("connect seccomp listener `{listener_path}`: {e}"))
     })?;
-    libcrun_sys::send_fd_as(&stream, notify_fd.as_fd().as_raw_fd(), metadata.as_bytes())
+    libcrun_sys::send_fd_as(&stream, notify_fd, metadata.as_bytes())
         .map_err(|e| SeccompError::Message(format!("sendmsg seccomp listener fd: {e}")))
 }
 

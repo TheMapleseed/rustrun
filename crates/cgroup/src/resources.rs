@@ -264,9 +264,34 @@ fn write_unified(dir: &Path, resources: &LinuxResources) -> Result<(), CgroupErr
     let Some(ref map) = resources.unified else {
         return Ok(());
     };
+    let controllers = std::fs::read_to_string(dir.join("cgroup.controllers")).unwrap_or_default();
+    let available: std::collections::HashSet<&str> = controllers.split_whitespace().collect();
     for (key, value) in map {
+        if key.contains('/') {
+            return Err(CgroupError::Message(format!(
+                "key `{key}` must be a file name without any slash"
+            )));
+        }
         if value.is_empty() {
             continue;
+        }
+        // C `open_file_and_check_controllers_at`: key must be CONTROLLER.VALUE
+        // (except `cgroup.*`), and CONTROLLER must be enabled.
+        if let Some((ctrl, _)) = key.split_once('.') {
+            if ctrl != "cgroup" && !available.contains(ctrl) {
+                let abs = dir
+                    .join("cgroup.controllers")
+                    .canonicalize()
+                    .unwrap_or_else(|_| dir.join("cgroup.controllers"));
+                return Err(CgroupError::Message(format!(
+                    "controller `{ctrl}` is not available under {}",
+                    abs.display()
+                )));
+            }
+        } else {
+            return Err(CgroupError::Message(format!(
+                "the specified key has not the form CONTROLLER.VALUE `{key}`"
+            )));
         }
         let path = dir.join(key);
         for line in value.lines() {
@@ -319,6 +344,8 @@ fn apply_v2(dir: &Path, resources: &LinuxResources) -> Result<(), CgroupError> {
     }
     write_block_io(dir, true, resources)?;
     write_unified(dir, resources)?;
+    #[cfg(target_os = "linux")]
+    crate::devices_ebpf::apply_devices_v2(dir, resources.devices.as_deref())?;
     Ok(())
 }
 
@@ -366,6 +393,7 @@ pub fn update_cgroup_resources(
                 .as_ref()
                 .is_some_and(|h| !h.is_empty())
             || resources.network.is_some()
+            || resources.devices.as_ref().is_some_and(|d| !d.is_empty())
             || resources.unified.as_ref().is_some_and(|u| !u.is_empty());
         if has_limits {
             return Err(CgroupError::Message(

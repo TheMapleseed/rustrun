@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
-use crun_oci_spec::IdMapping;
+use crun_oci_spec::{IdMapping, Linux, Process};
 
 #[derive(Debug)]
 pub enum UsernsError {
@@ -141,10 +141,80 @@ pub fn write_id_mappings_with_host(
         }
     }
 
-    fs::write(proc.join("setgroups"), b"deny")
-        .map_err(|e| UsernsError::Message(format!("write setgroups: {e}")))?;
-    write_map_file(&proc, "gid_map", &gid_body)?;
-    write_map_file(&proc, "uid_map", &uid_body)?;
+    // C `write_id_map`: try the full mapping first. Only deny setgroups when
+    // falling back to a single mapping — privileged multi-ID maps must leave
+    // setgroups allowed so `additionalGids` works.
+    let mut denied = false;
+    if write_map_file(&proc, "gid_map", &gid_body).is_err() {
+        fs::write(proc.join("setgroups"), b"deny")
+            .map_err(|e| UsernsError::Message(format!("write setgroups: {e}")))?;
+        denied = true;
+        let single = format_mappings(&[IdMapping {
+            container_id: Some(0),
+            host_id: Some(host_gid),
+            size: Some(1),
+        }])?;
+        write_map_file(&proc, "gid_map", &single)?;
+    }
+    if write_map_file(&proc, "uid_map", &uid_body).is_err() {
+        if !denied {
+            fs::write(proc.join("setgroups"), b"deny")
+                .map_err(|e| UsernsError::Message(format!("write setgroups: {e}")))?;
+        }
+        let single = format_mappings(&[IdMapping {
+            container_id: Some(0),
+            host_id: Some(host_uid),
+            size: Some(1),
+        }])?;
+        write_map_file(&proc, "uid_map", &single)?;
+    }
+    Ok(())
+}
+
+fn root_mapped_in_container(maps: &[IdMapping]) -> bool {
+    maps.iter()
+        .any(|m| m.container_id.unwrap_or(u32::MAX) == 0 && m.size.unwrap_or(0) > 0)
+}
+
+/// C `set_id_init`: after entering a user namespace, switch to container root
+/// (or the process user when uid/gid 0 is not mapped) so filesystem ops on a
+/// rootfs owned by the mapped user do not fail with `EOVERFLOW`.
+#[cfg(target_os = "linux")]
+pub fn set_id_init(linux: Option<&Linux>, process: Option<&Process>) -> Result<(), UsernsError> {
+    use libcrun_sys::rustix::process::{Gid, Uid};
+    use libcrun_sys::rustix::thread::{set_thread_res_gid, set_thread_res_uid};
+
+    let mut uid: u32 = 0;
+    let mut gid: u32 = 0;
+    if let (Some(linux), Some(process)) = (linux, process) {
+        if let Some(user) = process.user.as_ref() {
+            if let Some(maps) = linux.uid_mappings.as_deref() {
+                if !maps.is_empty() && !root_mapped_in_container(maps) {
+                    uid = user.uid.unwrap_or(0);
+                }
+            }
+            if let Some(maps) = linux.gid_mappings.as_deref() {
+                if !maps.is_empty() && !root_mapped_in_container(maps) {
+                    gid = user.gid.unwrap_or(0);
+                }
+            }
+        }
+    }
+    if uid == u32::MAX || gid == u32::MAX {
+        return Err(UsernsError::Message(format!("invalid user `{uid}:{gid}`")));
+    }
+    // C order: setresuid then setresgid (capabilities remain until later).
+    let u = Uid::from_raw(uid);
+    let g = Gid::from_raw(gid);
+    set_thread_res_uid(u, u, u)
+        .map_err(|e| UsernsError::Message(format!("setresuid to `{uid}`: {e}")))?;
+    set_thread_res_gid(g, g, g)
+        .map_err(|e| UsernsError::Message(format!("setresgid to `{gid}`: {e}")))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_id_init(_linux: Option<&Linux>, _process: Option<&Process>) -> Result<(), UsernsError> {
     Ok(())
 }
 

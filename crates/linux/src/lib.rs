@@ -38,15 +38,18 @@ mod userns;
 pub use caps::{CapsError, apply_capabilities, apply_process_security};
 pub use chdir::{ChdirError, safe_chdir};
 pub use descriptors::{
-    DescriptorsError, parse_external_descriptors, restore_external_descriptors,
-    save_external_descriptors,
+    DescriptorsError, maybe_chown_std_streams, parse_external_descriptors,
+    restore_external_descriptors, save_external_descriptors,
 };
-pub use devices::{DeviceError, create_default_devices, create_oci_devices, setup_devices};
+pub use devices::{
+    DeviceError, create_default_devices, create_oci_devices, path_is_slash_dev,
+    precreate_oci_devices_to_dir, setup_devices,
+};
 pub use exec::{ExecError, close_preserved_fds, exec_process, exec_process_with_annotations};
 pub use groups::{GroupsError, set_container_groups};
 pub use idmap::{
     IdmapError, IdmapMountMaps, IdmapOption, apply_idmapped_bind, find_idmap_option,
-    format_id_mappings, parse_idmapped_mount_option,
+    format_id_mappings, move_mount_fd_to_path, parse_idmapped_mount_option,
 };
 pub use intelrdt::{
     IntelRdtActions, IntelRdtError, apply_intelrdt, clean_l3_cache_schema, destroy_intelrdt,
@@ -56,28 +59,35 @@ pub use io_priority::{IoPriorityError, set_io_priority};
 pub use keyring::{KeyringError, create_keyring};
 pub use lsm::{LsmError, apply_process_lsm, set_apparmor_profile, set_selinux_label};
 pub use mempolicy::{MempolicyError, set_mempolicy};
-pub use mount::{MountError, do_bind_mount, get_bind_mount, mount_bind, mount_fs};
+pub use mount::{
+    MountError, do_bind_mount, get_bind_mount, make_parent_mount_private, mount_bind, mount_fs,
+    mount_id_of, mount_remount, mount_set_propagation, path_under_rootfs,
+    prepare_userns_bind_mount_fds, unmount_host_mntns_rootfs,
+};
 pub use mount_flags::{
     ExtraMountFlags, ParsedMountOptions, is_bind_mount, ms, parse_mount_options,
 };
 pub use namespace::{
-    NamespaceError, NamespaceSpec, clone_flags, enter_cgroup_ns, enter_namespace_paths,
-    find_namespace, join_process_namespaces, needs_pidns_fork, plan_namespaces, should_delay_pidns,
-    unshare_namespaces,
+    NamespaceError, NamespaceSpec, clone_flags, enter_cgroup_ns, enter_namespace_fds,
+    enter_namespace_paths, find_namespace, join_process_namespaces, needs_pidns_fork,
+    plan_namespaces, should_delay_pidns, unshare_namespaces,
 };
 pub use network::{NetworkError, configure_network, move_network_devices};
 pub use notify::{NotifyError, NotifySocket, create_notify_socket, recv_ready, wait_ready};
 pub use paths::{PathsError, apply_masked_and_readonly_paths, mask_path, readonly_path};
 pub use personality::{PersonalityError, set_personality};
 pub use pidfd::{PidfdError, handle_pidfd_receiver};
-pub use pivot::{PivotError, do_pivot_root, reopen_dev_null};
+pub use pivot::{PivotError, PivotMode, do_pivot_root, do_pivot_root_with_mode, reopen_dev_null};
 pub use rlimits::{RlimitError, set_rlimits};
 pub use rootfs::{
-    ApplyMountsOpts, RootfsError, apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts,
-    apply_mounts, apply_mounts_with_opts, is_proc_mount, partition_proc_mounts,
+    ApplyMountsOpts, DeferredMounts, RootfsError, apply_deferred_cgroup_mounts,
+    apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts, apply_mounts,
+    apply_mounts_with_opts, is_cgroup_mount, is_proc_mount, partition_deferred_mounts,
+    partition_proc_mounts,
 };
 pub use runtime_mounts::{
-    RuntimeMountError, destroy_runtime_mounts, make_runtime_mounts, restrict_mounts_in_container,
+    RuntimeMountError, RuntimeUsernsInfo, destroy_runtime_mounts, make_runtime_mounts,
+    restrict_mounts_in_container,
 };
 pub use scheduler::{
     SchedulerError, apply_exec_cpu_affinity_final, apply_exec_cpu_affinity_initial,
@@ -90,7 +100,7 @@ pub use terminal::{
 };
 pub use terminal_proxy::{ProxyError, wait_with_terminal_proxy};
 pub use timens::{TimensError, apply_time_offsets};
-pub use userns::{UsernsError, write_id_mappings, write_id_mappings_with_host};
+pub use userns::{UsernsError, set_id_init, write_id_mappings, write_id_mappings_with_host};
 
 use crun_utils as _;
 use libcrun_sys as _;

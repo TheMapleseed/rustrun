@@ -1,6 +1,6 @@
 //! Read process IDs from a cgroup hierarchy.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -39,7 +39,7 @@ fn read_pid_file(path: &Path, into: &mut BTreeSet<i32>) -> Result<(), CgroupErro
     Ok(())
 }
 
-fn read_pids_at(dir: &Path, recurse: bool, into: &mut BTreeSet<i32>) -> Result<(), CgroupError> {
+fn read_pids_at_dir(dir: &Path, into: &mut BTreeSet<i32>) -> Result<(), CgroupError> {
     let procs = dir.join("cgroup.procs");
     let before = into.len();
     read_pid_file(&procs, into)?;
@@ -47,12 +47,15 @@ fn read_pids_at(dir: &Path, recurse: bool, into: &mut BTreeSet<i32>) -> Result<(
         // Threaded cgroup: fall back to cgroup.threads.
         read_pid_file(&dir.join("cgroup.threads"), into)?;
     }
-    if !recurse {
-        return Ok(());
-    }
+    Ok(())
+}
+
+/// Collect child directory names under `dir`, then drop the `read_dir` fd
+/// before the caller opens any child (C `cgroup_walk`: O(1) open fds).
+fn list_subdir_names(dir: &Path) -> Result<Vec<PathBuf>, CgroupError> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
             return Err(CgroupError::Message(format!(
                 "open `{}`: {e}",
@@ -60,6 +63,7 @@ fn read_pids_at(dir: &Path, recurse: bool, into: &mut BTreeSet<i32>) -> Result<(
             )));
         }
     };
+    let mut kids = Vec::new();
     for entry in entries {
         let entry = entry?;
         let ft = entry.file_type()?;
@@ -70,7 +74,24 @@ fn read_pids_at(dir: &Path, recurse: bool, into: &mut BTreeSet<i32>) -> Result<(
         if name == "." || name == ".." {
             continue;
         }
-        read_pids_at(&entry.path(), true, into)?;
+        kids.push(entry.path());
+    }
+    // `entries` dropped here — directory fd closed before further opens.
+    Ok(kids)
+}
+
+fn read_pids_at(dir: &Path, recurse: bool, into: &mut BTreeSet<i32>) -> Result<(), CgroupError> {
+    if !recurse {
+        return read_pids_at_dir(dir, into);
+    }
+    // Iterative DFS / BFS so depth does not consume one fd per level.
+    let mut queue = VecDeque::new();
+    queue.push_back(dir.to_path_buf());
+    while let Some(cur) = queue.pop_front() {
+        read_pids_at_dir(&cur, into)?;
+        for kid in list_subdir_names(&cur)? {
+            queue.push_back(kid);
+        }
     }
     Ok(())
 }

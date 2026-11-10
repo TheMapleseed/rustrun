@@ -83,13 +83,23 @@ const NEEDED: &[NeededDev] = &[
 ];
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DevKind {
+    Block,
+    Char,
+    Fifo,
+}
+
+#[cfg(target_os = "linux")]
 struct DeviceSpec<'a> {
     host_path: &'a str,
     rel_path: &'a str,
-    is_block: bool,
+    kind: DevKind,
     major: u32,
     minor: u32,
     mode: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
     prefer_bind: bool,
 }
 
@@ -102,62 +112,296 @@ fn ensure_parent(path: &Path) -> Result<(), DeviceError> {
     Ok(())
 }
 
-/// Prefer bind from host; fall back to `mknod`.
+#[cfg(target_os = "linux")]
+fn file_type_for(kind: DevKind) -> libcrun_sys::rustix::fs::FileType {
+    use libcrun_sys::rustix::fs::FileType;
+    match kind {
+        DevKind::Block => FileType::BlockDevice,
+        DevKind::Char => FileType::CharacterDevice,
+        DevKind::Fifo => FileType::Fifo,
+    }
+}
+
+/// C `precreate_device`: mknod on the host (outside the userns) then bind.
+#[cfg(target_os = "linux")]
+fn precreate_host_device_at(path: &Path, spec: &DeviceSpec<'_>) -> Result<String, DeviceError> {
+    use libcrun_sys::rustix::fs::{self as rfs, AtFlags, CWD, Gid, Mode, Uid};
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| DeviceError::Message(format!("mkdir `{}`: {e}", parent.display())))?;
+    }
+    let _ = fs::remove_file(path);
+    let file_type = file_type_for(spec.kind);
+    let dev = if spec.kind == DevKind::Fifo {
+        0
+    } else {
+        rfs::makedev(spec.major, spec.minor)
+    };
+    let mode_bits = Mode::from_bits_truncate(spec.mode);
+    rfs::mknodat(CWD, path.as_os_str(), file_type, mode_bits, dev)
+        .map_err(|e| DeviceError::Message(format!("mknod host `{}`: {e}", path.display())))?;
+    // mknod is umask-affected; force the requested mode (C fchmod after mknod).
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(spec.mode)).map_err(|e| {
+        DeviceError::Message(format!("chmod host `{}`: {e}", path.display()))
+    })?;
+    let uid = spec.uid.map(Uid::from_raw);
+    let gid = spec.gid.map(Gid::from_raw);
+    if uid.is_some() || gid.is_some() {
+        let _ = rfs::chownat(CWD, path.as_os_str(), uid, gid, AtFlags::SYMLINK_NOFOLLOW);
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn precreate_host_device(spec: &DeviceSpec<'_>) -> Result<String, DeviceError> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("crun-dev-{stamp}"));
+    fs::create_dir_all(&dir)
+        .map_err(|e| DeviceError::Message(format!("mkdir `{}`: {e}", dir.display())))?;
+    precreate_host_device_at(&dir.join("node"), spec)
+}
+
+/// Prefer bind from host; fall back to `mknod`. Match C `mknod_and_set_attrs`
+/// conflict checks when the path already exists.
 #[cfg(target_os = "linux")]
 fn create_one(rootfs: &Path, spec: &DeviceSpec<'_>) -> Result<(), DeviceError> {
-    use libcrun_sys::rustix::fs::{self as rfs, CWD, FileType, Mode};
+    use libcrun_sys::rustix::fs::{
+        self as rfs, AtFlags, CWD, FileType, Gid, Mode, Uid, major, minor,
+    };
     use std::os::unix::fs::PermissionsExt;
 
     let target = rootfs.join(spec.rel_path.trim_start_matches('/'));
     ensure_parent(&target)?;
 
-    if spec.prefer_bind && Path::new(spec.host_path).exists() {
-        if !target.exists() {
-            fs::File::create(&target)
-                .map_err(|e| DeviceError::Message(format!("create `{}`: {e}", target.display())))?;
-        }
-        let opts = ParsedMountOptions {
-            flags: ms::BIND | ms::PRIVATE | ms::NOSUID | ms::NOEXEC,
-            ..ParsedMountOptions::default()
-        };
-        if mount_bind(spec.host_path, &target.to_string_lossy(), &opts).is_ok() {
-            return Ok(());
+    // C `precreate_device` + bind: in a userns, mknod inside the container
+    // rootfs fails with EPERM, so create the node on the host and bind it in.
+    if spec.prefer_bind {
+        if Path::new(spec.host_path).exists() {
+            if !target.exists() {
+                fs::File::create(&target).map_err(|e| {
+                    DeviceError::Message(format!("create `{}`: {e}", target.display()))
+                })?;
+            }
+            let opts = ParsedMountOptions {
+                flags: ms::BIND | ms::PRIVATE | ms::NOSUID | ms::NOEXEC,
+                ..ParsedMountOptions::default()
+            };
+            if mount_bind(spec.host_path, &target.to_string_lossy(), &opts).is_ok() {
+                return Ok(());
+            }
+        } else if let Ok(tmp) = precreate_host_device(spec) {
+            if !target.exists() {
+                // Destination must exist for bind (file or fifo).
+                if spec.kind == DevKind::Fifo {
+                    let _ = rfs::mknodat(
+                        CWD,
+                        target.as_os_str(),
+                        FileType::Fifo,
+                        Mode::from_bits_truncate(0o600),
+                        0,
+                    );
+                } else {
+                    let _ = fs::File::create(&target);
+                }
+            }
+            let opts = ParsedMountOptions {
+                flags: ms::BIND | ms::PRIVATE | ms::NOSUID | ms::NOEXEC,
+                ..ParsedMountOptions::default()
+            };
+            if mount_bind(&tmp, &target.to_string_lossy(), &opts).is_ok() {
+                let _ = fs::remove_file(&tmp);
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp);
         }
     }
 
-    let file_type = if spec.is_block {
-        FileType::BlockDevice
+    let expected = file_type_for(spec.kind);
+    let file_type = expected;
+    let dev = if spec.kind == DevKind::Fifo {
+        0
     } else {
-        FileType::CharacterDevice
+        rfs::makedev(spec.major, spec.minor)
     };
-    let dev = rfs::makedev(spec.major, spec.minor);
     let mode_bits = Mode::from_bits_truncate(spec.mode);
-    let _ = fs::remove_file(&target);
-    rfs::mknodat(CWD, target.as_os_str(), file_type, mode_bits, dev)
-        .map_err(|e| DeviceError::Message(format!("mknod `{}`: {e}", target.display())))?;
+    let exists = target.exists();
+    if !exists {
+        rfs::mknodat(CWD, target.as_os_str(), file_type, mode_bits, dev).map_err(|e| {
+            DeviceError::Message(format!("mknod `{}`: {e}", target.display()))
+        })?;
+    }
+
+    let st = rfs::statat(CWD, target.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+        DeviceError::Message(format!("stat `{}`: {e}", target.display()))
+    })?;
+    let got = FileType::from_raw_mode(st.st_mode);
+    if got != expected {
+        let what = if exists { "existing" } else { "new" };
+        return Err(DeviceError::Message(format!(
+            "{what} device `{}` has incorrect file type {:#o}, expected {:#o}",
+            spec.rel_path,
+            st.st_mode & 0o170000,
+            match expected {
+                FileType::BlockDevice => 0o60000,
+                FileType::CharacterDevice => 0o20000,
+                FileType::Fifo => 0o10000,
+                _ => 0,
+            }
+        )));
+    }
+    if spec.kind != DevKind::Fifo {
+        let got_maj = major(st.st_rdev);
+        let got_min = minor(st.st_rdev);
+        if got_maj != spec.major || got_min != spec.minor {
+            let what = if exists { "existing" } else { "new" };
+            return Err(DeviceError::Message(format!(
+                "{what} device `{}` has incorrect major:minor {got_maj}:{got_min}, expected {}:{}",
+                spec.rel_path, spec.major, spec.minor
+            )));
+        }
+    }
+
+    // Leave the existing inode's mode and owner as is (C).
+    if exists {
+        return Ok(());
+    }
+
     let _ = fs::set_permissions(&target, fs::Permissions::from_mode(spec.mode));
+    if spec.uid.is_some() || spec.gid.is_some() {
+        let uid = spec.uid.map(Uid::from_raw);
+        let gid = spec.gid.map(Gid::from_raw);
+        let _ = rfs::chownat(CWD, target.as_os_str(), uid, gid, AtFlags::SYMLINK_NOFOLLOW);
+    }
     Ok(())
+}
+
+/// Open `rootfs/dev` without following a symlink that escapes the rootfs.
+///
+/// Uses `openat2(RESOLVE_IN_ROOT)` like C `safe_openat` — allows crossing the
+/// usual tmpfs mount on `/dev`, but rejects absolute symlinks leaving rootfs.
+#[cfg(target_os = "linux")]
+fn open_dev_dir(rootfs: &Path) -> Result<libcrun_sys::rustix::fd::OwnedFd, DeviceError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open, openat};
+    use libcrun_sys::rustix::io::Errno;
+    use libcrun_sys::{RESOLVE_IN_ROOT, openat2};
+    use std::os::fd::AsFd;
+
+    let root_fd = open(
+        rootfs,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| DeviceError::Message(format!("open rootfs `{}`: {e}", rootfs.display())))?;
+
+    // Create `dev` if missing (mkdirat does not follow a final-component symlink).
+    match libcrun_sys::rustix::fs::mkdirat(&root_fd, "dev", Mode::from_bits_truncate(0o755)) {
+        Ok(()) => {}
+        Err(e) if e == Errno::EXIST => {}
+        Err(e) => {
+            return Err(DeviceError::Message(format!("mkdir `dev`: {e}")));
+        }
+    }
+
+    let oflags = u64::from(
+        (OFlags::RDONLY | OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC).bits(),
+    );
+    match openat2(Some(root_fd.as_fd()), "dev", oflags, 0, RESOLVE_IN_ROOT) {
+        Ok(fd) => Ok(fd),
+        Err(e) if e == Errno::NOSYS || e == Errno::INVAL || e == Errno::OPNOTSUPP => {
+            // Fallback: O_NOFOLLOW so a symlink `dev` is not followed out.
+            openat(
+                &root_fd,
+                "dev",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(|e| DeviceError::Message(format!("open `dev`: {e}")))
+        }
+        Err(e) => Err(DeviceError::Message(format!("open `dev`: {e}"))),
+    }
+}
+
+/// C `symlinks[]` under `/dev`.
+#[cfg(target_os = "linux")]
+fn create_dev_symlinks(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError> {
+    use libcrun_sys::rustix::fs::{unlinkat, AtFlags};
+    const LINKS: &[(&str, &str, bool)] = &[
+        ("/proc/self/fd", "fd", false),
+        ("/proc/self/fd/0", "stdin", false),
+        ("/proc/self/fd/1", "stdout", false),
+        ("/proc/self/fd/2", "stderr", false),
+        ("/proc/kcore", "core", false),
+        ("pts/ptmx", "ptmx", true),
+    ];
+    for &(target, name, force) in LINKS {
+        match libcrun_sys::rustix::fs::symlinkat(target, &devfd, name) {
+            Ok(()) => {}
+            Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST && !force => {}
+            Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST && force => {
+                let _ = unlinkat(&devfd, name, AtFlags::empty());
+                libcrun_sys::rustix::fs::symlinkat(target, &devfd, name).map_err(|e| {
+                    DeviceError::Message(format!("symlinkat `/dev/{name}`: {e}"))
+                })?;
+            }
+            Err(e) => {
+                return Err(DeviceError::Message(format!(
+                    "symlinkat `/dev/{name}`: {e}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// C `create_file_if_missing_at(devfd, "console", …)` — `O_NOFOLLOW` so a
+/// symlink cannot escape the rootfs.
+#[cfg(target_os = "linux")]
+fn create_console_placeholder(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, openat};
+    match openat(
+        &devfd,
+        "console",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::from_bits_truncate(0o620),
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            // Existing regular file is fine; anything else (symlink) fails.
+            use libcrun_sys::rustix::fs::{statat, AtFlags, FileType};
+            match statat(&devfd, "console", AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => Ok(()),
+                _ => Err(DeviceError::Message(format!("create file `console`: {e}"))),
+            }
+        }
+    }
 }
 
 /// Create the default `/dev/*` nodes under `rootfs` (bind preferred in user ns).
 #[cfg(target_os = "linux")]
 pub fn create_default_devices(rootfs: &Path, prefer_bind: bool) -> Result<(), DeviceError> {
-    let dev = rootfs.join("dev");
-    fs::create_dir_all(&dev)
-        .map_err(|e| DeviceError::Message(format!("mkdir `{}`: {e}", dev.display())))?;
+    let _devfd = open_dev_dir(rootfs)?;
     for d in NEEDED {
-        let _ = create_one(
+        create_one(
             rootfs,
             &DeviceSpec {
                 host_path: d.path,
                 rel_path: d.path,
-                is_block: false,
+                kind: DevKind::Char,
                 major: d.major,
                 minor: d.minor,
                 mode: d.mode,
+                uid: None,
+                gid: None,
                 prefer_bind,
             },
-        );
+        )?;
     }
     Ok(())
 }
@@ -167,14 +411,16 @@ pub fn create_default_devices(_rootfs: &Path, _prefer_bind: bool) -> Result<(), 
     Ok(())
 }
 
-/// Create OCI `linux.devices` entries under `rootfs`.
+/// Precreate OCI devices on the host (before entering a userns). C
+/// `precreate_device` — nodes are later bind-mounted into the container.
 #[cfg(target_os = "linux")]
-pub fn create_oci_devices(
-    rootfs: &Path,
+pub fn precreate_oci_devices_to_dir(
+    dir: &Path,
     devices: &[LinuxDevice],
-    prefer_bind: bool,
 ) -> Result<(), DeviceError> {
-    for d in devices {
+    fs::create_dir_all(dir)
+        .map_err(|e| DeviceError::Message(format!("mkdir `{}`: {e}", dir.display())))?;
+    for (i, d) in devices.iter().enumerate() {
         let path = d
             .path
             .as_deref()
@@ -183,31 +429,87 @@ pub fn create_oci_devices(
             return Err(DeviceError::Message("device path is empty".into()));
         }
         let ty = d.r#type.as_deref().unwrap_or("c");
-        let is_block = ty.starts_with('b');
+        let kind = match ty.chars().next().unwrap_or('c') {
+            'b' => DevKind::Block,
+            'p' => DevKind::Fifo,
+            _ => DevKind::Char,
+        };
+        let spec = DeviceSpec {
+            host_path: path,
+            rel_path: path,
+            kind,
+            major: d.major.unwrap_or(0) as u32,
+            minor: d.minor.unwrap_or(0) as u32,
+            mode: d.file_mode.unwrap_or(0o666),
+            uid: d.uid,
+            gid: d.gid,
+            prefer_bind: false,
+        };
+        let node = precreate_host_device_at(&dir.join(i.to_string()), &spec)?;
+        let _ = node;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn precreate_oci_devices_to_dir(
+    _dir: &Path,
+    _devices: &[LinuxDevice],
+) -> Result<(), DeviceError> {
+    Ok(())
+}
+
+/// Create OCI `linux.devices` entries under `rootfs`.
+///
+/// When `precreated_dir` is set (parent-built nodes for userns), bind from
+/// `{precreated_dir}/{index}` instead of mknod inside the userns.
+#[cfg(target_os = "linux")]
+pub fn create_oci_devices(
+    rootfs: &Path,
+    devices: &[LinuxDevice],
+    prefer_bind: bool,
+    precreated_dir: Option<&Path>,
+) -> Result<(), DeviceError> {
+    for (i, d) in devices.iter().enumerate() {
+        let path = d
+            .path
+            .as_deref()
+            .ok_or_else(|| DeviceError::Message("device path is empty".into()))?;
+        if path.is_empty() {
+            return Err(DeviceError::Message("device path is empty".into()));
+        }
+        // C `consume_trailing_slashes`.
+        let path = path.trim_end_matches('/');
+        let path = if path.is_empty() { "/" } else { path };
+        let ty = d.r#type.as_deref().unwrap_or("c");
+        let kind = match ty.chars().next().unwrap_or('c') {
+            'b' => DevKind::Block,
+            'p' => DevKind::Fifo,
+            _ => DevKind::Char,
+        };
         let major = d.major.unwrap_or(0) as u32;
         let minor = d.minor.unwrap_or(0) as u32;
         let mode = d.file_mode.unwrap_or(0o666);
+        let precreated = precreated_dir.map(|d| d.join(i.to_string()));
+        let host_bind = precreated
+            .as_ref()
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned());
+        let host_path = host_bind.as_deref().unwrap_or(path);
         create_one(
             rootfs,
             &DeviceSpec {
-                host_path: path,
+                host_path,
                 rel_path: path,
-                is_block,
+                kind,
                 major,
                 minor,
                 mode,
-                prefer_bind,
+                uid: d.uid,
+                gid: d.gid,
+                prefer_bind: prefer_bind || host_bind.is_some(),
             },
         )?;
-        {
-            use libcrun_sys::rustix::fs::{self as rfs, AtFlags, CWD, Gid, Uid};
-            let target = rootfs.join(path.trim_start_matches('/'));
-            let uid = d.uid.map(Uid::from_raw);
-            let gid = d.gid.map(Gid::from_raw);
-            if uid.is_some() || gid.is_some() {
-                let _ = rfs::chownat(CWD, target.as_os_str(), uid, gid, AtFlags::SYMLINK_NOFOLLOW);
-            }
-        }
     }
     Ok(())
 }
@@ -217,19 +519,48 @@ pub fn create_oci_devices(
     _rootfs: &Path,
     _devices: &[LinuxDevice],
     _prefer_bind: bool,
+    _precreated_dir: Option<&Path>,
 ) -> Result<(), DeviceError> {
     Err(DeviceError::Message("devices require Linux".into()))
 }
 
-/// Default + OCI devices.
+/// True when `destination` is `/dev` (C `path_is_slash_dev`).
+pub fn path_is_slash_dev(destination: &str) -> bool {
+    destination.trim_end_matches('/') == "/dev"
+}
+
+/// Default + OCI devices + `/dev` symlinks (and optional `console` placeholder).
+///
+/// When `mount_dev_from_host` is set (OCI bind-mounts `/dev`), skip creating
+/// nodes — matching C `create_missing_devs` gated on `mount_dev_from_host`.
 pub fn setup_devices(
     rootfs: &Path,
     oci_devices: Option<&[LinuxDevice]>,
     prefer_bind: bool,
+    precreated_dir: Option<&Path>,
+    mount_dev_from_host: bool,
+    wants_terminal: bool,
 ) -> Result<(), DeviceError> {
-    create_default_devices(rootfs, prefer_bind)?;
+    if mount_dev_from_host {
+        return Ok(());
+    }
+    // C `create_missing_devs`: OCI devices first, then the default set so an
+    // OCI `/dev/null` with a custom mode is not overwritten by the default.
     if let Some(devs) = oci_devices {
-        create_oci_devices(rootfs, devs, prefer_bind)?;
+        create_oci_devices(rootfs, devs, prefer_bind, precreated_dir)?;
+    }
+    create_default_devices(rootfs, prefer_bind)?;
+    #[cfg(target_os = "linux")]
+    {
+        let devfd = open_dev_dir(rootfs)?;
+        create_dev_symlinks(&devfd)?;
+        if wants_terminal {
+            create_console_placeholder(&devfd)?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = wants_terminal;
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Apply OCI `process.capabilities` and `noNewPrivileges`.
+//! Apply OCI `process.capabilities` and `noNewPrivileges` (C `libcrun_set_caps`).
 
 use crun_oci_spec::{Capabilities, Process};
 
@@ -85,6 +85,8 @@ fn set_from_names(
 }
 
 /// Drop bounding-set bits not listed in `bounding`.
+///
+/// `CAP_SETPCAP` is dropped last — it is required to prune the other bits.
 #[cfg(target_os = "linux")]
 fn apply_bounding(bounding: Option<&[String]>) -> Result<(), CapsError> {
     use libcrun_sys::rustix::thread::{
@@ -92,6 +94,7 @@ fn apply_bounding(bounding: Option<&[String]>) -> Result<(), CapsError> {
     };
 
     let keep = set_from_names(bounding)?;
+    // SETPCAP last so we can still drop the rest.
     const KNOWN: &[CapabilitySet] = &[
         CapabilitySet::CHOWN,
         CapabilitySet::DAC_OVERRIDE,
@@ -101,7 +104,6 @@ fn apply_bounding(bounding: Option<&[String]>) -> Result<(), CapsError> {
         CapabilitySet::KILL,
         CapabilitySet::SETGID,
         CapabilitySet::SETUID,
-        CapabilitySet::SETPCAP,
         CapabilitySet::LINUX_IMMUTABLE,
         CapabilitySet::NET_BIND_SERVICE,
         CapabilitySet::NET_BROADCAST,
@@ -134,12 +136,14 @@ fn apply_bounding(bounding: Option<&[String]>) -> Result<(), CapsError> {
         CapabilitySet::PERFMON,
         CapabilitySet::BPF,
         CapabilitySet::CHECKPOINT_RESTORE,
+        CapabilitySet::SETPCAP,
     ];
     for bit in KNOWN {
         if keep.contains(*bit) {
             continue;
         }
         if capability_is_in_bounding_set(*bit).unwrap_or(false) {
+            // EINVAL for unknown caps on older kernels is ignored (C).
             let _ = remove_capability_from_bounding_set(*bit);
         }
     }
@@ -152,14 +156,82 @@ fn apply_ambient(ambient: Option<&[String]>) -> Result<(), CapsError> {
         clear_ambient_capability_set, configure_capability_in_ambient_set,
     };
 
-    clear_ambient_capability_set()
-        .map_err(|e| CapsError::Message(format!("clear ambient caps: {e}")))?;
+    match clear_ambient_capability_set() {
+        Ok(()) => {}
+        Err(e)
+            if e == libcrun_sys::rustix::io::Errno::INVAL
+                || e == libcrun_sys::rustix::io::Errno::PERM => {}
+        Err(e) => {
+            return Err(CapsError::Message(format!("clear ambient caps: {e}")));
+        }
+    }
     if let Some(list) = ambient {
         for n in list {
             let cap = parse_cap(n)?;
-            configure_capability_in_ambient_set(cap, true)
-                .map_err(|e| CapsError::Message(format!("ambient `{n}`: {e}")))?;
+            match configure_capability_in_ambient_set(cap, true) {
+                Ok(()) => {}
+                Err(e)
+                    if e == libcrun_sys::rustix::io::Errno::INVAL
+                        || e == libcrun_sys::rustix::io::Errno::PERM => {}
+                Err(e) => {
+                    return Err(CapsError::Message(format!("ambient `{n}`: {e}")));
+                }
+            }
         }
+    }
+    Ok(())
+}
+
+/// C `set_required_caps`: bounding → KEEPCAPS → setuid/gid → capset → ambient → no_new_privs.
+#[cfg(target_os = "linux")]
+fn set_required_caps(
+    caps: Option<&Capabilities>,
+    uid: u32,
+    gid: u32,
+    no_new_privileges: bool,
+) -> Result<(), CapsError> {
+    use libcrun_sys::rustix::process::{Gid, Uid};
+    use libcrun_sys::rustix::thread::{
+        CapabilitySets, set_capabilities, set_keep_capabilities, set_no_new_privs,
+        set_thread_res_gid, set_thread_res_uid,
+    };
+
+    let bounding = caps.and_then(|c| c.bounding.as_deref());
+    let effective = caps.and_then(|c| c.effective.as_deref());
+    let permitted = caps.and_then(|c| c.permitted.as_deref());
+    let inheritable = caps.and_then(|c| c.inheritable.as_deref());
+    let ambient = caps.and_then(|c| c.ambient.as_deref());
+
+    apply_bounding(bounding)?;
+
+    set_keep_capabilities(true).map_err(|e| CapsError::Message(format!("PR_SET_KEEPCAPS: {e}")))?;
+
+    // C: (uid_t/gid_t)-1 means "leave unchanged" for setresuid/setresgid — reject.
+    if uid == u32::MAX || gid == u32::MAX {
+        return Err(CapsError::Message(format!("invalid user `{uid}:{gid}`")));
+    }
+    let g = Gid::from_raw(gid);
+    let u = Uid::from_raw(uid);
+    set_thread_res_gid(g, g, g)
+        .map_err(|e| CapsError::Message(format!("setresgid to `{gid}`: {e}")))?;
+    set_thread_res_uid(u, u, u)
+        .map_err(|e| CapsError::Message(format!("setresuid to `{uid}`: {e}")))?;
+
+    set_capabilities(
+        None,
+        CapabilitySets {
+            effective: set_from_names(effective)?,
+            permitted: set_from_names(permitted)?,
+            inheritable: set_from_names(inheritable)?,
+        },
+    )
+    .map_err(|e| CapsError::Message(format!("capset: {e}")))?;
+
+    apply_ambient(ambient)?;
+
+    if no_new_privileges {
+        set_no_new_privs(true)
+            .map_err(|e| CapsError::Message(format!("PR_SET_NO_NEW_PRIVS: {e}")))?;
     }
     Ok(())
 }
@@ -167,26 +239,8 @@ fn apply_ambient(ambient: Option<&[String]>) -> Result<(), CapsError> {
 /// Apply capabilities from OCI process (Linux). No-op when unset.
 #[cfg(target_os = "linux")]
 pub fn apply_capabilities(caps: &Capabilities) -> Result<(), CapsError> {
-    use libcrun_sys::rustix::thread::{CapabilitySets, set_capabilities};
-
-    apply_bounding(caps.bounding.as_deref())?;
-
-    let effective = set_from_names(caps.effective.as_deref())?;
-    let permitted = set_from_names(caps.permitted.as_deref())?;
-    let inheritable = set_from_names(caps.inheritable.as_deref())?;
-
-    set_capabilities(
-        None,
-        CapabilitySets {
-            effective,
-            permitted,
-            inheritable,
-        },
-    )
-    .map_err(|e| CapsError::Message(format!("capset: {e}")))?;
-
-    apply_ambient(caps.ambient.as_deref())?;
-    Ok(())
+    // Prefer the full set_required_caps path via apply_process_security.
+    set_required_caps(Some(caps), 0, 0, false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -194,19 +248,18 @@ pub fn apply_capabilities(_caps: &Capabilities) -> Result<(), CapsError> {
     Err(CapsError::Message("capabilities require Linux".into()))
 }
 
-/// Apply `noNewPrivileges` and capabilities from `process` before exec.
+/// Apply `noNewPrivileges`, uid/gid, and capabilities (C `libcrun_set_caps`).
+///
+/// Call after `set_container_groups` (setgroups only). Even when `capabilities`
+/// is absent, C still clears the capability sets and switches uid/gid.
 #[cfg(target_os = "linux")]
 pub fn apply_process_security(process: &Process) -> Result<(), CapsError> {
-    use libcrun_sys::rustix::thread::set_no_new_privs;
-
-    if process.no_new_privileges == Some(true) {
-        set_no_new_privs(true)
-            .map_err(|e| CapsError::Message(format!("PR_SET_NO_NEW_PRIVS: {e}")))?;
-    }
-    if let Some(ref caps) = process.capabilities {
-        apply_capabilities(caps)?;
-    }
-    Ok(())
+    let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
+    let gid = process.user.as_ref().and_then(|u| u.gid).unwrap_or(0);
+    // C / yajl: missing `noNewPrivileges` is false (exec CLI omits the field
+    // unless `--no-new-privs`; create configs usually set it explicitly).
+    let no_new_privs = process.no_new_privileges.unwrap_or(false);
+    set_required_caps(process.capabilities.as_ref(), uid, gid, no_new_privs)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -46,14 +46,24 @@ struct KernelClone3Args {
 /// `exec`, and must not hold locks / thread state that fork would corrupt.
 ///
 /// Preferred call site: single-threaded create path before extra threads.
+///
+/// Uses `libc::fork` directly: rustix 1.1 made `runtime::kernel_fork` crate-private.
 pub fn fork() -> Result<ForkResult, Errno> {
-    // SAFETY: rustix documents the same obligations as libc fork; we surface
-    // them on this safe API for the create/exec path which is single-threaded.
+    // SAFETY: same obligations as libc fork; create/exec path is single-threaded.
     #[allow(unsafe_code)]
-    match unsafe { rustix::runtime::kernel_fork() } {
-        Ok(rustix::runtime::Fork::ParentOf(pid)) => Ok(ForkResult::Parent(pid)),
-        Ok(rustix::runtime::Fork::Child(_)) => Ok(ForkResult::Child),
-        Err(e) => Err(e),
+    let ret = unsafe { libc::fork() };
+    if ret < 0 {
+        return Err(Errno::from_raw_os_error(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO),
+        ));
+    }
+    if ret == 0 {
+        Ok(ForkResult::Child)
+    } else {
+        let pid = Pid::from_raw(ret).ok_or(Errno::INVAL)?;
+        Ok(ForkResult::Parent(pid))
     }
 }
 

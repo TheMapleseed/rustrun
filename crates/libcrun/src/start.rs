@@ -21,27 +21,34 @@ impl RuntimeContext {
         }
         let dir = store.state_dir(id)?;
         let fifo = exec_fifo_path(&dir);
+        // C `libcrun_status_write_exec_fifo`: open WRONLY, unlink, then write.
+        // Presence of exec.fifo is what `resolve_state` uses for `created`.
         let mut f = OpenOptions::new()
             .write(true)
             .open(&fifo)
             .map_err(|e| Error::Message(format!("open exec.fifo: {e}")))?;
-        f.write_all(b"0")
+        std::fs::remove_file(&fifo)
+            .map_err(|e| Error::Message(format!("unlink exec.fifo: {e}")))?;
+        f.write_all(&[0])
             .map_err(|e| Error::Message(format!("write exec.fifo: {e}")))?;
 
-        // Best-effort poststart: load config from state dir if present.
+        // C: poststart failures fail start and force-delete the container.
         let config_path = dir.join("config.json");
         if let Ok(json) = std::fs::read_to_string(&config_path) {
             if let Ok(spec) = crate::oci_spec::Spec::from_json(&json) {
                 let stdin =
                     crate::hooks::hook_state_json(&spec, id, status.pid, &status.bundle, "running");
-                let _ = crate::hooks::run_named_hooks(
+                if let Err(e) = crate::hooks::run_named_hooks(
                     spec.hooks.as_ref(),
                     "poststart",
-                    true,
+                    false,
                     Some(std::path::Path::new(&status.bundle)),
                     &stdin,
                     spec.annotations.as_ref(),
-                );
+                ) {
+                    let _ = self.delete(id, true);
+                    return Err(e);
+                }
             }
         }
         Ok(())

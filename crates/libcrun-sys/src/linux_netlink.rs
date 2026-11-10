@@ -86,6 +86,8 @@ pub fn open_netlink_route() -> Result<OwnedFd, Errno> {
     if sock < 0 {
         return Err(errno_last());
     }
+    // SAFETY: sockaddr_nl is a C POD; zeroed is a valid empty address.
+    #[allow(unsafe_code)]
     let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     // SAFETY: bind to netlink.

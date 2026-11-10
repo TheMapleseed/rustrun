@@ -14,7 +14,10 @@ use rustix::net::{
 pub fn send_fd(socket: BorrowedFd<'_>, fd: RawFd, payload: &[u8]) -> Result<(), Errno> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut cmsg = SendAncillaryBuffer::new(&mut space);
-    let fds = [fd];
+    // SAFETY: `fd` is a live descriptor owned by the caller for the duration of sendmsg.
+    #[allow(unsafe_code)]
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let fds = [borrowed];
     if !cmsg.push(SendAncillaryMessage::ScmRights(&fds)) {
         return Err(Errno::NOMEM);
     }
@@ -35,19 +38,28 @@ pub fn send_fd_as(socket: impl AsFd, fd: RawFd, payload: &[u8]) -> Result<(), Er
 
 /// Receive one file descriptor from a Unix stream socket (`SCM_RIGHTS`).
 pub fn recv_fd(socket: BorrowedFd<'_>) -> Result<OwnedFd, Errno> {
+    let (fd, _) = recv_fd_payload(socket, &mut [0_u8; 1])?;
+    fd.ok_or(Errno::NOMSG)
+}
+
+/// Receive an optional `SCM_RIGHTS` fd plus a byte payload (e.g. mount index).
+pub fn recv_fd_payload(
+    socket: BorrowedFd<'_>,
+    payload: &mut [u8],
+) -> Result<(Option<OwnedFd>, usize), Errno> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut cmsg = RecvAncillaryBuffer::new(&mut space);
-    let mut buf = [0_u8; 1];
-    let mut iov = [IoSliceMut::new(&mut buf)];
-    recvmsg(socket, &mut iov, &mut cmsg, RecvFlags::empty())?;
+    let mut iov = [IoSliceMut::new(payload)];
+    let ret = recvmsg(socket, &mut iov, &mut cmsg, RecvFlags::empty())?;
+    let mut fd = None;
     for msg in cmsg.drain() {
         if let RecvAncillaryMessage::ScmRights(mut fds) = msg {
-            if let Some(fd) = fds.next() {
-                return Ok(fd);
+            if let Some(got) = fds.next() {
+                fd = Some(got);
             }
         }
     }
-    Err(Errno::NOMSG)
+    Ok((fd, ret.bytes))
 }
 
 /// Receive one fd from any `AsFd` socket.

@@ -22,10 +22,36 @@ impl std::error::Error for MountError {}
 #[cfg(target_os = "linux")]
 fn to_mount_flags(bits: u64) -> libcrun_sys::rustix::mount::MountFlags {
     use libcrun_sys::rustix::mount::MountFlags;
-    MountFlags::from_bits_truncate(bits)
+    MountFlags::from_bits_truncate(bits as u32)
+}
+
+#[cfg(target_os = "linux")]
+fn to_propagation_flags(bits: u64) -> libcrun_sys::rustix::mount::MountPropagationFlags {
+    use libcrun_sys::rustix::mount::MountPropagationFlags;
+    MountPropagationFlags::from_bits_truncate(bits as u32)
+}
+
+/// Remount an existing mount in place (no new bind).
+#[cfg(target_os = "linux")]
+pub fn mount_remount(target: &str, options: &ParsedMountOptions) -> Result<(), MountError> {
+    use libcrun_sys::rustix::mount;
+
+    let remount_bits = (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC;
+    let flags = to_mount_flags(remount_bits);
+    mount::mount_remount(target, flags, "")
+        .map_err(|e| MountError::Message(format!("remount `{target}`: {e}")))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_remount(_target: &str, _options: &ParsedMountOptions) -> Result<(), MountError> {
+    Err(MountError::Message("remount requires Linux".into()))
 }
 
 /// Bind-mount `source` onto `target` (optionally recursive / read-only).
+///
+/// When `options` already includes `MS_REMOUNT`, only remount in place — never
+/// create a stacked bind (that would leave a second mount for delete to miss).
 #[cfg(target_os = "linux")]
 pub fn mount_bind(
     source: &str,
@@ -33,6 +59,10 @@ pub fn mount_bind(
     options: &ParsedMountOptions,
 ) -> Result<(), MountError> {
     use libcrun_sys::rustix::mount;
+
+    if options.flags & ms::REMOUNT != 0 {
+        return mount_remount(target, options);
+    }
 
     let recursive = options.flags & ms::REC != 0;
     if recursive {
@@ -44,17 +74,20 @@ pub fn mount_bind(
             .map_err(|e| MountError::Message(format!("mount bind `{source}` → `{target}`: {e}")))?;
     }
 
+    // C: remount when any non-bind/propagation flag option was requested
+    // (including clears like `dev`/`suid`/`exec`); otherwise keep source flags.
+    // Also remount when callers set flag bits directly (readonlyPaths inherit).
     let remount_bits = (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC;
-    if options.flags & !(ms::BIND | ms::REC) != 0 || options.flags & ms::RDONLY != 0 {
+    let need_remount = options.has_flag_options
+        || options.flags & !(ms::BIND | ms::REC) != 0;
+    if need_remount {
         let flags = to_mount_flags(remount_bits);
         mount::mount_remount(target, flags, "")
             .map_err(|e| MountError::Message(format!("remount `{target}`: {e}")))?;
     }
 
     if options.propagation != 0 {
-        let prop = libcrun_sys::rustix::mount::MountPropagationFlags::from_bits_truncate(
-            options.propagation,
-        );
+        let prop = to_propagation_flags(options.propagation);
         mount::mount_change(target, prop)
             .map_err(|e| MountError::Message(format!("mount propagation `{target}`: {e}")))?;
     }
@@ -69,6 +102,122 @@ pub fn mount_bind(
 ) -> Result<(), MountError> {
     Err(MountError::Message("mount requires Linux".into()))
 }
+
+/// Apply mount propagation on `target` (C `do_mount` with only propagation flags).
+#[cfg(target_os = "linux")]
+pub fn mount_set_propagation(target: &str, propagation: u64) -> Result<(), MountError> {
+    use libcrun_sys::rustix::mount;
+    let prop = to_propagation_flags(propagation);
+    mount::mount_change(target, prop)
+        .map_err(|e| MountError::Message(format!("mount propagation `{target}`: {e}")))?;
+    Ok(())
+}
+
+/// C `make_parent_mount_private`: walk parents of `rootfs` until a mount can be
+/// made private (needed before binding a rootfs under a shared parent).
+#[cfg(target_os = "linux")]
+pub fn make_parent_mount_private(rootfs: &std::path::Path) -> Result<(), MountError> {
+    use std::path::PathBuf;
+
+    let mut cur: PathBuf = rootfs
+        .canonicalize()
+        .unwrap_or_else(|_| rootfs.to_path_buf());
+    for _ in 0..64 {
+        if mount_set_propagation(cur.to_string_lossy().as_ref(), ms::PRIVATE).is_ok() {
+            return Ok(());
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    // Best-effort: not being able to private a parent is often fine when the
+    // rootfs itself is not a shared mount.
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn make_parent_mount_private(_rootfs: &std::path::Path) -> Result<(), MountError> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_set_propagation(_target: &str, _propagation: u64) -> Result<(), MountError> {
+    Err(MountError::Message("mount requires Linux".into()))
+}
+
+/// Mount id for `path` from `/proc/self/mountinfo` (C `get_mount_id`), or 0.
+#[cfg(target_os = "linux")]
+pub fn mount_id_of(path: &std::path::Path) -> u64 {
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return 0;
+    };
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return 0;
+    };
+    let target = canon.to_string_lossy();
+    let mut best_id = 0_u64;
+    let mut best_len = 0_usize;
+    for line in info.lines() {
+        // mountinfo: id parent ... mountpoint ...
+        let mut parts = line.split_whitespace();
+        let Some(id_s) = parts.next() else { continue };
+        let Ok(id) = id_s.parse::<u64>() else {
+            continue;
+        };
+        // skip parent major:minor root
+        let _ = parts.next();
+        let _ = parts.next();
+        let _ = parts.next();
+        let Some(mp) = parts.next() else { continue };
+        if target == mp || target.starts_with(&(mp.to_string() + "/")) {
+            if mp.len() >= best_len {
+                best_len = mp.len();
+                best_id = id;
+            }
+        }
+        if target == mp {
+            return id;
+        }
+    }
+    best_id
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_id_of(_path: &std::path::Path) -> u64 {
+    0
+}
+
+/// C `unmount_host_mntns_rootfs`: detach the rootfs bind when still ours.
+///
+/// `umount2(MNT_DETACH)` peels only the topmost mount. If a remount was
+/// mistakenly applied as a stacked bind, loop while the recorded id is still
+/// visible so the original bind is also removed.
+#[cfg(target_os = "linux")]
+pub fn unmount_host_mntns_rootfs(rootfs: &std::path::Path, mount_id: u64) {
+    use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
+
+    if mount_id == 0 {
+        return;
+    }
+    let Ok(canon) = std::fs::canonicalize(rootfs) else {
+        return;
+    };
+    for _ in 0..32 {
+        // `mount_id_of` returns the first exact mountinfo match (often the
+        // bottom of a stack). Keep detaching while that id is still ours —
+        // each DETACH removes the topmost mount covering the path.
+        if mount_id_of(&canon) != mount_id {
+            return;
+        }
+        if unmount(canon.as_path(), UnmountFlags::DETACH).is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn unmount_host_mntns_rootfs(_rootfs: &std::path::Path, _mount_id: u64) {}
 
 /// Mount a filesystem (`tmpfs`, `proc`, …).
 #[cfg(target_os = "linux")]
@@ -161,6 +310,87 @@ pub fn get_bind_mount(
     _propagation: u64,
 ) -> Result<OwnedFd, MountError> {
     Err(MountError::Message("get_bind_mount requires Linux".into()))
+}
+
+/// True when `path` is under `rootfs` (C `get_path_in_rootfs` non-NULL).
+pub fn path_under_rootfs(rootfs: &std::path::Path, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let root = rootfs.to_string_lossy();
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return false;
+    }
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// C `prepare_and_send_mount_mounts` bind subset: `open_tree` host bind sources
+/// while still privileged (needed once the container runs as a mapped uid).
+#[cfg(target_os = "linux")]
+pub fn prepare_userns_bind_mount_fds(
+    rootfs: &std::path::Path,
+    mounts: &[crun_oci_spec::Mount],
+    rootfs_propagation: Option<&str>,
+) -> Vec<Option<OwnedFd>> {
+    use crate::mount_flags::{ExtraMountFlags, is_bind_mount, ms, parse_mount_options};
+
+    let mut prop = ms::PRIVATE;
+    if let Some(s) = rootfs_propagation {
+        let o = parse_mount_options(&[s.to_string()]);
+        let bits = o.propagation & !(ms::REC);
+        if bits != 0 {
+            prop = bits;
+        }
+    }
+
+    let mut out = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        let (is_bind, recursive, nofollow) = is_bind_mount(m.options.as_deref());
+        let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+        let bind = is_bind
+            || opts.flags & ms::BIND != 0
+            || m.r#type.as_deref() == Some("bind");
+        let copy_symlink = opts.extra.contains(ExtraMountFlags::COPY_SYMLINK);
+        let source = m.source.as_deref().unwrap_or("");
+        let has_maps = m.uid_mappings.as_ref().is_some_and(|v| !v.is_empty())
+            || m.gid_mappings.as_ref().is_some_and(|v| !v.is_empty())
+            || crate::idmap::find_idmap_option(m.options.as_deref()).is_some();
+
+        // Idmapped mounts are prepared separately (C `maybe_get_idmapped_mount`).
+        let fd = if bind
+            && !copy_symlink
+            && !has_maps
+            && !source.is_empty()
+            && !path_under_rootfs(rootfs, source)
+        {
+            let recursive = recursive || opts.flags & ms::REC != 0;
+            let mut propagation = prop;
+            if opts.propagation & (ms::SHARED | ms::SLAVE | ms::UNBINDABLE) != 0 {
+                propagation = 0;
+            }
+            match get_bind_mount(None, source, recursive, false, nofollow, propagation) {
+                Ok(fd) => Some(fd),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        out.push(fd);
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn prepare_userns_bind_mount_fds(
+    _rootfs: &std::path::Path,
+    mounts: &[crun_oci_spec::Mount],
+    _rootfs_propagation: Option<&str>,
+) -> Vec<Option<OwnedFd>> {
+    mounts.iter().map(|_| None).collect()
 }
 
 /// Bind-mount `source` onto `destination` under `rootfs` (C `libcrun_container_do_bind_mount`).

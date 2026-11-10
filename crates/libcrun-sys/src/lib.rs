@@ -10,6 +10,8 @@
 pub use rustix;
 
 #[cfg(target_os = "linux")]
+mod linux_bpf;
+#[cfg(target_os = "linux")]
 mod linux_affinity;
 #[cfg(target_os = "linux")]
 mod linux_fdpass;
@@ -26,6 +28,8 @@ mod linux_mount;
 #[cfg(target_os = "linux")]
 mod linux_netlink;
 #[cfg(target_os = "linux")]
+mod linux_ns;
+#[cfg(target_os = "linux")]
 mod linux_openat2;
 #[cfg(target_os = "linux")]
 mod linux_pidfd;
@@ -39,13 +43,15 @@ mod linux_sched;
 mod linux_term;
 
 #[cfg(target_os = "linux")]
+pub use linux_bpf::{BpfInsn, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device};
+#[cfg(target_os = "linux")]
 pub use linux_affinity::{reset_cpu_affinity_mask, set_cpu_affinity_bytes};
 #[cfg(target_os = "linux")]
-pub use linux_fdpass::{recv_fd, recv_fd_as, send_fd, send_fd_as};
+pub use linux_fdpass::{recv_fd, recv_fd_as, recv_fd_payload, send_fd, send_fd_as};
 #[cfg(target_os = "linux")]
 pub use linux_fsopen::{
     FSCONFIG_CMD_CREATE, FSCONFIG_SET_FLAG, FSCONFIG_SET_STRING, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC,
-    fsconfig, fsmount, fsopen, fsopen_mount,
+    fsconfig, fsmount, fsopen, fsopen_mount, fsopen_mount_with_data,
 };
 #[cfg(target_os = "linux")]
 pub use linux_ioprio::{
@@ -56,8 +62,9 @@ pub use linux_ioprio::{
 pub use linux_mempolicy::set_mempolicy;
 #[cfg(target_os = "linux")]
 pub use linux_misc::{
-    CLOSE_RANGE_CLOEXEC, PER_LINUX, PER_LINUX32, close_range, keyctl_join_session_keyring,
-    mark_or_close_fds_ge, personality, set_loopback_up,
+    CLOSE_RANGE_CLOEXEC, PER_LINUX, PER_LINUX32, clear_signal_forwarder, close_range,
+    install_signal_forwarder, keyctl_join_session_keyring, mark_or_close_fds_ge, personality,
+    set_child_subreaper, set_loopback_up,
 };
 #[cfg(target_os = "linux")]
 pub use linux_mount::{
@@ -69,6 +76,8 @@ pub use linux_netlink::{
     SavedIfAddr, configure_saved_addrs, get_permanent_global_addrs, if_nametoindex,
     move_link_to_netns, open_netlink_route, set_named_interface_up,
 };
+#[cfg(target_os = "linux")]
+pub use linux_ns::{ns_get_parent, ns_get_userns};
 #[cfg(target_os = "linux")]
 pub use linux_openat2::{
     RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,

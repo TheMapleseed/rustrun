@@ -4,6 +4,8 @@
 
 mod delegate;
 mod destroy;
+#[cfg(target_os = "linux")]
+mod devices_ebpf;
 mod enter;
 mod freezer;
 mod mode;
@@ -16,9 +18,9 @@ pub use delegate::{apply_delegate_cgroup, path_has_dot_dot_component};
 pub use destroy::destroy_cgroup_path;
 pub use enter::{
     enable_controllers, enter_cgroup, enter_cgroup_ex, enter_cgroup_optional,
-    enter_cgroup_optional_ex, make_cgroup_path, precreate_cgroup,
+    enter_cgroup_optional_ex, is_nested_cgroup, make_cgroup_path, precreate_cgroup,
 };
-pub use freezer::{is_frozen, pause, pause_unpause, unpause};
+pub use freezer::{ensure_not_frozen, is_frozen, pause, pause_unpause, unpause};
 pub use mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode, detect_cgroup_mode};
 pub use move_pid::move_process_to_cgroup;
 pub use pids::read_pids_from_path;

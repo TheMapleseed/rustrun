@@ -226,15 +226,23 @@ impl StatusStore {
     }
 
     /// Remove `<run_dir>/<id>/` entirely (C `libcrun_container_delete_status`).
+    ///
+    /// Uses a path-stack walk that only keeps one `readdir` fd open at a time
+    /// so deeply nested state dirs still delete under a low `RLIMIT_NOFILE`
+    /// (C `rmdirfd`).
     pub fn delete_status(&self, id: &str) -> Result<(), StatusError> {
         let dir = self.state_dir(id)?;
-        match fs::remove_dir_all(&dir) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Err(StatusError::NotFound(id.to_string()))
-            }
-            Err(e) => Err(StatusError::Io(e)),
+        if !dir.exists() {
+            return Err(StatusError::NotFound(id.to_string()));
         }
+        remove_dir_tree_low_fd(&dir).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                StatusError::NotFound(id.to_string())
+            } else {
+                StatusError::Io(e)
+            }
+        })?;
+        Ok(())
     }
 
     /// Container IDs that have a `status` file under the run directory.
@@ -261,6 +269,51 @@ impl StatusStore {
         ids.sort();
         Ok(ids)
     }
+}
+
+/// Remove a directory tree while holding at most one `readdir` fd (C `rmdirfd`).
+fn remove_dir_tree_low_fd(root: &Path) -> io::Result<()> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < dirs.len() {
+        let dir = dirs[i].clone();
+        match fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let path = entry.path();
+                    let file_type = match entry.file_type() {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    if file_type.is_dir() {
+                        dirs.push(path);
+                    } else {
+                        files.push(path);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        i += 1;
+    }
+    for path in files {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    for path in dirs.into_iter().rev() {
+        match fs::remove_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Parsed subset of `/proc/<pid>/stat` (C `struct pid_stat`).
@@ -389,31 +442,39 @@ pub fn create_exec_fifo(state_dir: &Path) -> Result<(), StatusError> {
     ))]
     {
         use libcrun_sys::rustix::fs::{self, CWD, Mode};
-        match fs::mkfifoat(CWD, &path, Mode::from_raw_mode(0o700)) {
-            Ok(()) => return Ok(()),
-            Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST => return Ok(()),
-            Err(e) => {
-                return Err(StatusError::Message(format!(
-                    "mkfifo `{}`: {e}",
-                    path.display()
-                )));
-            }
-        }
+        return match fs::mkfifoat(CWD, &path, Mode::from_raw_mode(0o700)) {
+            Ok(()) => Ok(()),
+            Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST => Ok(()),
+            Err(e) => Err(StatusError::Message(format!(
+                "mkfifo `{}`: {e}",
+                path.display()
+            ))),
+        };
     }
-    // Apple / other: rustix has no mkfifoat; shell out to `mkfifo` (safe, no handwritten unsafe).
-    let status = std::process::Command::new("mkfifo")
-        .arg("-m")
-        .arg("0700")
-        .arg(&path)
-        .status()
-        .map_err(|e| StatusError::Message(format!("mkfifo `{}`: {e}", path.display())))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(StatusError::Message(format!(
-            "mkfifo `{}` failed",
-            path.display()
-        )))
+    // Apple / other: rustix has no mkfifoat; shell out to `mkfifo`.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        not(unix)
+    ))]
+    {
+        let status = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("0700")
+            .arg(&path)
+            .status()
+            .map_err(|e| StatusError::Message(format!("mkfifo `{}`: {e}", path.display())))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(StatusError::Message(format!(
+                "mkfifo `{}` failed",
+                path.display()
+            )))
+        }
     }
 }
 

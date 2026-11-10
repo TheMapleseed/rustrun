@@ -24,6 +24,28 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+fn home_for_uid(uid: u32) -> Option<String> {
+    // C `set_home_env`: scan `/etc/passwd` for `uid` (container view after join).
+    let Ok(data) = std::fs::read_to_string("/etc/passwd") else {
+        return None;
+    };
+    for line in data.lines() {
+        let mut parts = line.split(':');
+        let _name = parts.next()?;
+        let _pw = parts.next()?;
+        let Ok(id) = parts.next()?.parse::<u32>() else {
+            continue;
+        };
+        if id != uid {
+            continue;
+        }
+        let _gid = parts.next()?;
+        let _gecos = parts.next()?;
+        return parts.next().map(str::to_string);
+    }
+    None
+}
+
 fn env_map(process: &Process) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(ref env) = process.env {
@@ -32,6 +54,12 @@ fn env_map(process: &Process) -> HashMap<String, String> {
                 map.insert(k.to_string(), v.to_string());
             }
         }
+    }
+    // C `setup_environment` / `set_home_env`: HOME from passwd, else `/`.
+    if map.get("HOME").map(|h| h.is_empty()).unwrap_or(true) {
+        let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
+        let home = home_for_uid(uid).unwrap_or_else(|| "/".into());
+        map.insert("HOME".into(), home);
     }
     map
 }
@@ -59,17 +87,42 @@ pub fn exec_process_with_annotations(
     if let Some(score) = process.oom_score_adj {
         crate::sysctl::set_oom_score_adj(score).map_err(|e| ExecError::Message(e.to_string()))?;
     }
-    crate::caps::apply_process_security(process).map_err(|e| ExecError::Message(e.to_string()))?;
-    crate::groups::set_container_groups(process, annotations)
-        .map_err(|e| ExecError::Message(e.to_string()))?;
+    // C defaults umask to 0022 when `process.user.umask` is absent.
+    let umask_bits = process.user.as_ref().and_then(|u| u.umask).unwrap_or(0o022);
+    #[cfg(target_os = "linux")]
+    libcrun_sys::rustix::process::umask(libcrun_sys::rustix::fs::Mode::from_raw_mode(umask_bits));
+
+    let cwd = process.cwd.as_deref().unwrap_or("/");
+    // Try chdir before uid/gid switch (C); ignore failure and retry after.
+    let mut chdir_done = crate::chdir::safe_chdir(cwd).is_ok();
+
+    // Scheduler / ioprio need privileges (e.g. IOPRIO_CLASS_RT → CAP_SYS_ADMIN).
+    // Apply before set_caps drops them. C also sets these while still privileged
+    // (parent `set_scheduler` / child before `libcrun_set_caps`).
     crate::scheduler::set_scheduler(0, process).map_err(|e| ExecError::Message(e.to_string()))?;
     crate::io_priority::set_io_priority(0, process)
         .map_err(|e| ExecError::Message(e.to_string()))?;
     crate::scheduler::apply_exec_cpu_affinity_final(process)
         .map_err(|e| ExecError::Message(e.to_string()))?;
 
-    let cwd = process.cwd.as_deref().unwrap_or("/");
-    crate::chdir::safe_chdir(cwd).map_err(|e| ExecError::Message(e.to_string()))?;
+    // C: setgroups → maybe_chown_std_streams → libcrun_set_caps.
+    crate::groups::set_container_groups(process, annotations)
+        .map_err(|e| ExecError::Message(e.to_string()))?;
+    let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
+    let gid = process.user.as_ref().and_then(|u| u.gid).unwrap_or(0);
+    // C: (uid_t/gid_t)-1 means "leave unchanged" for setresuid/setresgid.
+    if uid == u32::MAX || gid == u32::MAX {
+        return Err(ExecError::Message(format!("invalid user `{uid}:{gid}`")));
+    }
+    crate::descriptors::maybe_chown_std_streams(uid, gid)
+        .map_err(|e| ExecError::Message(e.to_string()))?;
+    crate::caps::apply_process_security(process).map_err(|e| ExecError::Message(e.to_string()))?;
+
+    if !chdir_done {
+        crate::chdir::safe_chdir(cwd).map_err(|e| ExecError::Message(e.to_string()))?;
+        chdir_done = true;
+    }
+    debug_assert!(chdir_done);
 
     let mut cmd = Command::new(OsStr::new(&args[0]));
     if args.len() > 1 {
