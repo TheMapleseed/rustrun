@@ -13,11 +13,12 @@ workspace = true
 
 [features]
 default = []
-# Marks this build as having a native CRIU path (libcriu dump/restore).
-# The dump/restore implementation is still incomplete; enabling the feature
-# advertises checkpoint support in `crun features` and changes the error
-# path off the "compiled without CRIU" message.
-native = []
+# Enables native dump via rust-criu on Linux. No-op dependency on other OSes.
+native = ["dep:rust-criu"]
 
 [dependencies]
 libcrun-sys = { path = "../libcrun-sys" }
+
+# MIT (checkpoint-restore/rust-criu). Linux-only (CLONE_* / criu swrk).
+[target.'cfg(target_os = "linux")'.dependencies]
+rust-criu = { version = "0.6.1", optional = true }

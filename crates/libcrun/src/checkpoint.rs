@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crun_criu::{self, CheckpointRestoreOptions, CriuError};
+use crun_cgroup::CgroupMode;
+use crun_criu::{self, CheckpointRequest, CheckpointRestoreOptions, CriuError};
 
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeContext;
@@ -26,8 +27,16 @@ impl RuntimeContext {
         }
         let status = self.require_running(id)?;
         let rootfs = absolute_rootfs(&status.bundle, &status.rootfs);
+        let freezer = freezer_cgroup_path(&status.cgroup_path);
 
-        crun_criu::checkpoint(status.pid as i32, &rootfs, &status.cgroup_path, &opts)?;
+        let req = CheckpointRequest {
+            pid: status.pid as i32,
+            rootfs,
+            freezer_cgroup: freezer,
+            external_descriptors: status.external_descriptors.clone(),
+            opts: opts.clone(),
+        };
+        crun_criu::checkpoint(&req)?;
 
         if !(opts.leave_running || opts.pre_dump) {
             self.delete(id, true)?;
@@ -73,6 +82,21 @@ impl RuntimeContext {
     pub fn criu_enabled() -> bool {
         crun_criu::criu_available()
     }
+}
+
+fn freezer_cgroup_path(cgroup_path: &str) -> Option<String> {
+    if cgroup_path.is_empty() {
+        return None;
+    }
+    let trimmed = cgroup_path.trim_start_matches('/');
+    let mode = crun_cgroup::cgroup_mode().unwrap_or(CgroupMode::Unified);
+    let path = match mode {
+        CgroupMode::Unified => format!("/sys/fs/cgroup/{trimmed}"),
+        CgroupMode::Legacy | CgroupMode::Hybrid => {
+            format!("/sys/fs/cgroup/freezer/{trimmed}")
+        }
+    };
+    Some(path)
 }
 
 fn absolute_rootfs(bundle: &str, rootfs: &str) -> PathBuf {

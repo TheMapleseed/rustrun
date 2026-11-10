@@ -25,8 +25,8 @@ pub use annotations::{
 };
 pub use container_api::{Container, LoadError};
 pub use crun_criu::{
-    CgroupsMode, CheckpointRestoreOptions, CriuError, NetworkLockMethod, parse_manage_cgroups_mode,
-    parse_network_lock_method, parse_page_server,
+    CgroupsMode, CheckpointRequest, CheckpointRestoreOptions, CriuError, NetworkLockMethod,
+    parse_manage_cgroups_mode, parse_network_lock_method, parse_page_server,
 };
 pub use error::{Error, Result};
 pub use exec::ExecOptions;

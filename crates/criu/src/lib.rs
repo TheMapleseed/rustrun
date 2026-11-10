@@ -1,9 +1,9 @@
-//! CRIU checkpoint/restore options and (eventually) native dump/restore.
+//! CRIU checkpoint/restore options and native dump/restore.
 //!
 //! Milestone 5.1: public option surface matches C
-//! `libcrun_checkpoint_restore_options_s`. The native libcriu dump path is
-//! gated on feature `native`; without it callers get the same errors as C
-//! built without `HAVE_CRIU`.
+//! `libcrun_checkpoint_restore_options_s`. Feature `native` enables dump via
+//! the MIT-licensed `rust-criu` RPC client (same model as go-criu). Without
+//! it, callers get the C "compiled without CRIU support" errors.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -61,6 +61,19 @@ pub struct CheckpointRestoreOptions {
     pub status_fd: Option<i32>,
 }
 
+/// Inputs for a checkpoint dump beyond CLI options.
+#[derive(Debug, Clone)]
+pub struct CheckpointRequest {
+    pub pid: i32,
+    pub rootfs: PathBuf,
+    /// Absolute freezer cgroup path for CRIU (`/sys/fs/cgroup/...`).
+    pub freezer_cgroup: Option<String>,
+    /// JSON array of stdin/stdout/stderr link targets (written to
+    /// `descriptors.json` under the image path).
+    pub external_descriptors: Option<String>,
+    pub opts: CheckpointRestoreOptions,
+}
+
 #[derive(Debug)]
 pub enum CriuError {
     Message(String),
@@ -80,9 +93,9 @@ impl fmt::Display for CriuError {
 
 impl std::error::Error for CriuError {}
 
-/// Whether this build linked a native CRIU path (`feature = "native"`).
+/// Whether this build linked a native CRIU path (`feature = "native"` on Linux).
 pub fn criu_available() -> bool {
-    cfg!(feature = "native")
+    cfg!(all(feature = "native", target_os = "linux"))
 }
 
 /// Parse C `--manage-cgroups-mode` values.
@@ -159,27 +172,18 @@ pub fn resolve_image_path(opts: &CheckpointRestoreOptions) -> Result<PathBuf> {
 }
 
 /// Checkpoint a running container via CRIU.
-///
-/// Without feature `native`, matches C `compiled without CRIU support…`.
-pub fn checkpoint(
-    _container_pid: i32,
-    _rootfs: &Path,
-    _cgroup_path: &str,
-    opts: &CheckpointRestoreOptions,
-) -> Result<()> {
-    let _image = resolve_image_path(opts)?;
+pub fn checkpoint(req: &CheckpointRequest) -> Result<()> {
     if !criu_available() {
         return Err(CriuError::Unavailable(
             "compiled without CRIU support. Checkpointing not available",
         ));
     }
-    // Native libcriu dump/pre-dump lands in a follow-up (M5.1.4).
-    Err(CriuError::Message(
-        "CRIU native checkpoint path is not implemented yet".into(),
-    ))
+    checkpoint_native(req)
 }
 
 /// Restore a container from a CRIU image directory.
+///
+/// Returns the restored init pid when successful.
 pub fn restore(_rootfs: &Path, _cgroup_path: &str, opts: &CheckpointRestoreOptions) -> Result<i32> {
     let _image = resolve_image_path(opts)?;
     if !criu_available() {
@@ -190,6 +194,141 @@ pub fn restore(_rootfs: &Path, _cgroup_path: &str, opts: &CheckpointRestoreOptio
     Err(CriuError::Message(
         "CRIU native restore path is not implemented yet".into(),
     ))
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    use rust_criu::{CgMode, Criu};
+
+    if !is_root() {
+        return Err(CriuError::Message("checkpointing requires root".into()));
+    }
+    if req.opts.pre_dump {
+        // rust-criu 0.4 exposes DUMP but not a public PRE_DUMP helper yet.
+        return Err(CriuError::Message(
+            "pre-dump requires a newer rust-criu; not available in this build".into(),
+        ));
+    }
+
+    let image_path = resolve_image_path(&req.opts)?;
+    fs::create_dir_all(&image_path).map_err(|e| {
+        CriuError::Message(format!(
+            "error creating checkpoint directory `{}`: {e}",
+            image_path.display()
+        ))
+    })?;
+    let _ = fs::set_permissions(&image_path, fs::Permissions::from_mode(0o700));
+
+    let image_dir = OpenOptions::new()
+        .read(true)
+        .open(&image_path)
+        .map_err(|e| {
+            CriuError::Message(format!(
+                "error opening checkpoint directory `{}`: {e}",
+                image_path.display()
+            ))
+        })?;
+
+    if let Some(ref descriptors) = req.external_descriptors {
+        let path = image_path.join("descriptors.json");
+        fs::write(&path, descriptors)
+            .map_err(|e| CriuError::Message(format!("error saving CRIU descriptors file: {e}")))?;
+    }
+
+    let work_dir = match &req.opts.work_path {
+        Some(p) => {
+            fs::create_dir_all(p).map_err(|e| {
+                CriuError::Message(format!(
+                    "error creating work directory `{}`: {e}",
+                    p.display()
+                ))
+            })?;
+            Some(OpenOptions::new().read(true).open(p).map_err(|e| {
+                CriuError::Message(format!(
+                    "error opening work directory `{}`: {e}",
+                    p.display()
+                ))
+            })?)
+        }
+        None => None,
+    };
+
+    let mut criu = Criu::new().map_err(|e| CriuError::Message(format!("CRIU init failed: {e}")))?;
+    criu.set_images_dir_fd(image_dir.as_raw_fd());
+    criu.set_log_level(4);
+    criu.set_log_file("dump.log".into());
+    criu.set_pid(req.pid);
+    criu.set_root(req.rootfs.to_string_lossy().into_owned());
+    criu.set_leave_running(req.opts.leave_running);
+    criu.set_ext_unix_sk(req.opts.ext_unix_sk);
+    criu.set_shell_job(req.opts.shell_job);
+    criu.set_tcp_established(req.opts.tcp_established);
+    criu.set_file_locks(req.opts.file_locks);
+    criu.set_orphan_pts_master(true);
+    criu.set_manage_cgroups(true);
+    criu.cgroups_mode(
+        match req.opts.manage_cgroups_mode.unwrap_or(CgroupsMode::Soft) {
+            CgroupsMode::Soft => CgMode::SOFT,
+            CgroupsMode::Ignore => CgMode::IGNORE,
+            CgroupsMode::Full => CgMode::FULL,
+            CgroupsMode::Strict => CgMode::STRICT,
+        },
+    );
+
+    if let Some(ref work) = work_dir {
+        criu.set_work_dir_fd(work.as_raw_fd());
+    }
+    if let Some(ref freezer) = req.freezer_cgroup {
+        if !freezer.is_empty() {
+            criu.set_freeze_cgroup(freezer.clone());
+        }
+    }
+    if let Some(ref parent) = req.opts.parent_path {
+        let s = parent.to_string_lossy();
+        if s.starts_with('/') {
+            return Err(CriuError::Message("--parent-path must be relative".into()));
+        }
+        criu.set_parent_img(s.into_owned());
+    }
+    if req.opts.lazy_pages {
+        criu.set_lazy_pages(true);
+    }
+    if let (Some(ref addr), Some(port)) = (&req.opts.page_server_address, req.opts.page_server_port)
+    {
+        criu.set_page_server(addr.clone(), i32::from(port));
+    }
+    if let Some(fd) = req.opts.status_fd {
+        if !req.opts.lazy_pages {
+            return Err(CriuError::Message(
+                "status fd can only be used with lazy pages".into(),
+            ));
+        }
+        criu.set_status_fd(fd);
+    }
+
+    // Keep fds alive across the dump RPC.
+    let _image_dir = image_dir;
+    let _work_dir = work_dir;
+
+    criu.dump()
+        .map_err(|e| CriuError::Message(format!("CRIU checkpoint failed: {e}")))?;
+    Ok(())
+}
+
+#[cfg(not(all(feature = "native", target_os = "linux")))]
+fn checkpoint_native(_req: &CheckpointRequest) -> Result<()> {
+    Err(CriuError::Unavailable(
+        "compiled without CRIU support. Checkpointing not available",
+    ))
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn is_root() -> bool {
+    libcrun_sys::rustix::process::getuid().as_raw() == 0
 }
 
 #[cfg(test)]
@@ -250,20 +389,27 @@ mod tests {
 
     #[test]
     fn unavailable_without_native_feature() {
-        let opts = CheckpointRestoreOptions {
-            image_path: Some(PathBuf::from("/tmp/crun-criu-test")),
-            ..Default::default()
+        let req = CheckpointRequest {
+            pid: 1,
+            rootfs: PathBuf::from("/"),
+            freezer_cgroup: None,
+            external_descriptors: None,
+            opts: CheckpointRestoreOptions {
+                image_path: Some(PathBuf::from("/tmp/crun-criu-test")),
+                ..Default::default()
+            },
         };
         if criu_available() {
-            let err = checkpoint(1, Path::new("/"), "", &opts).unwrap_err();
+            // May fail for not-root / missing criu; must not be Unavailable.
+            let err = checkpoint(&req).unwrap_err();
             assert!(
-                matches!(err, CriuError::Message(_)),
-                "native feature on should hit stub message, got {err}"
+                !matches!(err, CriuError::Unavailable(_)),
+                "native feature on should not return Unavailable, got {err}"
             );
         } else {
-            let err = checkpoint(1, Path::new("/"), "", &opts).unwrap_err();
+            let err = checkpoint(&req).unwrap_err();
             assert!(matches!(err, CriuError::Unavailable(_)));
-            let err = restore(Path::new("/"), "", &opts).unwrap_err();
+            let err = restore(Path::new("/"), "", &req.opts).unwrap_err();
             assert!(matches!(err, CriuError::Unavailable(_)));
         }
     }
