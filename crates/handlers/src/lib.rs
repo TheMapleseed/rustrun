@@ -14,8 +14,20 @@ use std::sync::Arc;
 
 use libcrun_sys as _;
 
+#[cfg(feature = "krun")]
+mod krun;
+#[cfg(feature = "mono")]
+mod mono;
+#[cfg(feature = "spin")]
+mod spin;
+#[cfg(feature = "wamr")]
+mod wamr;
 #[cfg(feature = "wasm")]
 mod wasm;
+#[cfg(feature = "wasmedge")]
+mod wasmedge;
+#[cfg(feature = "wasmer")]
+mod wasmer;
 
 /// Phases where a handler may configure the container (C `handler_configure_phase`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +201,30 @@ impl HandlerManager {
         {
             self.register(Arc::new(wasm::WasmtimeHandler));
         }
-        // krun / wasmer / wasmedge / … land behind additional M4.4 features.
+        #[cfg(feature = "wasmer")]
+        {
+            self.register(Arc::new(wasmer::WasmerHandler));
+        }
+        #[cfg(feature = "wasmedge")]
+        {
+            self.register(Arc::new(wasmedge::WasmedgeHandler));
+        }
+        #[cfg(feature = "wamr")]
+        {
+            self.register(Arc::new(wamr::WamrHandler));
+        }
+        #[cfg(feature = "spin")]
+        {
+            self.register(Arc::new(spin::SpinHandler));
+        }
+        #[cfg(feature = "mono")]
+        {
+            self.register(Arc::new(mono::MonoHandler));
+        }
+        #[cfg(feature = "krun")]
+        {
+            self.register(Arc::new(krun::KrunHandler));
+        }
     }
 
     pub fn register(&mut self, handler: Arc<dyn Handler>) {
@@ -228,9 +263,8 @@ impl HandlerManager {
             if name.starts_with('.') {
                 continue;
             }
-            let is_plugin = name.ends_with(".so")
-                || name.ends_with(".dylib")
-                || name.ends_with(".dll");
+            let is_plugin =
+                name.ends_with(".so") || name.ends_with(".dylib") || name.ends_with(".dll");
             if !is_plugin {
                 continue;
             }
@@ -436,15 +470,13 @@ mod tests {
     #[test]
     fn load_directory_missing_ok() {
         let mut m = HandlerManager::empty();
-        m.load_directory(Path::new("/no/such/handlers/dir")).unwrap();
+        m.load_directory(Path::new("/no/such/handlers/dir"))
+            .unwrap();
     }
 
     #[test]
     fn load_directory_strict_rejects_so() {
-        let dir = std::env::temp_dir().join(format!(
-            "crun-handlers-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-handlers-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("fake.so"), b"").unwrap();

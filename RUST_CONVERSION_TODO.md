@@ -438,6 +438,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.9d2** `$NOTIFY_SOCKET` / `--notify-socket`: getenv pickup, `state_dir/notify` bind-mount into container, env=`$NOTIFY_SOCKET/notify`, READY wait only on `--detach` (`test_start` sd-notify*)
 - [x] **M3.8.9e** systemd `StartTransientUnit` resource props (`MemoryMax`/`Low`/`SwapMax`/`Min`/`High`, `TasksMax`, `CPUWeight`, `AllowedCPUs`/`AllowedMemoryNodes`) + `org.systemd.property.*` annotations + Description
 - [x] **M3.8.9f** systemd `BPFProgram` pin (`/sys/fs/bpf/crun/<scope>`) + `DeviceAllow`/`DevicePolicy` fallback on `StartTransientUnit`; skip cgroupfs device re-apply when BPFProgram used; unlink pin on `destroy_systemd_scope`; restore proxy passes annotations
+- [x] **M3.8.9f2** systemd live update via `SetUnitProperties` (`update_systemd_resources`) wired from `lifecycle::update_from_json` when status has a scope
 - [x] **M3.8.9g** Arch `syscall_clone` arg-order quirks (`__s390__`/`__CRIS__`) — N/A on Rust path (`clone3` + rustix/`fork`; no raw `__NR_clone`)
 - [x] **M3.8.9h** Terminal socketpair steward: `SOCK_SEQPACKET` pair when tty && !detach && no `--console-socket`; parent `recv_fd` + `wait_with_terminal_proxy`; `--console-socket` SCM path; `test_tty`/`test_terminal` env-limited without host TTY
 - [x] **M3.8.9** Remaining polish (arch / BPFProgram / terminal steward)
@@ -508,13 +509,13 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 
 Each handler: Cargo feature, FFI bindings, CI job or documented manual test, no stub that claims support without linkage.
 
-- [ ] **M4.4.1** wasmedge (`--with-wasmedge`)
-- [ ] **M4.4.2** wasmer
+- [x] **M4.4.1a** wasmedge — feature tag / selection / plugin-dir bind-mount; `run` fail-closed until safe Wasmedge binding (C used `dlopen`)
+- [x] **M4.4.2** wasmer — handler registration + can_handle + WASIX run via crates.io `wasmer` 6 / `wasmer-wasix` 0.601 (feature `wasmer`; Wasmer 4 blocked by `wat` conflict with Wasmtime 34)
 - [x] **M4.4.3** wasmtime — handler registration + can_handle/open_tree + WASI run via crates.io `wasmtime`/`wasmtime-wasi` (feature `wasm`)
-- [ ] **M4.4.4** wamr
-- [ ] **M4.4.5** spin
-- [ ] **M4.4.6** mono
-- [ ] **M4.4.7** krun / libkrun (`krun` binary/manpage path)
+- [x] **M4.4.4a** wamr — feature tag / selection; `run` fail-closed until safe WAMR binding
+- [x] **M4.4.5** spin — host `/usr/local/bin/spin` probe, entrypoint=`/` selection, rootfs bind-mount, `spin up` exec (feature `spin`)
+- [x] **M4.4.6a** mono/dotnet — name=`dotnet`, `.NET:mono` tag, `/etc/mono`+`/usr/lib/mono` mounts; `run` fail-closed until safe libmono binding
+- [x] **M4.4.7a** krun — feature tag / annotation selection / `.krun_config.json` drop / host char-device allow-list; `run` fail-closed until safe libkrun binding
 - [ ] **M4.4.8** Docs: `docs/wasm-*.md`, `docs/mono-example.md` updated for Rust build flags
 - [ ] **M4.4.9** CI: at least one Wasm handler build + krun-build job equivalent to `tests/krun-build` / `tests/wasmedge-build`
 

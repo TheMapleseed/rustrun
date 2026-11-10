@@ -50,9 +50,8 @@ fn run_wasmtime(pathname: &str, args: &[String]) -> Result<()> {
 
     let engine = Engine::default();
     let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
-    preview1::add_to_linker_sync(&mut linker, |t| t).map_err(|e| {
-        HandlerError::Message(format!("failed to link wasi: {e}"))
-    })?;
+    preview1::add_to_linker_sync(&mut linker, |t| t)
+        .map_err(|e| HandlerError::Message(format!("failed to link wasi: {e}")))?;
 
     let mut builder = WasiCtxBuilder::new();
     builder.inherit_stdio();
@@ -82,9 +81,7 @@ fn run_wasmtime(pathname: &str, args: &[String]) -> Result<()> {
     let func = linker
         .get_default(&mut store, "")
         .map_err(|e| {
-            HandlerError::Message(format!(
-                "failed to locate default export for module: {e}"
-            ))
+            HandlerError::Message(format!("failed to locate default export for module: {e}"))
         })?
         .typed::<(), ()>(&store)
         .map_err(|e| HandlerError::Message(format!("default export has wrong type: {e}")))?;

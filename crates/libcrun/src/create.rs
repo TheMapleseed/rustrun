@@ -431,14 +431,13 @@ fn create_linux(
     let preserve_fds = ctx.preserve_fds;
     // C `do_notify_socket`: host dir is `state_dir/notify`; container sees
     // `$NOTIFY_SOCKET/notify` after the bind mount of that dir.
-    let notify_host_dir = ctx.notify_socket.as_ref().map(|_| {
-        let d = state_dir_abs.join("notify");
-        d
-    });
+    let notify_host_dir = ctx
+        .notify_socket
+        .as_ref()
+        .map(|_| state_dir_abs.join("notify"));
     if let Some(ref dir) = notify_host_dir {
-        fs::create_dir_all(dir).map_err(|e| {
-            Error::Message(format!("mkdir notify dir `{}`: {e}", dir.display()))
-        })?;
+        fs::create_dir_all(dir)
+            .map_err(|e| Error::Message(format!("mkdir notify dir `{}`: {e}", dir.display())))?;
     }
     let notify_mount_dest = ctx.notify_socket.clone();
     let notify_env = notify_mount_dest.as_ref().map(|p| {
@@ -1333,7 +1332,7 @@ fn create_linux(
                     .map_err(|e| Error::Message(e.to_string()))?;
                     // C `do_finalize_notify_socket`: bind-mount state_dir/notify
                     // onto rootfs/$NOTIFY_SOCKET before pivot.
-                    if let (Some(ref host), Some(ref dest)) =
+                    if let (Some(host), Some(dest)) =
                         (notify_host_dir.as_ref(), notify_mount_dest.as_ref())
                     {
                         let rel = dest.trim_start_matches('/');
@@ -1811,14 +1810,15 @@ fn spawn_seccomp_notify_thread(
             let raw = fd.as_raw_fd();
             let _keep = fd;
             let mut ctx = match plugins.as_deref() {
-                Some(spec) if !spec.is_empty() => match crun_seccomp::load_notify_plugins(spec, &conf)
-                {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        eprintln!("crun-rs: load seccomp notify plugins: {e}");
-                        return;
+                Some(spec) if !spec.is_empty() => {
+                    match crun_seccomp::load_notify_plugins(spec, &conf) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            eprintln!("crun-rs: load seccomp notify plugins: {e}");
+                            return;
+                        }
                     }
-                },
+                }
                 _ => None,
             };
             while crun_seccomp::handle_notify(ctx.as_mut(), raw).is_ok() {}
@@ -1989,7 +1989,8 @@ fn open_seccomp_notify_fds(
     if let Some(ref plugins) = plugins_spec {
         // Validate the list early (C refuses relative-with-slash at load);
         // `dlopen` happens at wait time with the full conf (C wait_for_process).
-        let _ = crun_seccomp::parse_plugin_list(plugins).map_err(|e| Error::Message(e.to_string()))?;
+        let _ =
+            crun_seccomp::parse_plugin_list(plugins).map_err(|e| Error::Message(e.to_string()))?;
         let (a, b) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -2018,9 +2019,8 @@ fn bind_notify_socket_at(path: &Path) -> Result<Option<std::os::unix::net::UnixD
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let sock = std::os::unix::net::UnixDatagram::bind(path).map_err(|e| {
-        Error::Message(format!("bind notify socket `{}`: {e}", path.display()))
-    })?;
+    let sock = std::os::unix::net::UnixDatagram::bind(path)
+        .map_err(|e| Error::Message(format!("bind notify socket `{}`: {e}", path.display())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

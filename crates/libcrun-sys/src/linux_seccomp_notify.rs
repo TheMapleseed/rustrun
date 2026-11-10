@@ -129,7 +129,10 @@ impl SeccompNotifyContext {
         // SAFETY: dlsym on a live handle; symbol names match the plugin ABI.
         #[allow(unsafe_code)]
         let version_cb: Option<VersionCb> = unsafe {
-            let p = libc::dlsym(handle, c"run_oci_seccomp_notify_version".as_ptr() as *const _);
+            let p = libc::dlsym(
+                handle,
+                c"run_oci_seccomp_notify_version".as_ptr() as *const _,
+            );
             if p.is_null() {
                 None
             } else {
@@ -142,9 +145,7 @@ impl SeccompNotifyContext {
             let version = unsafe { cb() };
             if version != 1 {
                 load_err(handle);
-                return Err(format!(
-                    "invalid version supported by the plugin `{path}`"
-                ));
+                return Err(format!("invalid version supported by the plugin `{path}`"));
             }
         }
 
@@ -207,23 +208,14 @@ impl SeccompNotifyContext {
                 .transpose()
                 .map_err(|_| format!("invalid oci_config_path for `{path}`"))?;
             let mut c_conf = LoadConfC {
-                runtime_root_path: runtime
-                    .as_ref()
-                    .map(|s| s.as_ptr())
-                    .unwrap_or(ptr::null()),
+                runtime_root_path: runtime.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
                 name: name.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
                 bundle_path: bundle.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
                 oci_config_path: oci.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
             };
             // SAFETY: conf pointers live for the call; opaque out-param owned by plugin.
             #[allow(unsafe_code)]
-            let ret = unsafe {
-                cb(
-                    &mut opaque,
-                    &mut c_conf,
-                    std::mem::size_of::<LoadConfC>(),
-                )
-            };
+            let ret = unsafe { cb(&mut opaque, &mut c_conf, std::mem::size_of::<LoadConfC>()) };
             if ret != 0 {
                 load_err(handle);
                 return Err(format!("error loading `{path}`"));
@@ -307,9 +299,8 @@ impl SeccompNotifyContext {
                 }
                 if matches!(action, Action::SendContinue) && self.sresp.len() >= 20 {
                     // flags at offset 16 (u64 id + s32 error + u32 val).
-                    let flags =
-                        u32::from_ne_bytes(self.sresp[16..20].try_into().unwrap_or([0; 4]))
-                            | SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                    let flags = u32::from_ne_bytes(self.sresp[16..20].try_into().unwrap_or([0; 4]))
+                        | SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                     self.sresp[16..20].copy_from_slice(&flags.to_ne_bytes());
                 }
             }

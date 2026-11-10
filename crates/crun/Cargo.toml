@@ -23,6 +23,12 @@ seccomp = ["libcrun/seccomp"]
 systemd = ["libcrun/systemd"]
 criu = ["libcrun/criu"]
 wasm = ["libcrun/wasm"]
+wasmer = ["libcrun/wasmer"]
+wasmedge = ["libcrun/wasmedge"]
+wamr = ["libcrun/wamr"]
+spin = ["libcrun/spin"]
+mono = ["libcrun/mono"]
+krun = ["libcrun/krun"]
 
 [dependencies]
 libcrun = { path = "../libcrun" }

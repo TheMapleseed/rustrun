@@ -383,9 +383,9 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     if req.opts.pre_dump {
         // C: criu_check_mem_track() then criu_set_track_mem(true) before pre_dump.
         // Feature-check uses a separate swrk session and does not clear dump opts.
-        let supported = criu.check_mem_track().map_err(|e| {
-            CriuError::Message(format!("CRIU feature checking failed: {e}"))
-        })?;
+        let supported = criu
+            .check_mem_track()
+            .map_err(|e| CriuError::Message(format!("CRIU feature checking failed: {e}")))?;
         if !supported {
             return Err(CriuError::Message(
                 "CRIU memory tracking not supported".into(),
@@ -527,13 +527,11 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
             }
         }
         if req.opts.lazy_pages {
-            let supported = criu.check_lazy_pages().map_err(|e| {
-                CriuError::Message(format!("CRIU feature checking failed: {e}"))
-            })?;
+            let supported = criu
+                .check_lazy_pages()
+                .map_err(|e| CriuError::Message(format!("CRIU feature checking failed: {e}")))?;
             if !supported {
-                return Err(CriuError::Message(
-                    "CRIU lazy pages not supported".into(),
-                ));
+                return Err(CriuError::Message("CRIU lazy pages not supported".into()));
             }
             criu.set_lazy_pages(true);
         }

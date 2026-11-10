@@ -13,8 +13,15 @@ workspace = true
 
 [features]
 default = []
-# Individual handlers (M4.4) register via these features later.
+# Individual handlers (M4.4). Wasmtime/Wasmer link pure-Rust engines;
+# wasmedge/wamr/spin/mono/krun register feature tags + selection; full
+# native runtimes land behind safe bindings as they become available.
 wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
+wasmer = ["dep:wasmer", "dep:wasmer-wasix", "dep:tokio"]
+wasmedge = []
+wamr = []
+spin = []
+mono = []
 krun = []
 
 [dependencies]
@@ -27,3 +34,19 @@ wasmtime = { version = "=34.0.2", optional = true, default-features = false, fea
     "wat",
 ] }
 wasmtime-wasi = { version = "=34.0.2", optional = true }
+# Wasmer 6 + WASIX (C linked `libwasmer.so` via dlopen). Wasmer 4 pins
+# `wat = 1.0.71`, which conflicts with Wasmtime 34's `wat ^1.233`.
+wasmer = { version = "6", optional = true, default-features = false, features = [
+    "cranelift",
+    "wat",
+    "sys",
+] }
+wasmer-wasix = { version = "0.601", optional = true, default-features = false, features = [
+    "sys",
+    "logging",
+] }
+tokio = { version = "1", optional = true, default-features = false, features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+] }
