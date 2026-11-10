@@ -88,9 +88,13 @@ pub fn exec_process_with_annotations(
         crate::sysctl::set_oom_score_adj(score).map_err(|e| ExecError::Message(e.to_string()))?;
     }
     // C defaults umask to 0022 when `process.user.umask` is absent.
-    let umask_bits = process.user.as_ref().and_then(|u| u.umask).unwrap_or(0o022);
     #[cfg(target_os = "linux")]
-    libcrun_sys::rustix::process::umask(libcrun_sys::rustix::fs::Mode::from_raw_mode(umask_bits));
+    {
+        let umask_bits = process.user.as_ref().and_then(|u| u.umask).unwrap_or(0o022);
+        libcrun_sys::rustix::process::umask(libcrun_sys::rustix::fs::Mode::from_raw_mode(
+            umask_bits,
+        ));
+    }
 
     let cwd = process.cwd.as_deref().unwrap_or("/");
     // Try chdir before uid/gid switch (C); ignore failure and retry after.

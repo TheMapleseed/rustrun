@@ -1,0 +1,28 @@
+[package]
+name = "crun"
+version = "0.0.0"
+edition.workspace = true
+# CLI historically ships under GPL alongside the project; keep aligned with
+# packaging review in Milestone 5.
+license = "GPL-2.0-or-later"
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "crun OCI runtime CLI (Rust product binary; drive frozen tests via OCI_RUNTIME)"
+
+[[bin]]
+name = "crun-rs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+seccomp = ["libcrun/seccomp"]
+systemd = ["libcrun/systemd"]
+criu = ["libcrun/criu"]
+
+[dependencies]
+libcrun = { path = "../libcrun" }
+regex = "1"

@@ -171,6 +171,7 @@ pub fn write_id_mappings_with_host(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn root_mapped_in_container(maps: &[IdMapping]) -> bool {
     maps.iter()
         .any(|m| m.container_id.unwrap_or(u32::MAX) == 0 && m.size.unwrap_or(0) > 0)

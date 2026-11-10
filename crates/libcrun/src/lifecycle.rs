@@ -175,7 +175,7 @@ impl RuntimeContext {
         Ok(())
     }
 
-    fn require_running(&self, id: &str) -> Result<crate::status::StatusFile> {
+    pub(crate) fn require_running(&self, id: &str) -> Result<crate::status::StatusFile> {
         let status = self.store().read_status(id)?;
         if !check_pid_valid(&status) {
             return Err(Error::Message(format!(

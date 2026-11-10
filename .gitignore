@@ -44,7 +44,8 @@ build-aux/install-sh
 build-aux/ltmain.sh
 build-aux/missing
 build-aux/tap-driver.sh
-crun
+# Built C binary at repo root only — do not ignore crates/crun/.
+/crun
 /config.h
 /config.h.in
 /config.log

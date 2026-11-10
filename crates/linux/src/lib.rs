@@ -47,9 +47,11 @@ pub use devices::{
 };
 pub use exec::{ExecError, close_preserved_fds, exec_process, exec_process_with_annotations};
 pub use groups::{GroupsError, set_container_groups};
+#[cfg(target_os = "linux")]
+pub use idmap::move_mount_fd_to_path;
 pub use idmap::{
     IdmapError, IdmapMountMaps, IdmapOption, apply_idmapped_bind, find_idmap_option,
-    format_id_mappings, move_mount_fd_to_path, parse_idmapped_mount_option,
+    format_id_mappings, parse_idmapped_mount_option,
 };
 pub use intelrdt::{
     IntelRdtActions, IntelRdtError, apply_intelrdt, clean_l3_cache_schema, destroy_intelrdt,

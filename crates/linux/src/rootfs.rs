@@ -221,11 +221,6 @@ fn in_user_namespace() -> bool {
     !(parts.len() == 3 && parts[0] == "0" && parts[1] == "0" && parts[2] == "4294967295")
 }
 
-#[cfg(not(target_os = "linux"))]
-fn in_user_namespace() -> bool {
-    false
-}
-
 /// Fstype of the topmost mount covering `path`, from `/proc/self/mountinfo`.
 #[cfg(target_os = "linux")]
 fn topmost_fstype(path: &str) -> Option<String> {
@@ -257,11 +252,6 @@ fn topmost_fstype(path: &str) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn path_is_cgroup_mount(path: &str) -> bool {
     matches!(topmost_fstype(path).as_deref(), Some("cgroup" | "cgroup2"))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn path_is_cgroup_mount(_path: &str) -> bool {
-    false
 }
 
 /// Split mounts into early vs deferred-proc when `defer_proc` is set.
@@ -786,6 +776,7 @@ pub fn apply_mount_with_opts(
                     &options.data,
                 )?
             {
+                #[cfg(target_os = "linux")]
                 apply_fsopen_mount_flags(&target_s, src, fstype, &options)?;
                 return Ok(());
             }
@@ -851,6 +842,7 @@ pub fn apply_mount_with_opts(
                     &options.data,
                 )?
             {
+                #[cfg(target_os = "linux")]
                 apply_fsopen_mount_flags(&target_s, src, other, &options)?;
                 return Ok(());
             }

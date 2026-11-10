@@ -19,7 +19,7 @@ crate-type = ["rlib"]
 default = []
 seccomp = ["crun-seccomp/native"]
 systemd = ["crun-cgroup/systemd"]
-criu = []
+criu = ["crun-criu/native"]
 wasm = []
 
 [dependencies]

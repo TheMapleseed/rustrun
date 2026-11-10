@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod annotations;
+mod checkpoint;
 mod container_api;
 mod create;
 mod error;
@@ -23,6 +24,10 @@ pub use annotations::{
     mount_context_type, seccomp_fail_unknown_syscall, systemd_subgroup,
 };
 pub use container_api::{Container, LoadError};
+pub use crun_criu::{
+    CgroupsMode, CheckpointRestoreOptions, CriuError, NetworkLockMethod, parse_manage_cgroups_mode,
+    parse_network_lock_method, parse_page_server,
+};
 pub use error::{Error, Result};
 pub use exec::ExecOptions;
 pub use features::{FeaturesConfig, features_json, features_value};
@@ -32,7 +37,6 @@ pub use spec::default_spec_json;
 pub use crun_oci_spec as oci_spec;
 pub use crun_status as status;
 
-use crun_criu as _;
 use crun_handlers as _;
 use crun_seccomp as _;
 use crun_utils as _;

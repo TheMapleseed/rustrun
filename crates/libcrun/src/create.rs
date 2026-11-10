@@ -1741,11 +1741,6 @@ fn open_seccomp_receiver(listener_path: Option<&str>) -> Result<Option<OwnedFd>>
     Ok(Some(fd))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn open_seccomp_receiver(_listener_path: Option<&str>) -> Result<Option<OwnedFd>> {
-    Ok(None)
-}
-
 fn bind_notify_socket(path: Option<&str>) -> Result<Option<std::os::unix::net::UnixDatagram>> {
     let Some(path) = path else {
         return Ok(None);
