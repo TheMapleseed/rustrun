@@ -1,12 +1,17 @@
 //! Checkpoint / restore entry points (CRIU).
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crun_cgroup::CgroupMode;
-use crun_criu::{self, CheckpointRequest, CheckpointRestoreOptions, CriuError};
+use crun_criu::{self, CheckpointRequest, CheckpointRestoreOptions, CriuError, RestoreRequest};
+use crun_linux::is_bind_mount;
 
+use crate::container_api::Container;
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeContext;
+use crate::status::{StatusFile, read_pid_stat};
 
 impl From<CriuError> for Error {
     fn from(value: CriuError) -> Self {
@@ -46,11 +51,9 @@ impl RuntimeContext {
 
     /// Restore a container from a CRIU image (C `libcrun_container_restore`).
     ///
-    /// Full restore orchestration (proxy process, cgroup enter, status write,
-    /// keyring, seccomp regenerate) lands with the native CRIU path. For now
-    /// this validates options / bundle and returns the C-compatible
-    /// unavailable / not-implemented error from `crun-criu`.
-    pub fn restore(&mut self, id: &str, mut opts: CheckpointRestoreOptions) -> Result<()> {
+    /// Sets up state dir + config, restores via CRIU, writes status / pid-file,
+    /// then waits unless `detach` (or context detach) is set.
+    pub fn restore(&mut self, id: &str, mut opts: CheckpointRestoreOptions) -> Result<i32> {
         if opts.image_path.is_none() {
             opts.image_path = Some(crun_criu::default_image_path()?);
         }
@@ -66,22 +69,205 @@ impl RuntimeContext {
             self.bundle = Some(cwd.to_string_lossy().into_owned());
         }
 
-        let bundle = self
-            .bundle
-            .as_deref()
-            .ok_or_else(|| Error::Message("missing bundle".into()))?;
-        let rootfs = Path::new(bundle).join("rootfs");
-        let cgroup_path = String::new();
+        let bundle = PathBuf::from(
+            self.bundle
+                .as_deref()
+                .ok_or_else(|| Error::Message("missing bundle".into()))?,
+        );
 
-        let pid = crun_criu::restore(&rootfs, &cgroup_path, &opts)?;
-        let _ = (id, pid);
-        Ok(())
+        let store = self.store();
+        match store.read_status(id) {
+            Ok(_) => {
+                return Err(Error::Message(format!("container `{id}` already exists")));
+            }
+            Err(crate::status::StatusError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let config_name = if self.config.is_empty() {
+            "config.json"
+        } else {
+            self.config.as_str()
+        };
+        let config_path = bundle.join(config_name);
+        let container = Container::from_file(&config_path)?;
+
+        let state_dir = store.state_dir(id)?;
+        fs::create_dir_all(&state_dir)?;
+        fs::write(state_dir.join("config.json"), container.config_json())?;
+
+        let rootfs_rel = container
+            .spec
+            .root
+            .as_ref()
+            .and_then(|r| r.path.as_deref())
+            .unwrap_or("rootfs");
+        let rootfs_abs = absolute_rootfs(bundle.to_string_lossy().as_ref(), rootfs_rel);
+
+        let cgroups_path = container
+            .spec
+            .linux
+            .as_ref()
+            .and_then(|l| l.cgroups_path.as_deref());
+        let (cgroup_rel, _cgroup_abs, _created) = crun_cgroup::precreate_cgroup(id, cgroups_path)
+            .unwrap_or_else(|_| {
+                (
+                    crun_cgroup::make_cgroup_path(cgroups_path, id),
+                    PathBuf::new(),
+                    false,
+                )
+            });
+        let freezer = freezer_cgroup_path(&cgroup_rel);
+
+        let external_mounts = collect_external_mounts(&container, &bundle, rootfs_rel);
+        let inherit_fds = collect_namespace_inherit_fds(&container)?;
+
+        let detach = opts.detach || self.detach;
+        let req = RestoreRequest {
+            bundle: bundle.clone(),
+            rootfs: rootfs_abs,
+            freezer_cgroup: freezer,
+            external_mounts,
+            inherit_fds,
+            opts: opts.clone(),
+        };
+
+        let pid = match crun_criu::restore(&req) {
+            Ok(pid) => pid,
+            Err(e) => {
+                let _ = store.delete_status(id);
+                return Err(e.into());
+            }
+        };
+
+        // Move restored init into the prepared cgroup (best-effort when CRIU
+        // manage_cgroups did not place it).
+        if !cgroup_rel.is_empty() {
+            let _ = crun_cgroup::move_process_to_cgroup(pid, &cgroup_rel, None);
+            if let Some(ref linux) = container.spec.linux {
+                if let Some(ref resources) = linux.resources {
+                    let _ = crun_cgroup::update_cgroup_resources(&cgroup_rel, resources);
+                }
+            }
+        }
+
+        let starttime = read_pid_stat(i64::from(pid))
+            .map(|s| {
+                if s.starttime == 0 {
+                    u64::MAX
+                } else {
+                    s.starttime
+                }
+            })
+            .unwrap_or(u64::MAX);
+        let external_descriptors = crun_linux::save_external_descriptors().ok();
+        let status = StatusFile {
+            pid: i64::from(pid),
+            process_start_time: starttime,
+            cgroup_path: cgroup_rel,
+            scope: String::new(),
+            rootfs: rootfs_rel.to_string(),
+            systemd_cgroup: self.systemd_cgroup,
+            bundle: bundle.to_string_lossy().into_owned(),
+            created: humantime_now(),
+            owner: None,
+            detached: detach,
+            no_new_keyring: self.no_new_keyring,
+            external_descriptors,
+            rootfs_mount_id: 0,
+        };
+        if let Err(e) = store.write_status(id, &status) {
+            if let Some(p) = libcrun_sys::rustix::process::Pid::from_raw(pid) {
+                let _ = libcrun_sys::rustix::process::kill_process(
+                    p,
+                    libcrun_sys::rustix::process::Signal::KILL,
+                );
+            }
+            let _ = store.delete_status(id);
+            return Err(e.into());
+        }
+        self.write_pid_file(i64::from(pid))?;
+
+        if detach {
+            return Ok(0);
+        }
+
+        // Non-detach: wait for init the same way `run` does.
+        wait_restored_exit(i64::from(pid))
     }
 
     /// True when this build advertises CRIU support.
     pub fn criu_enabled() -> bool {
         crun_criu::criu_available()
     }
+}
+
+fn collect_external_mounts(
+    container: &Container,
+    bundle: &Path,
+    rootfs_rel: &str,
+) -> Vec<(String, String)> {
+    let Some(mounts) = container.spec.mounts.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in mounts {
+        let (is_bind, _, nofollow) = is_bind_mount(m.options.as_deref());
+        if !is_bind || nofollow {
+            continue;
+        }
+        let Some(dest) = m.destination.as_deref() else {
+            continue;
+        };
+        let Some(source) = m.source.as_deref() else {
+            continue;
+        };
+        let key = dest.trim_start_matches('/').to_string();
+        let key = if key.is_empty() {
+            dest.to_string()
+        } else {
+            format!("/{key}")
+        };
+        let host = if Path::new(source).is_absolute() {
+            source.to_string()
+        } else {
+            bundle.join(source).to_string_lossy().into_owned()
+        };
+        let _ = rootfs_rel;
+        out.push((key, host));
+    }
+    out
+}
+
+fn collect_namespace_inherit_fds(container: &Container) -> Result<Vec<(i32, String)>> {
+    use std::fs::OpenOptions;
+    use std::os::fd::IntoRawFd;
+
+    let Some(linux) = container.spec.linux.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let Some(namespaces) = linux.namespaces.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for ns in namespaces {
+        let Some(path) = ns.path.as_deref().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let key = match ns.r#type.as_deref() {
+            Some("network") => "extRootNetNS",
+            Some("pid") => "extRootPidNS",
+            _ => continue,
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| Error::Message(format!("unable to open(): `{path}`: {e}")))?;
+        // Must not be CLOEXEC so criu swrk inherits it (rust-criu docs).
+        let fd = file.into_raw_fd();
+        out.push((fd, key.to_string()));
+    }
+    Ok(out)
 }
 
 fn freezer_cgroup_path(cgroup_path: &str) -> Option<String> {
@@ -114,4 +300,47 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
     }
     let cwd = std::env::current_dir()?;
     Ok(cwd.join(path))
+}
+
+fn humantime_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+#[cfg(target_os = "linux")]
+fn wait_restored_exit(pid: i64) -> Result<i32> {
+    use libcrun_sys::rustix::process::{Pid, WaitOptions, waitpid};
+
+    let Some(child) = Pid::from_raw(pid as i32) else {
+        return Err(Error::Message(format!("invalid container pid {pid}")));
+    };
+    let _ = libcrun_sys::install_signal_forwarder(pid as i32);
+    loop {
+        match waitpid(Some(child), WaitOptions::empty()) {
+            Ok(None) => continue,
+            Ok(Some((_pid, status))) => {
+                libcrun_sys::clear_signal_forwarder();
+                if let Some(code) = status.exit_status() {
+                    return Ok(i32::from(code));
+                }
+                if let Some(sig) = status.terminating_signal() {
+                    return Ok(128 + sig);
+                }
+                return Ok(-1);
+            }
+            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
+            Err(e) => {
+                libcrun_sys::clear_signal_forwarder();
+                return Err(Error::Message(format!("waitpid: {e}")));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_restored_exit(_pid: i64) -> Result<i32> {
+    Err(Error::Message("restore wait requires Linux".into()))
 }

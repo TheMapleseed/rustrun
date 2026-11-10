@@ -99,6 +99,7 @@ version = "0.0.0"
 dependencies = [
  "libcrun-sys",
  "rust-criu",
+ "serde_json",
 ]
 
 [[package]]

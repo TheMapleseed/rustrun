@@ -18,6 +18,7 @@ native = ["dep:rust-criu"]
 
 [dependencies]
 libcrun-sys = { path = "../libcrun-sys" }
+serde_json = "1"
 
 # MIT (checkpoint-restore/rust-criu). Linux-only (CLONE_* / criu swrk).
 [target.'cfg(target_os = "linux")'.dependencies]

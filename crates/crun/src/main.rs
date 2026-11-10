@@ -1649,7 +1649,7 @@ fn cmd_restore(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
         ctx.no_new_keyring = true;
     }
     match ctx.restore(&parsed.id, parsed.opts) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             eprintln!("crun restore: {e}");
             ExitCode::from(1)

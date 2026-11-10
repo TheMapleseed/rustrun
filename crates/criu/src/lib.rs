@@ -9,9 +9,18 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use libcrun_sys as _;
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+use std::path::Path;
+#[cfg(all(feature = "native", target_os = "linux"))]
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// Restored init pid captured from CRIU `post-restore` notify.
+#[cfg(all(feature = "native", target_os = "linux"))]
+static RESTORE_PID: AtomicI32 = AtomicI32::new(0);
 
 /// C `enum libcrun_cr_cgroups_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,6 +80,21 @@ pub struct CheckpointRequest {
     /// JSON array of stdin/stdout/stderr link targets (written to
     /// `descriptors.json` under the image path).
     pub external_descriptors: Option<String>,
+    pub opts: CheckpointRestoreOptions,
+}
+
+/// Inputs for a CRIU restore beyond CLI options.
+#[derive(Debug, Clone)]
+pub struct RestoreRequest {
+    pub bundle: PathBuf,
+    /// Container rootfs (absolute or relative to `bundle`).
+    pub rootfs: PathBuf,
+    /// Absolute freezer cgroup path for CRIU manage/freeze.
+    pub freezer_cgroup: Option<String>,
+    /// External bind mounts: `(key_in_rootfs, host_source)`.
+    pub external_mounts: Vec<(String, String)>,
+    /// Inherit-fd pairs for shared namespaces: `(fd, key)` e.g. `extRootNetNS`.
+    pub inherit_fds: Vec<(i32, String)>,
     pub opts: CheckpointRestoreOptions,
 }
 
@@ -183,17 +207,16 @@ pub fn checkpoint(req: &CheckpointRequest) -> Result<()> {
 
 /// Restore a container from a CRIU image directory.
 ///
-/// Returns the restored init pid when successful.
-pub fn restore(_rootfs: &Path, _cgroup_path: &str, opts: &CheckpointRestoreOptions) -> Result<i32> {
-    let _image = resolve_image_path(opts)?;
+/// Returns the restored init pid when successful. The pid is captured from
+/// CRIU's `post-restore` notify (rust-criu's `restore()` discards the RPC
+/// response pid).
+pub fn restore(req: &RestoreRequest) -> Result<i32> {
     if !criu_available() {
         return Err(CriuError::Unavailable(
             "compiled without CRIU support. Restore not available",
         ));
     }
-    Err(CriuError::Message(
-        "CRIU native restore path is not implemented yet".into(),
-    ))
+    restore_native(req)
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
@@ -327,6 +350,197 @@ fn checkpoint_native(_req: &CheckpointRequest) -> Result<()> {
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
+fn restore_notify_cb(
+    script: &str,
+    notify: &rust_criu::rust_criu_protobuf::rpc::Criu_notify,
+    _fd: Option<i32>,
+) -> i32 {
+    if notify.has_pid() && notify.pid() > 0 {
+        if script == "post-restore" || RESTORE_PID.load(Ordering::SeqCst) <= 0 {
+            RESTORE_PID.store(notify.pid(), Ordering::SeqCst);
+        }
+    }
+    0
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn restore_native(req: &RestoreRequest) -> Result<i32> {
+    use std::fs::{self, OpenOptions};
+    use std::os::fd::AsRawFd;
+
+    use rust_criu::{CgMode, Criu};
+
+    if !is_root() {
+        return Err(CriuError::Message("restoring requires root".into()));
+    }
+
+    let image_path = resolve_image_path(&req.opts)?;
+    let image_dir = OpenOptions::new()
+        .read(true)
+        .open(&image_path)
+        .map_err(|e| {
+            CriuError::Message(format!(
+                "error opening checkpoint directory `{}`: {e}",
+                image_path.display()
+            ))
+        })?;
+
+    let work_dir = match &req.opts.work_path {
+        Some(p) => {
+            fs::create_dir_all(p).map_err(|e| {
+                CriuError::Message(format!(
+                    "error creating work directory `{}`: {e}",
+                    p.display()
+                ))
+            })?;
+            Some(OpenOptions::new().read(true).open(p).map_err(|e| {
+                CriuError::Message(format!(
+                    "error opening work directory `{}`: {e}",
+                    p.display()
+                ))
+            })?)
+        }
+        None => None,
+    };
+
+    let rootfs_abs = if req.rootfs.is_absolute() {
+        req.rootfs.clone()
+    } else {
+        req.bundle.join(&req.rootfs)
+    };
+
+    // C: mount rootfs at `$bundle/criu-root` for the restore.
+    let criu_root = req.bundle.join("criu-root");
+    fs::create_dir_all(&criu_root).map_err(|e| {
+        CriuError::Message(format!(
+            "error creating restore directory `{}`: {e}",
+            criu_root.display()
+        ))
+    })?;
+    libcrun_sys::rustix::mount::mount_bind_recursive(&rootfs_abs, &criu_root).map_err(|e| {
+        CriuError::Message(format!(
+            "error mounting restore directory `{}`: {e}",
+            criu_root.display()
+        ))
+    })?;
+
+    let cleanup_criu_root = |criu_root: &Path| {
+        use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
+        let _ = unmount(criu_root, UnmountFlags::DETACH);
+        let _ = fs::remove_dir(criu_root);
+    };
+
+    let result = (|| {
+        if req.opts.lsm_profile.is_some() {
+            return Err(CriuError::Message(
+                "lsm-profile is not supported by this CRIU client yet".into(),
+            ));
+        }
+        if req.opts.lsm_mount_context.is_some() {
+            return Err(CriuError::Message(
+                "lsm-mount-context is not supported by this CRIU client yet".into(),
+            ));
+        }
+
+        let mut criu =
+            Criu::new().map_err(|e| CriuError::Message(format!("CRIU init failed: {e}")))?;
+        criu.set_images_dir_fd(image_dir.as_raw_fd());
+        criu.set_log_level(4);
+        criu.set_log_file("restore.log".into());
+        criu.set_root(criu_root.to_string_lossy().into_owned());
+        criu.set_ext_unix_sk(req.opts.ext_unix_sk);
+        criu.set_shell_job(req.opts.shell_job);
+        criu.set_tcp_established(req.opts.tcp_established);
+        criu.set_file_locks(req.opts.file_locks);
+        criu.set_orphan_pts_master(true);
+        criu.set_manage_cgroups(true);
+        criu.set_rst_sibling(true);
+        criu.cgroups_mode(
+            match req.opts.manage_cgroups_mode.unwrap_or(CgroupsMode::Soft) {
+                CgroupsMode::Soft => CgMode::SOFT,
+                CgroupsMode::Ignore => CgMode::IGNORE,
+                CgroupsMode::Full => CgMode::FULL,
+                CgroupsMode::Strict => CgMode::STRICT,
+            },
+        );
+        if let Some(ref work) = work_dir {
+            criu.set_work_dir_fd(work.as_raw_fd());
+        }
+        if let Some(ref freezer) = req.freezer_cgroup {
+            if !freezer.is_empty() {
+                criu.set_freeze_cgroup(freezer.clone());
+            }
+        }
+        if req.opts.lazy_pages {
+            criu.set_lazy_pages(true);
+        }
+        for (key, source) in &req.external_mounts {
+            criu.set_external_mount(key.clone(), source.clone());
+        }
+        for (fd, key) in &req.inherit_fds {
+            criu.add_inherit_fd(*fd, key.clone())
+                .map_err(|e| CriuError::Message(format!("CRIU: failed adding inherit fd: {e}")))?;
+        }
+
+        apply_descriptors_inherit(&image_path, &mut criu)?;
+
+        RESTORE_PID.store(0, Ordering::SeqCst);
+        criu.set_notify_scripts(true);
+        criu.set_notify_cb(restore_notify_cb);
+
+        let _image_dir = image_dir;
+        let _work_dir = work_dir;
+
+        criu.restore()
+            .map_err(|e| CriuError::Message(format!("CRIU restoring failed: {e}")))?;
+
+        let pid = RESTORE_PID.load(Ordering::SeqCst);
+        if pid <= 0 {
+            return Err(CriuError::Message(
+                "CRIU restore succeeded but restored pid was not reported".into(),
+            ));
+        }
+        Ok(pid)
+    })();
+
+    cleanup_criu_root(&criu_root);
+    result
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn apply_descriptors_inherit(image_path: &Path, criu: &mut rust_criu::Criu) -> Result<()> {
+    use std::fs;
+
+    let path = image_path.join("descriptors.json");
+    let Ok(body) = fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let Ok(values) = serde_json::from_str::<Vec<String>>(&body) else {
+        return Ok(());
+    };
+    for (i, target) in values.iter().enumerate() {
+        if !target.starts_with("pipe:") {
+            continue;
+        }
+        let fd = i as i32;
+        // Stdio fds are typically 0/1/2 without CLOEXEC.
+        if fd > 2 {
+            continue;
+        }
+        criu.add_inherit_fd(fd, target.clone())
+            .map_err(|e| CriuError::Message(format!("CRIU: failed adding inherit fd: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(all(feature = "native", target_os = "linux")))]
+fn restore_native(_req: &RestoreRequest) -> Result<i32> {
+    Err(CriuError::Unavailable(
+        "compiled without CRIU support. Restore not available",
+    ))
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
 fn is_root() -> bool {
     libcrun_sys::rustix::process::getuid().as_raw() == 0
 }
@@ -409,7 +623,15 @@ mod tests {
         } else {
             let err = checkpoint(&req).unwrap_err();
             assert!(matches!(err, CriuError::Unavailable(_)));
-            let err = restore(Path::new("/"), "", &req.opts).unwrap_err();
+            let restore_req = RestoreRequest {
+                bundle: PathBuf::from("/tmp"),
+                rootfs: PathBuf::from("rootfs"),
+                freezer_cgroup: None,
+                external_mounts: Vec::new(),
+                inherit_fds: Vec::new(),
+                opts: req.opts.clone(),
+            };
+            let err = restore(&restore_req).unwrap_err();
             assert!(matches!(err, CriuError::Unavailable(_)));
         }
     }
