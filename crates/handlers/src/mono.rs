@@ -5,9 +5,9 @@
 //! `libmono-native.so` (C used `dlopen`); until a safe binding exists, `run`
 //! fails closed.
 
-use std::path::{Path, PathBuf};
-
-use crate::{ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result};
+use crate::{
+    ConfigureCtx, ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result,
+};
 
 /// Handler matching C `handler_mono` (`name = "dotnet"`).
 pub struct MonoHandler;
@@ -48,14 +48,14 @@ impl Handler for MonoHandler {
         &self,
         _cookie: Option<&Cookie>,
         phase: ConfigurePhase,
-        rootfs: &str,
+        ctx: &ConfigureCtx<'_>,
     ) -> Result<()> {
         // C bind-mounts `/etc/mono` and `/usr/lib/mono` at Mounts phase.
         if phase != ConfigurePhase::Mounts {
             return Ok(());
         }
-        bind_dir_into_rootfs("/etc/mono", rootfs, "etc/mono")?;
-        bind_dir_into_rootfs("/usr/lib/mono", rootfs, "usr/lib/mono")?;
+        bind_dir_into_rootfs("/etc/mono", ctx.rootfs, "etc/mono")?;
+        bind_dir_into_rootfs("/usr/lib/mono", ctx.rootfs, "usr/lib/mono")?;
         Ok(())
     }
 
@@ -70,6 +70,8 @@ impl Handler for MonoHandler {
 fn bind_dir_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
+        use std::path::{Path, PathBuf};
+
         use libcrun_sys::rustix::mount::{self, MountFlags, MountPropagationFlags};
 
         let src = Path::new(host);

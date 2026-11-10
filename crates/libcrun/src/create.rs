@@ -541,17 +541,16 @@ fn create_linux(
     // C `precreate_device`: mknod OCI devices on the host before the child
     // enters the userns (mknod inside the userns is EPERM).
     let precreated_devs = state_dir_abs.join("precreated-devs");
-    if need_userns {
-        if let Some(devs) = prepared
+    if need_userns
+        && let Some(devs) = prepared
             .container
             .spec
             .linux
             .as_ref()
             .and_then(|l| l.devices.as_deref())
-        {
-            precreate_oci_devices_to_dir(&precreated_devs, devs)
-                .map_err(|e| Error::Message(e.to_string()))?;
-        }
+    {
+        precreate_oci_devices_to_dir(&precreated_devs, devs)
+            .map_err(|e| Error::Message(e.to_string()))?;
     }
 
     let (mount_fd_parent, mount_fd_child) = match mount_fd_pair {
@@ -928,9 +927,15 @@ fn create_linux(
                         .and_then(|p| p.args.as_deref());
                     ctx.configure_handler(prepared.container.spec.annotations.as_ref(), args)?
                 };
+                let state_config_path = state_dir_abs.join("config.json");
                 let notify_handler = |phase: crate::ConfigurePhase, root: &Path| -> Result<()> {
                     if let Some(ref h) = custom_handler {
-                        h.configure(phase, &root.to_string_lossy())
+                        let root_s = root.to_string_lossy();
+                        let ctx = crate::ConfigureCtx {
+                            rootfs: root_s.as_ref(),
+                            state_config_path: Some(state_config_path.as_path()),
+                        };
+                        h.configure_with(phase, &ctx)
                             .map_err(|e| Error::Message(e.to_string()))?;
                     }
                     Ok(())
@@ -1128,11 +1133,11 @@ fn create_linux(
                     unshared_pidns || !do_pidns_fork || delay_pidns || pidns_path.is_some()
                 );
 
-                if let Some(ref linux) = prepared.container.spec.linux {
-                    if let Some(ref offsets) = linux.time_offsets {
-                        crun_linux::apply_time_offsets(offsets)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                    }
+                if let Some(ref linux) = prepared.container.spec.linux
+                    && let Some(ref offsets) = linux.time_offsets
+                {
+                    crun_linux::apply_time_offsets(offsets)
+                        .map_err(|e| Error::Message(e.to_string()))?;
                 }
 
                 if !no_new_keyring {

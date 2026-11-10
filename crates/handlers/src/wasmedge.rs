@@ -5,10 +5,8 @@
 //! via `dlopen` in C; a pure-Rust binding is not wired yet, so `run` fails
 //! closed with a clear message.
 
-use std::path::{Path, PathBuf};
-
 use crate::{
-    ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result,
+    ConfigureCtx, ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result,
     wasm_can_handle_container,
 };
 
@@ -44,7 +42,7 @@ impl Handler for WasmedgeHandler {
         &self,
         _cookie: Option<&Cookie>,
         phase: ConfigurePhase,
-        rootfs: &str,
+        ctx: &ConfigureCtx<'_>,
     ) -> Result<()> {
         // C mounts `/usr/lib/wasmedge` after mounts when WASI-NN plugin env
         // vars are present.
@@ -54,7 +52,7 @@ impl Handler for WasmedgeHandler {
         if !needs_wasmedge_plugin_mount() {
             return Ok(());
         }
-        bind_dir_into_rootfs("/usr/lib/wasmedge", rootfs, "usr/lib/wasmedge")
+        bind_dir_into_rootfs("/usr/lib/wasmedge", ctx.rootfs, "usr/lib/wasmedge")
     }
 
     fn run(&self, _cookie: Option<&Cookie>, pathname: &str, _args: &[String]) -> Result<()> {
@@ -78,6 +76,8 @@ fn needs_wasmedge_plugin_mount() -> bool {
 fn bind_dir_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
+        use std::path::{Path, PathBuf};
+
         use libcrun_sys::rustix::mount::{self, MountFlags, MountPropagationFlags};
 
         let src = Path::new(host);

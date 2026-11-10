@@ -3,13 +3,15 @@
 //! Behind feature `spin`. Matches C selection (`entrypoint == "/"`), host
 //! `spin` binary probe, bind-mount into the rootfs, and `spin up` exec.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-use crate::{ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result};
+use crate::{
+    ConfigureCtx, ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result,
+};
 
 const SPIN_HOST_PATH: &str = "/usr/local/bin/spin";
 const SPIN_CONTAINER_PATH: &str = "/bin/spin";
@@ -53,22 +55,22 @@ impl Handler for SpinHandler {
         &self,
         _cookie: Option<&Cookie>,
         phase: ConfigurePhase,
-        rootfs: &str,
+        ctx: &ConfigureCtx<'_>,
     ) -> Result<()> {
         // C `spin_configure_container`: bind-mount host spin at Mounts phase.
         if phase != ConfigurePhase::Mounts {
             return Ok(());
         }
-        bind_host_path_into_rootfs(SPIN_HOST_PATH, rootfs, "bin/spin")
+        bind_host_path_into_rootfs(SPIN_HOST_PATH, ctx.rootfs, "bin/spin")
     }
 
     fn run(&self, _cookie: Option<&Cookie>, _pathname: &str, _args: &[String]) -> Result<()> {
         // C `spin_exec`: mkdir /tmp, execve `/bin/spin up --listen 0.0.0.0:80`
         // with `HOME=/root`.
-        if let Err(e) = std::fs::create_dir_all("/tmp") {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(HandlerError::Message(format!("mkdir `/tmp`: {e}")));
-            }
+        if let Err(e) = std::fs::create_dir_all("/tmp")
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(HandlerError::Message(format!("mkdir `/tmp`: {e}")));
         }
 
         let mut cmd = Command::new(SPIN_CONTAINER_PATH);
@@ -96,6 +98,8 @@ impl Handler for SpinHandler {
 fn bind_host_path_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
+        use std::path::PathBuf;
+
         use libcrun_sys::rustix::mount::{self, MountFlags, MountPropagationFlags};
 
         let src = Path::new(host);

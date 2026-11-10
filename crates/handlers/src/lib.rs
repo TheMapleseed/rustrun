@@ -38,6 +38,23 @@ pub enum ConfigurePhase {
     BeforeUserns,
 }
 
+/// Context passed to [`Handler::configure_container`] (rootfs + optional state paths).
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigureCtx<'a> {
+    pub rootfs: &'a str,
+    /// Absolute path to `state_dir/config.json` when available (C krun dumps it).
+    pub state_config_path: Option<&'a Path>,
+}
+
+impl<'a> ConfigureCtx<'a> {
+    pub fn rootfs_only(rootfs: &'a str) -> Self {
+        Self {
+            rootfs,
+            state_config_path: None,
+        }
+    }
+}
+
 /// Errors from the handler manager / vtable.
 #[derive(Debug)]
 pub enum HandlerError {
@@ -96,7 +113,7 @@ pub trait Handler: Send + Sync {
         &self,
         _cookie: Option<&Cookie>,
         _phase: ConfigurePhase,
-        _rootfs: &str,
+        _ctx: &ConfigureCtx<'_>,
     ) -> Result<()> {
         Ok(())
     }
@@ -144,8 +161,12 @@ impl HandlerInstance {
     }
 
     pub fn configure(&self, phase: ConfigurePhase, rootfs: &str) -> Result<()> {
+        self.configure_with(phase, &ConfigureCtx::rootfs_only(rootfs))
+    }
+
+    pub fn configure_with(&self, phase: ConfigurePhase, ctx: &ConfigureCtx<'_>) -> Result<()> {
         self.handler
-            .configure_container(self.cookie.as_ref(), phase, rootfs)
+            .configure_container(self.cookie.as_ref(), phase, ctx)
     }
 
     pub fn modify_oci(&self, spec: &mut crun_oci_spec::Spec) -> Result<()> {
@@ -343,12 +364,12 @@ impl HandlerManager {
         }
 
         let explicit = global_handler.or(annotation_handler);
-        if let Some(name) = explicit {
-            if let Some(h) = self.by_name(name) {
-                return Ok(Some(load_instance(h)?));
-            }
-            // Unknown explicit name: fall through to auto-detect (C parity).
+        if let Some(name) = explicit
+            && let Some(h) = self.by_name(name)
+        {
+            return Ok(Some(load_instance(h)?));
         }
+        // Unknown explicit name: fall through to auto-detect (C parity).
 
         for h in &self.handlers {
             if h.can_handle_container(container)? {

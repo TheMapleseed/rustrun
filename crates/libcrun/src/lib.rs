@@ -37,8 +37,8 @@ pub use runtime::{ListRow, RuntimeContext};
 pub use spec::default_spec_json;
 
 pub use crun_handlers::{
-    ConfigurePhase, Handler, HandlerContainerView, HandlerError, HandlerInstance, HandlerManager,
-    wasm_can_handle_container,
+    ConfigureCtx, ConfigurePhase, Handler, HandlerContainerView, HandlerError, HandlerInstance,
+    HandlerManager, wasm_can_handle_container,
 };
 pub use crun_oci_spec as oci_spec;
 pub use crun_status as status;

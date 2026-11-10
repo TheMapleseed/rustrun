@@ -1,13 +1,15 @@
 //! krun / libkrun handler (C `handlers/krun.c`).
 //!
 //! Behind feature `krun`. Pure-Rust scaffolding for OCI selection, feature
-//! tags, and device allow-lists. Full `libkrun` microVM launch still needs a
-//! safe Rust binding to libkrun (C uses `dlopen`); until then `run` returns a
-//! clear error rather than claiming support.
+//! tags, config dump (CVE-2025-24965 unlink+rewrite), and device allow-lists.
+//! Full `libkrun` microVM launch still needs a safe Rust binding to libkrun
+//! (C uses `dlopen`); until then `run` returns a clear error.
 
 use std::path::Path;
 
-use crate::{ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result};
+use crate::{
+    ConfigureCtx, ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result,
+};
 
 /// Presence of this file marks a confidential SEV workload (C `KRUN_SEV_FILE`).
 const KRUN_SEV_FILE: &str = "/krun-sev.json";
@@ -15,6 +17,18 @@ const KRUN_SEV_FILE: &str = "/krun-sev.json";
 const KRUN_VM_FILE: &str = "/.krun_vm.json";
 /// Config dump consumed inside the guest (C `KRUN_CONFIG_FILE`).
 const KRUN_CONFIG_FILE: &str = ".krun_config.json";
+
+/// Fixed major/minor for optional TEE devices when created inside the rootfs
+/// (C `libkrun_configure_container` device table).
+#[cfg(target_os = "linux")]
+mod host_devs {
+    pub const KVM_MAJOR: u32 = 10;
+    pub const KVM_MINOR: u32 = 232;
+    pub const SEV_MAJOR: u32 = 10;
+    pub const SEV_MINOR: u32 = 124;
+    pub const NITRO_MAJOR: u32 = 10;
+    pub const NITRO_MINOR: u32 = 122;
+}
 
 /// Handler matching C `handler_libkrun`.
 pub struct KrunHandler;
@@ -57,24 +71,13 @@ impl Handler for KrunHandler {
         &self,
         _cookie: Option<&Cookie>,
         phase: ConfigurePhase,
-        rootfs: &str,
+        ctx: &ConfigureCtx<'_>,
     ) -> Result<()> {
-        // C writes `.krun_config.json` under the rootfs during configure.
-        // Mirror the file drop so guests that expect it still see the path;
-        // full libkrun wiring lands with the FFI binding.
-        if phase != ConfigurePhase::AfterMounts && phase != ConfigurePhase::Mounts {
-            return Ok(());
+        match phase {
+            ConfigurePhase::BeforeUserns => dump_krun_config(ctx),
+            ConfigurePhase::AfterMounts => create_krun_devices(ctx.rootfs),
+            _ => Ok(()),
         }
-        let path = Path::new(rootfs).join(KRUN_CONFIG_FILE);
-        if path.exists() {
-            return Ok(());
-        }
-        // Minimal valid JSON object; libkrun replaces/extends this later.
-        std::fs::write(&path, b"{}\n").map_err(|e| {
-            HandlerError::Message(format!("write krun config `{}`: {e}", path.display()))
-        })?;
-        let _ = (KRUN_SEV_FILE, KRUN_VM_FILE);
-        Ok(())
     }
 
     fn modify_oci_configuration(
@@ -82,11 +85,24 @@ impl Handler for KrunHandler {
         _cookie: Option<&Cookie>,
         spec: &mut crun_oci_spec::Spec,
     ) -> Result<()> {
-        // C `libkrun_modify_oci_configuration`: allow /dev/kvm (and SEV /
-        // nitro devices when present) so the microVM can open them.
-        allow_host_char_device(spec, "/dev/kvm")?;
-        allow_host_char_device(spec, "/dev/sev")?;
-        allow_host_char_device(spec, "/dev/nitro_enclaves")?;
+        // C `libkrun_modify_oci_configuration`: allow kvm (+ sev) and/or
+        // nitro when present. Device type is `"a"` (all) in C.
+        let has_kvm = host_device_present("/dev/kvm");
+        let has_sev = host_device_present("/dev/sev");
+        let has_nitro = host_device_present("/dev/nitro_enclaves");
+        if !has_kvm && !has_nitro {
+            return Ok(());
+        }
+        if has_kvm {
+            allow_host_char_device(spec, "/dev/kvm", "a")?;
+            if has_sev {
+                allow_host_char_device(spec, "/dev/sev", "a")?;
+            }
+        }
+        if has_nitro {
+            allow_host_char_device(spec, "/dev/nitro_enclaves", "a")?;
+        }
+        let _ = (KRUN_SEV_FILE, KRUN_VM_FILE);
         Ok(())
     }
 
@@ -98,7 +114,121 @@ impl Handler for KrunHandler {
     }
 }
 
-fn allow_host_char_device(spec: &mut crun_oci_spec::Spec, path: &str) -> Result<()> {
+/// C BeforeUserns: unlink any untrusted `.krun_config.json`, then write the
+/// runtime `state_dir/config.json` contents (CVE-2025-24965).
+fn dump_krun_config(ctx: &ConfigureCtx<'_>) -> Result<()> {
+    let dest = Path::new(ctx.rootfs).join(KRUN_CONFIG_FILE);
+    // Never open an existing path under the user-controlled rootfs.
+    let _ = std::fs::remove_file(&dest);
+
+    let bytes = if let Some(src) = ctx.state_config_path {
+        std::fs::read(src).map_err(|e| {
+            HandlerError::Message(format!("read state config `{}`: {e}", src.display()))
+        })?
+    } else {
+        b"{}\n".to_vec()
+    };
+
+    // O_EXCL create: refuse if a race recreated the path.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o444)
+            .open(&dest)
+            .map_err(|e| {
+                HandlerError::Message(format!("create krun config `{}`: {e}", dest.display()))
+            })?;
+        f.write_all(&bytes).map_err(|e| {
+            HandlerError::Message(format!("write krun config `{}`: {e}", dest.display()))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&dest, &bytes).map_err(|e| {
+            HandlerError::Message(format!("write krun config `{}`: {e}", dest.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// C AfterMounts: create `/dev/kvm` (and SEV/nitro when host has them) unless
+/// already present in the rootfs.
+fn create_krun_devices(rootfs: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use host_devs::*;
+        if !spec_has_device_node(rootfs, "dev/kvm") && host_device_present("/dev/kvm") {
+            bind_or_mknod_char(rootfs, "dev/kvm", "/dev/kvm", KVM_MAJOR, KVM_MINOR)?;
+        }
+        if host_device_present("/dev/sev")
+            && !spec_has_device_node(rootfs, "dev/sev")
+            && host_device_present("/dev/kvm")
+        {
+            bind_or_mknod_char(rootfs, "dev/sev", "/dev/sev", SEV_MAJOR, SEV_MINOR)?;
+        }
+        if host_device_present("/dev/nitro_enclaves")
+            && !spec_has_device_node(rootfs, "dev/nitro_enclaves")
+        {
+            bind_or_mknod_char(
+                rootfs,
+                "dev/nitro_enclaves",
+                "/dev/nitro_enclaves",
+                NITRO_MAJOR,
+                NITRO_MINOR,
+            )?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rootfs;
+    }
+    Ok(())
+}
+
+fn host_device_present(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+#[cfg(target_os = "linux")]
+fn spec_has_device_node(rootfs: &str, rel: &str) -> bool {
+    Path::new(rootfs).join(rel).exists()
+}
+
+#[cfg(target_os = "linux")]
+fn bind_or_mknod_char(rootfs: &str, rel: &str, host: &str, major: u32, minor: u32) -> Result<()> {
+    use std::path::PathBuf;
+
+    use libcrun_sys::rustix::fs::{self as rfs, CWD, FileType, Mode};
+    use libcrun_sys::rustix::mount;
+
+    let dest: PathBuf = Path::new(rootfs).join(rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| HandlerError::Message(format!("mkdir `{}`: {e}", parent.display())))?;
+    }
+    if Path::new(host).exists() {
+        if !dest.exists() {
+            std::fs::File::create(&dest)
+                .map_err(|e| HandlerError::Message(format!("create `{}`: {e}", dest.display())))?;
+        }
+        if mount::mount_bind(host, &dest).is_ok() {
+            return Ok(());
+        }
+    }
+    let mode = Mode::from_bits_truncate(0o666);
+    let dev = rfs::makedev(major, minor);
+    if !dest.exists() {
+        rfs::mknodat(CWD, dest.as_os_str(), FileType::CharacterDevice, mode, dev)
+            .map_err(|e| HandlerError::Message(format!("mknod `{}`: {e}", dest.display())))?;
+    }
+    Ok(())
+}
+
+fn allow_host_char_device(spec: &mut crun_oci_spec::Spec, path: &str, type_ch: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
@@ -107,7 +237,6 @@ fn allow_host_char_device(spec: &mut crun_oci_spec::Spec, path: &str) -> Result<
             Ok(m) => m,
             Err(_) => return Ok(()),
         };
-        // Linux: st_rdev carries the device number for char/block devices.
         let rdev = meta.rdev();
         if rdev == 0 {
             return Ok(());
@@ -120,7 +249,7 @@ fn allow_host_char_device(spec: &mut crun_oci_spec::Spec, path: &str) -> Result<
         let devices = resources.devices.get_or_insert_with(Vec::new);
         devices.push(crun_oci_spec::LinuxDeviceCgroup {
             allow: Some(true),
-            r#type: Some("c".into()),
+            r#type: Some(type_ch.into()),
             major: Some(major),
             minor: Some(minor),
             access: Some("rwm".into()),
@@ -128,7 +257,7 @@ fn allow_host_char_device(spec: &mut crun_oci_spec::Spec, path: &str) -> Result<
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (spec, path);
+        let _ = (spec, path, type_ch);
     }
     Ok(())
 }
