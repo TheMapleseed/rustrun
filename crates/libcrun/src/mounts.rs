@@ -35,10 +35,7 @@ impl RuntimeContext {
     }
 }
 
-fn load_userns_info(
-    ctx: &RuntimeContext,
-    id: &str,
-) -> Result<crun_linux::RuntimeUsernsInfo> {
+fn load_userns_info(ctx: &RuntimeContext, id: &str) -> Result<crun_linux::RuntimeUsernsInfo> {
     let config_path = ctx.store().state_dir(id)?.join("config.json");
     let Ok(json) = fs::read_to_string(&config_path) else {
         return Ok(crun_linux::RuntimeUsernsInfo::default());

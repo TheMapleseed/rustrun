@@ -16,7 +16,7 @@ pub enum ForkResult {
 }
 
 /// `CLONE_INTO_CGROUP` — place the child into `clone_args.cgroup` (Linux 5.7+).
-pub const CLONE_INTO_CGROUP: u64 = 0x2000_0000_00;
+pub const CLONE_INTO_CGROUP: u64 = 0x0020_0000_0000;
 
 /// Arguments for [`clone3`] (subset of `clone_args`).
 #[derive(Debug, Clone, Default)]

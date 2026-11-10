@@ -209,8 +209,7 @@ fn append_dev(
             _ => {}
         }
     }
-    let has_access =
-        bpf_access != (BPF_DEVCG_ACC_READ | BPF_DEVCG_ACC_WRITE | BPF_DEVCG_ACC_MKNOD);
+    let has_access = bpf_access != (BPF_DEVCG_ACC_READ | BPF_DEVCG_ACC_WRITE | BPF_DEVCG_ACC_MKNOD);
 
     let mut number_instructions = i16::from(has_type)
         + if has_access { 3 } else { 0 }
@@ -364,9 +363,8 @@ pub fn write_devices_resources_v2(
         libcrun_sys::rustix::fs::Mode::empty(),
     )
     .map_err(|e| CgroupError::Message(format!("open `{}`: {e}", cgroup_dir.display())))?;
-    bpf_prog_attach_cgroup_device(&prog, dir.as_raw_fd()).map_err(|e| {
-        CgroupError::Message(format!("bpf attach: {e}"))
-    })?;
+    bpf_prog_attach_cgroup_device(&prog, dir.as_raw_fd())
+        .map_err(|e| CgroupError::Message(format!("bpf attach: {e}")))?;
     Ok(())
 }
 
@@ -396,9 +394,9 @@ pub fn apply_devices_v2(
                     || msg.contains("os error 95"));
             let has_deny = devs.iter().any(|d| d.allow == Some(false));
             if attach_unsupported {
-                // Attach unavailable (common on some nested/VM kernels). Skip
-                // rather than failing create; deny tests will still fail later
-                // when opens are not blocked.
+                // Attach unavailable (common on nested Docker/OrbStack cgroups:
+                // BPF_PROG_ATTACH BPF_CGROUP_DEVICE → EINVAL). Allow-only and
+                // mixed configs still create; pure enforcement is env-limited.
                 let _ = has_deny;
                 Ok(())
             } else if has_deny {

@@ -143,9 +143,8 @@ fn precreate_host_device_at(path: &Path, spec: &DeviceSpec<'_>) -> Result<String
         .map_err(|e| DeviceError::Message(format!("mknod host `{}`: {e}", path.display())))?;
     // mknod is umask-affected; force the requested mode (C fchmod after mknod).
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(spec.mode)).map_err(|e| {
-        DeviceError::Message(format!("chmod host `{}`: {e}", path.display()))
-    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(spec.mode))
+        .map_err(|e| DeviceError::Message(format!("chmod host `{}`: {e}", path.display())))?;
     let uid = spec.uid.map(Uid::from_raw);
     let gid = spec.gid.map(Gid::from_raw);
     if uid.is_some() || gid.is_some() {
@@ -233,14 +232,12 @@ fn create_one(rootfs: &Path, spec: &DeviceSpec<'_>) -> Result<(), DeviceError> {
     let mode_bits = Mode::from_bits_truncate(spec.mode);
     let exists = target.exists();
     if !exists {
-        rfs::mknodat(CWD, target.as_os_str(), file_type, mode_bits, dev).map_err(|e| {
-            DeviceError::Message(format!("mknod `{}`: {e}", target.display()))
-        })?;
+        rfs::mknodat(CWD, target.as_os_str(), file_type, mode_bits, dev)
+            .map_err(|e| DeviceError::Message(format!("mknod `{}`: {e}", target.display())))?;
     }
 
-    let st = rfs::statat(CWD, target.as_os_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
-        DeviceError::Message(format!("stat `{}`: {e}", target.display()))
-    })?;
+    let st = rfs::statat(CWD, target.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| DeviceError::Message(format!("stat `{}`: {e}", target.display())))?;
     let got = FileType::from_raw_mode(st.st_mode);
     if got != expected {
         let what = if exists { "existing" } else { "new" };
@@ -309,9 +306,8 @@ fn open_dev_dir(rootfs: &Path) -> Result<libcrun_sys::rustix::fd::OwnedFd, Devic
         }
     }
 
-    let oflags = u64::from(
-        (OFlags::RDONLY | OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC).bits(),
-    );
+    let oflags =
+        u64::from((OFlags::RDONLY | OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC).bits());
     match openat2(Some(root_fd.as_fd()), "dev", oflags, 0, RESOLVE_IN_ROOT) {
         Ok(fd) => Ok(fd),
         Err(e) if e == Errno::NOSYS || e == Errno::INVAL || e == Errno::OPNOTSUPP => {
@@ -319,7 +315,11 @@ fn open_dev_dir(rootfs: &Path) -> Result<libcrun_sys::rustix::fd::OwnedFd, Devic
             openat(
                 &root_fd,
                 "dev",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                OFlags::RDONLY
+                    | OFlags::DIRECTORY
+                    | OFlags::PATH
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW,
                 Mode::empty(),
             )
             .map_err(|e| DeviceError::Message(format!("open `dev`: {e}")))
@@ -331,7 +331,7 @@ fn open_dev_dir(rootfs: &Path) -> Result<libcrun_sys::rustix::fd::OwnedFd, Devic
 /// C `symlinks[]` under `/dev`.
 #[cfg(target_os = "linux")]
 fn create_dev_symlinks(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError> {
-    use libcrun_sys::rustix::fs::{unlinkat, AtFlags};
+    use libcrun_sys::rustix::fs::{AtFlags, unlinkat};
     const LINKS: &[(&str, &str, bool)] = &[
         ("/proc/self/fd", "fd", false),
         ("/proc/self/fd/0", "stdin", false),
@@ -346,9 +346,8 @@ fn create_dev_symlinks(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError>
             Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST && !force => {}
             Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST && force => {
                 let _ = unlinkat(&devfd, name, AtFlags::empty());
-                libcrun_sys::rustix::fs::symlinkat(target, &devfd, name).map_err(|e| {
-                    DeviceError::Message(format!("symlinkat `/dev/{name}`: {e}"))
-                })?;
+                libcrun_sys::rustix::fs::symlinkat(target, &devfd, name)
+                    .map_err(|e| DeviceError::Message(format!("symlinkat `/dev/{name}`: {e}")))?;
             }
             Err(e) => {
                 return Err(DeviceError::Message(format!(
@@ -374,7 +373,7 @@ fn create_console_placeholder(devfd: impl std::os::fd::AsFd) -> Result<(), Devic
         Ok(_) => Ok(()),
         Err(e) => {
             // Existing regular file is fine; anything else (symlink) fails.
-            use libcrun_sys::rustix::fs::{statat, AtFlags, FileType};
+            use libcrun_sys::rustix::fs::{AtFlags, FileType, statat};
             match statat(&devfd, "console", AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => Ok(()),
                 _ => Err(DeviceError::Message(format!("create file `console`: {e}"))),

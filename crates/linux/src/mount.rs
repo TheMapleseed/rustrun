@@ -78,8 +78,7 @@ pub fn mount_bind(
     // (including clears like `dev`/`suid`/`exec`); otherwise keep source flags.
     // Also remount when callers set flag bits directly (readonlyPaths inherit).
     let remount_bits = (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC;
-    let need_remount = options.has_flag_options
-        || options.flags & !(ms::BIND | ms::REC) != 0;
+    let need_remount = options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
     if need_remount {
         let flags = to_mount_flags(remount_bits);
         mount::mount_remount(target, flags, "")
@@ -170,11 +169,9 @@ pub fn mount_id_of(path: &std::path::Path) -> u64 {
         let _ = parts.next();
         let _ = parts.next();
         let Some(mp) = parts.next() else { continue };
-        if target == mp || target.starts_with(&(mp.to_string() + "/")) {
-            if mp.len() >= best_len {
-                best_len = mp.len();
-                best_id = id;
-            }
+        if (target == mp || target.starts_with(&(mp.to_string() + "/"))) && mp.len() >= best_len {
+            best_len = mp.len();
+            best_id = id;
         }
         if target == mp {
             return id;
@@ -351,9 +348,7 @@ pub fn prepare_userns_bind_mount_fds(
     for m in mounts {
         let (is_bind, recursive, nofollow) = is_bind_mount(m.options.as_deref());
         let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
-        let bind = is_bind
-            || opts.flags & ms::BIND != 0
-            || m.r#type.as_deref() == Some("bind");
+        let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
         let copy_symlink = opts.extra.contains(ExtraMountFlags::COPY_SYMLINK);
         let source = m.source.as_deref().unwrap_or("");
         let has_maps = m.uid_mappings.as_ref().is_some_and(|v| !v.is_empty())
@@ -372,10 +367,7 @@ pub fn prepare_userns_bind_mount_fds(
             if opts.propagation & (ms::SHARED | ms::SLAVE | ms::UNBINDABLE) != 0 {
                 propagation = 0;
             }
-            match get_bind_mount(None, source, recursive, false, nofollow, propagation) {
-                Ok(fd) => Some(fd),
-                Err(_) => None,
-            }
+            get_bind_mount(None, source, recursive, false, nofollow, propagation).ok()
         } else {
             None
         };

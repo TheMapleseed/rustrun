@@ -175,7 +175,7 @@ pub fn move_link_to_netns(
         );
     }
 
-    let netns_bytes = (netns_fd as i32).to_ne_bytes();
+    let netns_bytes = netns_fd.to_ne_bytes();
     append_attr(&mut buf, IFLA_NET_NS_FD, &netns_bytes);
     let mut name_bytes = new_name.as_bytes().to_vec();
     name_bytes.push(0);

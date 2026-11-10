@@ -330,9 +330,7 @@ mod tests {
         // `sched_setaffinity(0, …)` is per-thread; cargo test runs on a
         // worker thread, so read that tid's status rather than `/proc/self`.
         set_cpu_affinity_from_string(None, Some("0-1")).unwrap();
-        let tid = libcrun_sys::rustix::thread::gettid()
-            .as_raw_nonzero()
-            .get();
+        let tid = libcrun_sys::rustix::thread::gettid().as_raw_nonzero().get();
         let s = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
         let line = s
             .lines()

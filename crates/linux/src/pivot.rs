@@ -132,15 +132,13 @@ fn move_root(rootfs: &Path) -> Result<(), PivotError> {
 /// C `umount_or_hide`: detach, or cover with an empty tmpfs when locked.
 #[cfg(target_os = "linux")]
 fn umount_or_hide(target: &str) -> Result<(), PivotError> {
-    use std::ffi::CStr;
-
     use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 
     match unmount(target, UnmountFlags::DETACH) {
         Ok(()) => Ok(()),
         Err(e) if e == Errno::INVAL => {
-            let data = CStr::from_bytes_with_nul(b"size=0k\0").unwrap();
+            let data = c"size=0k";
             mount("tmpfs", target, "tmpfs", MountFlags::empty(), Some(data))
                 .map_err(|e2| PivotError::Message(format!("hide `{target}` with tmpfs: {e2}")))?;
             Ok(())
@@ -164,7 +162,8 @@ pub fn reopen_dev_null() -> Result<(), PivotError> {
         Mode::empty(),
     )
     .map_err(|e| PivotError::Message(format!("open `/dev/null`: {e}")))?;
-    let null_stat = fstat(&null).map_err(|e| PivotError::Message(format!("stat `/dev/null`: {e}")))?;
+    let null_stat =
+        fstat(&null).map_err(|e| PivotError::Message(format!("stat `/dev/null`: {e}")))?;
     let is_dev_null = FileType::from_raw_mode(null_stat.st_mode) == FileType::CharacterDevice
         && major(null_stat.st_rdev) == 1
         && minor(null_stat.st_rdev) == 3;

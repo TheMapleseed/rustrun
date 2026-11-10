@@ -6,8 +6,9 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 
 use rustix::io::Errno;
 use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recvmsg,
+    sendmsg, socket_with,
 };
 
 /// Send `fd` to a connected Unix stream socket, with optional byte payload.
@@ -34,6 +35,14 @@ pub fn send_fd(socket: BorrowedFd<'_>, fd: RawFd, payload: &[u8]) -> Result<(), 
 /// Send `fd` using any `AsFd` socket.
 pub fn send_fd_as(socket: impl AsFd, fd: RawFd, payload: &[u8]) -> Result<(), Errno> {
     send_fd(socket.as_fd(), fd, payload)
+}
+
+/// `send_fd` for a raw socket fd the caller guarantees is open for the call.
+pub fn send_fd_raw(socket: RawFd, fd: RawFd, payload: &[u8]) -> Result<(), Errno> {
+    // SAFETY: caller keeps `socket` open for the duration of sendmsg.
+    #[allow(unsafe_code)]
+    let borrowed = unsafe { BorrowedFd::borrow_raw(socket) };
+    send_fd(borrowed, fd, payload)
 }
 
 /// Receive one file descriptor from a Unix stream socket (`SCM_RIGHTS`).
@@ -65,4 +74,17 @@ pub fn recv_fd_payload(
 /// Receive one fd from any `AsFd` socket.
 pub fn recv_fd_as(socket: impl AsFd) -> Result<OwnedFd, Errno> {
     recv_fd(socket.as_fd())
+}
+
+/// Connect a `SOCK_STREAM` Unix client socket to `path` (`CLOEXEC`).
+pub fn connect_unix_stream(path: &str) -> Result<OwnedFd, Errno> {
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let addr = SocketAddrUnix::new(path)?;
+    connect(&sock, &addr)?;
+    Ok(sock)
 }

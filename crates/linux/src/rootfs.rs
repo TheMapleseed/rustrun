@@ -88,9 +88,7 @@ fn move_bind_onto_dest(
     }
     let target_fd = open(target, oflags | OFlags::DIRECTORY, Mode::empty())
         .or_else(|_| open(target, oflags, Mode::empty()))
-        .map_err(|e| {
-            RootfsError::Message(format!("open target `{}`: {e}", target.display()))
-        })?;
+        .map_err(|e| RootfsError::Message(format!("open target `{}`: {e}", target.display())))?;
     move_mount(
         source_fd.as_fd(),
         "",
@@ -98,12 +96,7 @@ fn move_bind_onto_dest(
         "",
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
     )
-    .map_err(|e| {
-        RootfsError::Message(format!(
-            "move_mount to `{}`: {e}",
-            target.display()
-        ))
-    })?;
+    .map_err(|e| RootfsError::Message(format!("move_mount to `{}`: {e}", target.display())))?;
     Ok(())
 }
 
@@ -159,11 +152,12 @@ fn ensure_dest_inner(
     }
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            let link = fs::read_link(path).map_err(|e| {
-                RootfsError::Message(format!("readlink `{}`: {e}", path.display()))
-            })?;
+            let link = fs::read_link(path)
+                .map_err(|e| RootfsError::Message(format!("readlink `{}`: {e}", path.display())))?;
             let next = if link.is_absolute() {
-                let rel = Path::new(link.as_os_str()).strip_prefix("/").unwrap_or(&link);
+                let rel = Path::new(link.as_os_str())
+                    .strip_prefix("/")
+                    .unwrap_or(&link);
                 rootfs.join(rel)
             } else {
                 path.parent().unwrap_or(rootfs).join(&link)
@@ -444,9 +438,8 @@ fn mount_oci_cgroup_from(
         Ok(()) => return Ok(()),
         Err(e) => {
             let err_s = e.to_string();
-            let busy = err_s.contains("busy")
-                || err_s.contains("Busy")
-                || err_s.contains("os error 16");
+            let busy =
+                err_s.contains("busy") || err_s.contains("Busy") || err_s.contains("os error 16");
             let perm = err_s.contains("Permission")
                 || err_s.contains("permission")
                 || err_s.contains("os error 1")
@@ -559,8 +552,6 @@ fn mount_oci_cgroup_from(
     Ok(())
 }
 
-
-
 #[cfg(not(target_os = "linux"))]
 fn mount_oci_cgroup(
     _target: &str,
@@ -642,7 +633,6 @@ pub fn apply_mount_with_opts(
         ensure_dest(rootfs, &target, file_dest)?;
     }
 
-
     // C `append_tmpfs_mode_if_missing`: inherit destination mode when unset.
     if fstype == "tmpfs" && !options.data.iter().any(|d| d.starts_with("mode=")) {
         #[cfg(target_os = "linux")]
@@ -650,7 +640,9 @@ pub fn apply_mount_with_opts(
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = fs::symlink_metadata(&target) {
                 if meta.file_type().is_dir() {
-                    options.data.push(format!("mode={:o}", meta.permissions().mode() & 0o7777));
+                    options
+                        .data
+                        .push(format!("mode={:o}", meta.permissions().mode() & 0o7777));
                 }
             }
         }
@@ -715,8 +707,8 @@ pub fn apply_mount_with_opts(
             let target_s = target.to_string_lossy();
             move_bind_onto_dest(fd, &target, dest_nofollow)?;
             // Remount requested flags (C after move_mount from mount_fds).
-            let need_remount = options.has_flag_options
-                || options.flags & !(ms::BIND | ms::REC) != 0;
+            let need_remount =
+                options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
             if need_remount {
                 let remount = crate::mount_flags::ParsedMountOptions {
                     flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
@@ -743,8 +735,8 @@ pub fn apply_mount_with_opts(
             )?;
             move_bind_onto_dest(&tree, &target, dest_nofollow)?;
             let target_s = target.to_string_lossy();
-            let need_remount = options.has_flag_options
-                || options.flags & !(ms::BIND | ms::REC) != 0;
+            let need_remount =
+                options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
             if need_remount {
                 let remount = crate::mount_flags::ParsedMountOptions {
                     flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
@@ -760,7 +752,6 @@ pub fn apply_mount_with_opts(
         mount_bind(source, &target.to_string_lossy(), &options)?;
         return Ok(());
     }
-
 
     // force_cgroup_v1: replace matching cgroup destination with name=systemd layout.
     if let Some(v1_dest) = opts.force_cgroup_v1_dest {
@@ -903,8 +894,8 @@ pub fn apply_mounts_with_opts(
 ) -> Result<DeferredMounts, RootfsError> {
     let deferred = partition_deferred_mounts(mounts, opts.defer_proc, opts.defer_cgroup).1;
     for (i, m) in mounts.iter().enumerate() {
-        let is_deferred = (opts.defer_proc && is_proc_mount(m))
-            || (opts.defer_cgroup && is_cgroup_mount(m));
+        let is_deferred =
+            (opts.defer_proc && is_proc_mount(m)) || (opts.defer_cgroup && is_cgroup_mount(m));
         if is_deferred {
             continue;
         }
@@ -953,4 +944,3 @@ pub fn apply_deferred_cgroup_mounts(
     }
     Ok(())
 }
-

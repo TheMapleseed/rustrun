@@ -254,9 +254,7 @@ pub fn join_process_namespaces(
                     joined[i] = true;
                     continue;
                 }
-                return Err(NamespaceError::Message(format!(
-                    "setns `{type_name}`: {e}"
-                )));
+                return Err(NamespaceError::Message(format!("setns `{type_name}`: {e}")));
             }
         }
     }

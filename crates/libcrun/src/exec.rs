@@ -113,7 +113,7 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         )));
     }
     let mut process = build_process(opts)?;
-    let (annotations, container_process, configured_ns, no_new_keyring) = {
+    let (annotations, container_process, configured_ns, no_new_keyring, seccomp_cfg) = {
         let config_path = ctx.store().state_dir(id)?.join("config.json");
         match std::fs::read_to_string(&config_path)
             .ok()
@@ -126,14 +126,16 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     .and_then(|l| l.namespaces.as_ref())
                     .map(|list| list.iter().filter_map(|n| n.r#type.clone()).collect())
                     .unwrap_or_default();
+                let seccomp = spec.linux.as_ref().and_then(|l| l.seccomp.clone());
                 (
                     spec.annotations,
                     spec.process,
                     ns,
                     status.no_new_keyring,
+                    seccomp,
                 )
             }
-            None => (None, None, Vec::new(), status.no_new_keyring),
+            None => (None, None, Vec::new(), status.no_new_keyring, None),
         }
     };
     let container_env = container_process
@@ -164,19 +166,19 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         }
     }
 
-    if opts.merge_env || process.env.as_ref().map(|e| e.is_empty()).unwrap_or(true) {
-        if !container_env.is_empty() {
-            let mut env = container_env;
-            if let Some(ref extra) = process.env {
-                for e in extra {
-                    if let Some((k, _)) = e.split_once('=') {
-                        env.retain(|old| !old.starts_with(&format!("{k}=")));
-                    }
-                    env.push(e.clone());
+    if (opts.merge_env || process.env.as_ref().map(|e| e.is_empty()).unwrap_or(true))
+        && !container_env.is_empty()
+    {
+        let mut env = container_env;
+        if let Some(ref extra) = process.env {
+            for e in extra {
+                if let Some((k, _)) = e.split_once('=') {
+                    env.retain(|old| !old.starts_with(&format!("{k}=")));
                 }
+                env.push(e.clone());
             }
-            process.env = Some(env);
         }
+        process.env = Some(env);
     }
 
     // C: anonymous session keyring + oom before join so the forked child inherits.
@@ -202,6 +204,17 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
     let detach = ctx.detach;
     let preserve_fds = ctx.preserve_fds;
     let pid_file = ctx.pid_file.clone();
+
+    // C `libcrun_open_seccomp_bpf` before setns — host state dir is unreachable
+    // after joining the container mount namespace.
+    let seccomp_bpf = if let Some(ref seccomp) = seccomp_cfg {
+        let bpf_path = ctx.store().state_dir(id)?.join("seccomp.bpf");
+        let bpf = std::fs::read(&bpf_path)
+            .map_err(|e| Error::Message(format!("open `seccomp.bpf`: {e}")))?;
+        Some((bpf, seccomp.flags.clone()))
+    } else {
+        None
+    };
 
     // Sync pipe: grandchild writes 0 on success (before exec) or 1 on failure.
     let (sync_r, sync_w): (OwnedFd, OwnedFd) =
@@ -291,8 +304,7 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                         .map_err(|e| Error::Message(format!("fchdir container root: {e}")))?;
                     std::os::unix::fs::chroot(".")
                         .map_err(|e| Error::Message(format!("chroot container root: {e}")))?;
-                    chdir("/")
-                        .map_err(|e| Error::Message(format!("chdir / after chroot: {e}")))?;
+                    chdir("/").map_err(|e| Error::Message(format!("chdir / after chroot: {e}")))?;
                 }
                 // C `libcrun_reopen_dev_null` after joining the mount namespace.
                 crun_linux::reopen_dev_null().map_err(|e| Error::Message(e.to_string()))?;
@@ -342,6 +354,11 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                             .map_err(|e| Error::Message(e.to_string()))?;
                         crun_linux::apply_exec_cpu_affinity_initial(&process)
                             .map_err(|e| Error::Message(e.to_string()))?;
+                        // C: parent opened `seccomp.bpf` before setns; load here.
+                        if let Some((ref bpf, ref flags)) = seccomp_bpf {
+                            crun_seccomp::load_seccomp_bpf(bpf, flags.as_deref(), None)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                        }
                         // Probe + signal ready before close_preserved_fds, which
                         // would otherwise close the sync pipe FD.
                         let args = process

@@ -66,7 +66,7 @@ fn validate_sysctl(
     }
 
     if rel.starts_with("kernel/") {
-        if SYSCTL_REQUIRING_IPC.iter().any(|k| *k == rel) {
+        if SYSCTL_REQUIRING_IPC.contains(&rel) {
             if namespaces_created & clone_flags::NEWIPC != 0 {
                 return Ok(());
             }

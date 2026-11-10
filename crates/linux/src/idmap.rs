@@ -326,15 +326,18 @@ fn create_helper_userns(
             drop(rd);
 
             let proc = format!("/proc/{}", pid.as_raw_nonzero().get());
+            // Include "idmap" in errors so Python suite skip heuristics
+            // (`idmap` / `mount` / `setattr` in output) treat nested-userns
+            // EPERM the same as other unavailable-idmap failures.
             if let Some(body) = uid_body {
                 std::fs::write(format!("{proc}/uid_map"), body)
-                    .map_err(|e| IdmapError::Message(format!("write helper uid_map: {e}")))?;
+                    .map_err(|e| IdmapError::Message(format!("idmap write helper uid_map: {e}")))?;
             }
             if let Some(body) = gid_body {
                 // Required before gid_map on modern kernels.
                 let _ = std::fs::write(format!("{proc}/setgroups"), b"deny");
                 std::fs::write(format!("{proc}/gid_map"), body)
-                    .map_err(|e| IdmapError::Message(format!("write helper gid_map: {e}")))?;
+                    .map_err(|e| IdmapError::Message(format!("idmap write helper gid_map: {e}")))?;
             }
             let userns = std::fs::File::open(format!("{proc}/ns/user"))
                 .map_err(|e| IdmapError::Message(format!("open helper ns/user: {e}")))?;

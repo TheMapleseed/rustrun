@@ -140,12 +140,8 @@ pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
     inherit &= !ms::REMOUNT;
 
     // C: open_tree(rdonly) + optional mount_setattr(inherit) + move_mount.
-    let pathfd = open(
-        dest.as_ref(),
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| PathsError::Message(format!("open `{dest}`: {e}")))?;
+    let pathfd = open(dest.as_ref(), OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| PathsError::Message(format!("open `{dest}`: {e}")))?;
     if let Ok(tree) =
         crate::mount::get_bind_mount(None, dest.as_ref(), true, true, false, ms::PRIVATE)
     {

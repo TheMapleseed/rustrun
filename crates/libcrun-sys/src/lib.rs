@@ -10,9 +10,9 @@
 pub use rustix;
 
 #[cfg(target_os = "linux")]
-mod linux_bpf;
-#[cfg(target_os = "linux")]
 mod linux_affinity;
+#[cfg(target_os = "linux")]
+mod linux_bpf;
 #[cfg(target_os = "linux")]
 mod linux_fdpass;
 #[cfg(target_os = "linux")]
@@ -40,14 +40,18 @@ mod linux_resctrl;
 #[cfg(target_os = "linux")]
 mod linux_sched;
 #[cfg(target_os = "linux")]
+mod linux_seccomp;
+#[cfg(target_os = "linux")]
 mod linux_term;
 
 #[cfg(target_os = "linux")]
-pub use linux_bpf::{BpfInsn, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device};
-#[cfg(target_os = "linux")]
 pub use linux_affinity::{reset_cpu_affinity_mask, set_cpu_affinity_bytes};
 #[cfg(target_os = "linux")]
-pub use linux_fdpass::{recv_fd, recv_fd_as, recv_fd_payload, send_fd, send_fd_as};
+pub use linux_bpf::{BpfInsn, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device};
+#[cfg(target_os = "linux")]
+pub use linux_fdpass::{
+    connect_unix_stream, recv_fd, recv_fd_as, recv_fd_payload, send_fd, send_fd_as, send_fd_raw,
+};
 #[cfg(target_os = "linux")]
 pub use linux_fsopen::{
     FSCONFIG_CMD_CREATE, FSCONFIG_SET_FLAG, FSCONFIG_SET_STRING, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC,
@@ -97,6 +101,12 @@ pub use linux_sched::{
     SCHED_FLAG_KEEP_POLICY, SCHED_FLAG_RECLAIM, SCHED_FLAG_RESET_ON_FORK,
     SCHED_FLAG_UTIL_CLAMP_MAX, SCHED_FLAG_UTIL_CLAMP_MIN, SCHED_IDLE, SCHED_OTHER, SCHED_RR,
     SchedAttr, sched_setattr,
+};
+#[cfg(target_os = "linux")]
+pub use linux_seccomp::{
+    SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_FILTER_FLAG_SPEC_ALLOW,
+    SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV, SECCOMP_SET_MODE_FILTER,
+    seccomp_set_mode_filter,
 };
 #[cfg(target_os = "linux")]
 pub use linux_term::{dup_to_stdio, ioctl_tiocgptpeer, ioctl_tiocsctty, ioctl_tiocswinsz};

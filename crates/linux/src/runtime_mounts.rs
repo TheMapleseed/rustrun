@@ -112,8 +112,8 @@ pub fn make_runtime_mounts(
             let dest_fd = open_destination_nofollow(dest, as_dir)?;
             move_mount_to_dest_fd(&fd, &dest_fd, dest)?;
             let options = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
-            let need_remount = options.has_flag_options
-                || options.flags & !(ms::BIND | ms::REC) != 0;
+            let need_remount =
+                options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
             if need_remount {
                 let remount = crate::mount_flags::ParsedMountOptions {
                     flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
@@ -161,10 +161,7 @@ pub fn destroy_runtime_mounts(
 /// Ensure each mount has at least the requested RO/NOSUID/NODEV/NOEXEC flags
 /// (C `libcrun_restrict_mounts_in_container`).
 #[cfg(target_os = "linux")]
-pub fn restrict_mounts_in_container(
-    pid: i32,
-    mounts: &[Mount],
-) -> Result<(), RuntimeMountError> {
+pub fn restrict_mounts_in_container(pid: i32, mounts: &[Mount]) -> Result<(), RuntimeMountError> {
     use crate::mount_flags::{ms, parse_mount_options};
     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
     use libcrun_sys::{MOUNT_ATTR_RDONLY, MountAttr, mount_setattr};
@@ -196,14 +193,11 @@ pub fn restrict_mounts_in_container(
 
     run_in_owner_and_mntns(&owner_fd, &mntns, false, || {
         use libcrun_sys::rustix::process::{chdir, fchdir};
-        fchdir(&root_fd).map_err(|e| {
-            RuntimeMountError::Message(format!("fchdir container root: {e}"))
-        })?;
+        fchdir(&root_fd)
+            .map_err(|e| RuntimeMountError::Message(format!("fchdir container root: {e}")))?;
         std::os::unix::fs::chroot(".")
             .map_err(|e| RuntimeMountError::Message(format!("chroot container root: {e}")))?;
-        chdir("/").map_err(|e| {
-            RuntimeMountError::Message(format!("chdir / after chroot: {e}"))
-        })?;
+        chdir("/").map_err(|e| RuntimeMountError::Message(format!("chdir / after chroot: {e}")))?;
         for m in mounts {
             let dest = m.destination.as_deref().unwrap_or("/");
             let options = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
@@ -214,11 +208,7 @@ pub fn restrict_mounts_in_container(
             if !Path::new(dest).exists() {
                 continue;
             }
-            if let Ok(fd) = open(
-                dest,
-                OFlags::PATH | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
+            if let Ok(fd) = open(dest, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
                 let mut attr = MountAttr::default();
                 if want & ms::RDONLY != 0 {
                     attr.attr_set |= MOUNT_ATTR_RDONLY;
@@ -273,8 +263,8 @@ fn open_container_mntns(
 ) -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), RuntimeMountError> {
     use std::os::fd::AsFd;
 
-    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
     use libcrun_sys::ns_get_userns;
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
 
     let ns_path = format!("/proc/{pid}/ns/mnt");
     let mntns = open(
@@ -299,12 +289,16 @@ fn check_container_userns(
 ) -> Result<(), RuntimeMountError> {
     use std::os::fd::AsFd;
 
-    use libcrun_sys::rustix::fs::{Mode, OFlags, fstat, open};
     use libcrun_sys::ns_get_parent;
+    use libcrun_sys::rustix::fs::{Mode, OFlags, fstat, open};
 
     let expected = if let Some(ref path) = userns.path {
-        open(path.as_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-            .map_err(|e| RuntimeMountError::Message(format!("open `{path}`: {e}")))?
+        open(
+            path.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| RuntimeMountError::Message(format!("open `{path}`: {e}")))?
     } else {
         open(
             "/proc/self/ns/user",
@@ -321,7 +315,8 @@ fn check_container_userns(
         fstat(parent.as_fd())
             .map_err(|e| RuntimeMountError::Message(format!("fstat user namespace: {e}")))?
     } else {
-        fstat(owner).map_err(|e| RuntimeMountError::Message(format!("fstat user namespace: {e}")))?
+        fstat(owner)
+            .map_err(|e| RuntimeMountError::Message(format!("fstat user namespace: {e}")))?
     };
     let st_expected = fstat(expected.as_fd())
         .map_err(|e| RuntimeMountError::Message(format!("fstat user namespace: {e}")))?;
@@ -425,7 +420,9 @@ fn open_nonbind_mounts(
                                 Ok(None) => continue,
                                 Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
                                 Err(e) => {
-                                    return Err(RuntimeMountError::Message(format!("waitpid: {e}")));
+                                    return Err(RuntimeMountError::Message(format!(
+                                        "waitpid: {e}"
+                                    )));
                                 }
                             }
                         }
@@ -479,13 +476,18 @@ fn join_differing_namespaces(pid: i32) -> Result<(), RuntimeMountError> {
     for (name, kind) in pairs {
         let self_p = format!("/proc/self/ns/{name}");
         let target_p = format!("/proc/{pid}/ns/{name}");
-        let Ok(self_fd) = open(self_p.as_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-        else {
+        let Ok(self_fd) = open(
+            self_p.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
             continue;
         };
-        let Ok(target_fd) =
-            open(target_p.as_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-        else {
+        let Ok(target_fd) = open(
+            target_p.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
             continue;
         };
         let Ok(a) = fstat(self_fd.as_fd()) else {
@@ -497,9 +499,8 @@ fn join_differing_namespaces(pid: i32) -> Result<(), RuntimeMountError> {
         if a.st_dev == b.st_dev && a.st_ino == b.st_ino {
             continue;
         }
-        move_into_link_name_space(target_fd.as_fd(), Some(*kind)).map_err(|e| {
-            RuntimeMountError::Message(format!("setns `{name}`: {e}"))
-        })?;
+        move_into_link_name_space(target_fd.as_fd(), Some(*kind))
+            .map_err(|e| RuntimeMountError::Message(format!("setns `{name}`: {e}")))?;
     }
     Ok(())
 }
@@ -515,14 +516,16 @@ fn open_mount_of_type(m: &Mount) -> Result<std::os::fd::OwnedFd, RuntimeMountErr
             m.destination.as_deref().unwrap_or("/")
         )));
     }
-    if fstype == "cgroup"
-        && std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
-    {
+    if fstype == "cgroup" && std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
         fstype = "cgroup2".into();
     }
     let options = crate::mount_flags::parse_mount_options(m.options.as_deref().unwrap_or(&[]));
     let source = m.source.as_deref().unwrap_or("");
-    let src = if source.is_empty() { None } else { Some(source) };
+    let src = if source.is_empty() {
+        None
+    } else {
+        Some(source)
+    };
     fsopen_mount_with_data(&fstype, src, None, None, &options.data).map_err(|e| {
         RuntimeMountError::Message(format!(
             "open mount of type `{fstype}` for `{}`: {e}",
@@ -619,10 +622,8 @@ where
                 } else {
                     // Still join the owner userns for CAP_SYS_ADMIN on the mntns;
                     // skip setuid when only attaching mounts.
-                    match move_into_link_name_space(
-                        owner_fd.as_fd(),
-                        Some(LinkNameSpaceType::User),
-                    ) {
+                    match move_into_link_name_space(owner_fd.as_fd(), Some(LinkNameSpaceType::User))
+                    {
                         Ok(()) => {}
                         Err(e) if e == libcrun_sys::rustix::io::Errno::INVAL => {}
                         Err(e) => {
@@ -695,9 +696,8 @@ fn ensure_nofollow(destination: &str, dir: bool) -> Result<(), RuntimeMountError
             continue;
         }
         if last && !dir {
-            std::fs::File::create(&path).map_err(|e| {
-                RuntimeMountError::Message(format!("create `{path}`: {e}"))
-            })?;
+            std::fs::File::create(&path)
+                .map_err(|e| RuntimeMountError::Message(format!("create `{path}`: {e}")))?;
         } else {
             std::fs::create_dir(&path)
                 .map_err(|e| RuntimeMountError::Message(format!("mkdir `{path}`: {e}")))?;

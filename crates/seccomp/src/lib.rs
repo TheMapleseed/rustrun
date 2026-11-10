@@ -21,25 +21,103 @@ impl std::fmt::Display for SeccompError {
 
 impl std::error::Error for SeccompError {}
 
+/// Context for OCI seccomp `listenerPath` FD handoff (C `get_seccomp_receiver_fd_payload`).
+///
+/// `receiver_fd` must already be connected to the listener socket — opened in
+/// the parent before pivot/chroot (C `get_seccomp_receiver_fd`).
+#[derive(Debug, Clone, Copy)]
+pub struct SeccompListenerInfo<'a> {
+    pub container_id: &'a str,
+    pub bundle: &'a str,
+    pub pid: i32,
+    pub receiver_fd: std::os::fd::RawFd,
+}
+
 /// Apply OCI seccomp profile to the current process (no-op if `None`).
 ///
 /// When `fail_unknown_syscall` is true (`run.oci.seccomp_fail_unknown_syscall`),
 /// unknown syscall names are hard errors instead of warnings.
+///
+/// `listener` supplies container identity for the notify-fd JSON payload when
+/// `linux.seccomp.listenerPath` is set.
 pub fn apply_seccomp(
     seccomp: Option<&LinuxSeccomp>,
     fail_unknown_syscall: bool,
+    listener: Option<SeccompListenerInfo<'_>>,
 ) -> Result<(), SeccompError> {
     let Some(seccomp) = seccomp else {
         return Ok(());
     };
-    apply_seccomp_inner(seccomp, fail_unknown_syscall)
+    apply_seccomp_inner(seccomp, fail_unknown_syscall, listener)
+}
+
+/// Build the classic BPF program for an OCI seccomp profile (C generate path).
+pub fn export_seccomp_bpf(
+    seccomp: &LinuxSeccomp,
+    fail_unknown_syscall: bool,
+) -> Result<Vec<u8>, SeccompError> {
+    #[cfg(feature = "native")]
+    {
+        let ctx = build_filter_context(seccomp, fail_unknown_syscall)?;
+        // Validate flags during generate so create fails early.
+        let _ = resolve_load_flags(seccomp.flags.as_deref())?;
+        export_ctx_bpf(&ctx)
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = (seccomp, fail_unknown_syscall);
+        Err(SeccompError::Message(
+            "seccomp support not built (enable crun-seccomp feature `native`)".into(),
+        ))
+    }
+}
+
+/// Load a previously exported BPF filter (create/exec `seccomp.bpf`).
+///
+/// When `listener` is set, loads with `NEW_LISTENER` and sends the notify fd.
+pub fn load_seccomp_bpf(
+    bpf: &[u8],
+    flags: Option<&[String]>,
+    listener: Option<(SeccompListenerInfo<'_>, &str)>,
+) -> Result<(), SeccompError> {
+    #[cfg(feature = "native")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut load_flags = resolve_load_flags(flags)?;
+        if listener.is_some() {
+            load_flags |= libcrun_sys::SECCOMP_FILTER_FLAG_NEW_LISTENER;
+        }
+        let notify = libcrun_sys::seccomp_set_mode_filter(bpf, load_flags).map_err(|e| {
+            SeccompError::Message(format!("seccomp (SECCOMP_SET_MODE_FILTER): {e}"))
+        })?;
+        if let Some((info, meta)) = listener {
+            let notify_fd = notify.ok_or_else(|| {
+                SeccompError::Message("seccomp NEW_LISTENER did not return a fd".into())
+            })?;
+            let payload = listener_payload(info, meta);
+            send_listener_fd(info.receiver_fd, notify_fd.as_raw_fd(), &payload)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        let _ = (bpf, flags, listener);
+        Err(SeccompError::Message(
+            "seccomp support not built (enable crun-seccomp feature `native`)".into(),
+        ))
+    }
 }
 
 #[cfg(feature = "native")]
 fn parse_action(action: &str, errno_ret: u32) -> Result<libseccomp::ScmpAction, SeccompError> {
     use libseccomp::ScmpAction;
-    let a = action.strip_prefix("SCMP_ACT_").unwrap_or(action);
-    match a.to_ascii_uppercase().as_str() {
+    // C `get_seccomp_action`: require the `SCMP_ACT_` prefix.
+    let Some(a) = action.strip_prefix("SCMP_ACT_") else {
+        return Err(SeccompError::Message(format!(
+            "seccomp get action `{action}`"
+        )));
+    };
+    match a {
         "ALLOW" => Ok(ScmpAction::Allow),
         "KILL" | "KILL_THREAD" => Ok(ScmpAction::KillThread),
         "KILL_PROCESS" => Ok(ScmpAction::KillProcess),
@@ -48,8 +126,8 @@ fn parse_action(action: &str, errno_ret: u32) -> Result<libseccomp::ScmpAction, 
         "NOTIFY" => Ok(ScmpAction::Notify),
         "ERRNO" => Ok(ScmpAction::Errno(errno_ret as i32)),
         "TRACE" => Ok(ScmpAction::Trace(errno_ret as u16)),
-        other => Err(SeccompError::Message(format!(
-            "unknown seccomp action `{other}`"
+        _ => Err(SeccompError::Message(format!(
+            "seccomp get action `{action}`"
         ))),
     }
 }
@@ -86,8 +164,13 @@ fn parse_arch(arch: &str) -> Result<libseccomp::ScmpArch, SeccompError> {
 #[cfg(feature = "native")]
 fn parse_compare_op(op: &str) -> Result<libseccomp::ScmpCompareOp, SeccompError> {
     use libseccomp::ScmpCompareOp;
-    let o = op.strip_prefix("SCMP_CMP_").unwrap_or(op);
-    match o.to_ascii_uppercase().as_str() {
+    // C `get_seccomp_operator`: require the `SCMP_CMP_` prefix.
+    let Some(o) = op.strip_prefix("SCMP_CMP_") else {
+        return Err(SeccompError::Message(format!(
+            "seccomp get operator `{op}`"
+        )));
+    };
+    match o {
         "NE" => Ok(ScmpCompareOp::NotEqual),
         "LT" => Ok(ScmpCompareOp::Less),
         "LE" => Ok(ScmpCompareOp::LessOrEqual),
@@ -95,24 +178,62 @@ fn parse_compare_op(op: &str) -> Result<libseccomp::ScmpCompareOp, SeccompError>
         "GE" => Ok(ScmpCompareOp::GreaterEqual),
         "GT" => Ok(ScmpCompareOp::Greater),
         "MASKED_EQ" => Ok(ScmpCompareOp::MaskedEqual(u64::MAX)),
-        other => Err(SeccompError::Message(format!(
-            "unknown seccomp compare op `{other}`"
+        _ => Err(SeccompError::Message(format!(
+            "seccomp get operator `{op}`"
         ))),
     }
 }
 
+/// Resolve OCI `linux.seccomp.flags` to kernel `seccomp(2)` load flags.
 #[cfg(feature = "native")]
-fn apply_seccomp_inner(
+fn resolve_load_flags(flags: Option<&[String]>) -> Result<u32, SeccompError> {
+    use libcrun_sys::{
+        SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC,
+        SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
+    };
+    // C: when no flags are specified, default to SPEC_ALLOW.
+    let Some(flags) = flags else {
+        return Ok(SECCOMP_FILTER_FLAG_SPEC_ALLOW);
+    };
+    if flags.is_empty() {
+        return Ok(SECCOMP_FILTER_FLAG_SPEC_ALLOW);
+    }
+    let mut out = 0_u32;
+    for flag in flags {
+        if flag.is_empty() {
+            return Err(SeccompError::Message(
+                "seccomp flag is not specified".into(),
+            ));
+        }
+        match flag.as_str() {
+            "SECCOMP_FILTER_FLAG_TSYNC" => out |= SECCOMP_FILTER_FLAG_TSYNC,
+            "SECCOMP_FILTER_FLAG_SPEC_ALLOW" => out |= SECCOMP_FILTER_FLAG_SPEC_ALLOW,
+            "SECCOMP_FILTER_FLAG_LOG" => out |= SECCOMP_FILTER_FLAG_LOG,
+            "SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV" => {
+                out |= SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+            }
+            other => {
+                return Err(SeccompError::Message(format!(
+                    "unknown seccomp option `{other}`"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "native")]
+fn build_filter_context(
     seccomp: &LinuxSeccomp,
     fail_unknown_syscall: bool,
-) -> Result<(), SeccompError> {
+) -> Result<libseccomp::ScmpFilterContext, SeccompError> {
     use libseccomp::{ScmpFilterContext, ScmpSyscall};
 
     let default_errno = seccomp.default_errno_ret.unwrap_or(1);
     let default_action_s = seccomp
         .default_action
         .as_deref()
-        .ok_or_else(|| SeccompError::Message("seccomp defaultAction missing".into()))?;
+        .ok_or_else(|| SeccompError::Message("seccomp misses the default action".into()))?;
     let default_action = parse_action(default_action_s, default_errno)?;
 
     let mut ctx = ScmpFilterContext::new(default_action)
@@ -133,17 +254,29 @@ fn apply_seccomp_inner(
         }
     }
 
+    // Mirror C libseccomp attr toggles for LOG / SPEC_ALLOW when the filter is
+    // later loaded via `seccomp_load` (no listener). Listener path uses kernel
+    // flags instead; attrs still affect exported BPF where applicable.
     if let Some(ref flags) = seccomp.flags {
         for flag in flags {
-            let f = flag.strip_prefix("SECCOMP_FILTER_FLAG_").unwrap_or(flag);
-            match f.to_ascii_uppercase().as_str() {
-                "LOG" => {
+            match flag.as_str() {
+                "SECCOMP_FILTER_FLAG_LOG" => {
                     let _ = ctx.set_ctl_log(true);
                 }
-                "SPEC_ALLOW" => {
+                "SECCOMP_FILTER_FLAG_SPEC_ALLOW" => {
                     let _ = ctx.set_ctl_ssb(true);
                 }
-                _ => {}
+                "SECCOMP_FILTER_FLAG_TSYNC" | "SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV" => {}
+                "" => {
+                    return Err(SeccompError::Message(
+                        "seccomp flag is not specified".into(),
+                    ));
+                }
+                other => {
+                    return Err(SeccompError::Message(format!(
+                        "unknown seccomp option `{other}`"
+                    )));
+                }
             }
         }
     }
@@ -160,12 +293,31 @@ fn apply_seccomp_inner(
                 continue;
             }
             let names = entry.names.as_deref().unwrap_or(&[]);
+            let args = entry.args.as_deref().unwrap_or(&[]);
+
+            // Validate indices before resolving names (C parity — unknown
+            // names must not hide a bad index).
+            let mut counts = [0_u32; 6];
+            let mut multiple_args = false;
+            for arg in args {
+                let index = arg.index.unwrap_or(0);
+                if index >= 6 {
+                    return Err(SeccompError::Message(format!(
+                        "invalid seccomp index `{index}`"
+                    )));
+                }
+                counts[index as usize] += 1;
+                if counts[index as usize] > 1 {
+                    multiple_args = true;
+                }
+            }
+
             for name in names {
                 let syscall = match ScmpSyscall::from_name(name) {
                     Ok(s) => s,
                     Err(_) if fail_unknown_syscall => {
                         return Err(SeccompError::Message(format!(
-                            "unknown seccomp syscall `{name}`"
+                            "invalid seccomp syscall `{name}`"
                         )));
                     }
                     Err(_) => {
@@ -173,36 +325,22 @@ fn apply_seccomp_inner(
                         continue;
                     }
                 };
-                if let Some(ref args) = entry.args {
-                    if args.is_empty() {
-                        ctx.add_rule(action, syscall).map_err(|e| {
-                            SeccompError::Message(format!("seccomp_rule_add `{name}`: {e}"))
-                        })?;
-                    } else {
-                        // AND all args when indices are unique (simplified; OR path TBD).
-                        let mut rule_args = Vec::new();
-                        for arg in args {
-                            let index = arg.index.unwrap_or(0);
-                            if index >= 6 {
-                                return Err(SeccompError::Message(format!(
-                                    "invalid seccomp index `{index}`"
-                                )));
-                            }
-                            let op_s = arg.op.as_deref().unwrap_or("SCMP_CMP_EQ");
-                            let mut op = parse_compare_op(op_s)?;
-                            if matches!(op, libseccomp::ScmpCompareOp::MaskedEqual(_)) {
-                                // OCI: `value` is datum, `valueTwo` is mask.
-                                op = libseccomp::ScmpCompareOp::MaskedEqual(
-                                    arg.value_two.unwrap_or(0),
-                                );
-                            }
-                            rule_args.push(libseccomp::ScmpArgCompare::new(
-                                index,
-                                op,
-                                arg.value.unwrap_or(0),
-                            ));
+                if args.is_empty() {
+                    ctx.add_rule(action, syscall).map_err(|e| {
+                        SeccompError::Message(format!("seccomp_rule_add `{name}`: {e}"))
+                    })?;
+                } else if multiple_args {
+                    // C/runc: any repeated index → each condition is its own rule.
+                    for arg in args {
+                        let index = arg.index.unwrap_or(0);
+                        let op_s = arg.op.as_deref().unwrap_or("SCMP_CMP_EQ");
+                        let mut op = parse_compare_op(op_s)?;
+                        if matches!(op, libseccomp::ScmpCompareOp::MaskedEqual(_)) {
+                            op = libseccomp::ScmpCompareOp::MaskedEqual(arg.value_two.unwrap_or(0));
                         }
-                        ctx.add_rule_conditional(action, syscall, &rule_args)
+                        let cmp =
+                            libseccomp::ScmpArgCompare::new(index, op, arg.value.unwrap_or(0));
+                        ctx.add_rule_conditional(action, syscall, &[cmp])
                             .map_err(|e| {
                                 SeccompError::Message(format!(
                                     "seccomp_rule_add_array `{name}`: {e}"
@@ -210,42 +348,134 @@ fn apply_seccomp_inner(
                             })?;
                     }
                 } else {
-                    ctx.add_rule(action, syscall).map_err(|e| {
-                        SeccompError::Message(format!("seccomp_rule_add `{name}`: {e}"))
-                    })?;
+                    let mut rule_args = Vec::with_capacity(args.len());
+                    for arg in args {
+                        let index = arg.index.unwrap_or(0);
+                        let op_s = arg.op.as_deref().unwrap_or("SCMP_CMP_EQ");
+                        let mut op = parse_compare_op(op_s)?;
+                        if matches!(op, libseccomp::ScmpCompareOp::MaskedEqual(_)) {
+                            op = libseccomp::ScmpCompareOp::MaskedEqual(arg.value_two.unwrap_or(0));
+                        }
+                        rule_args.push(libseccomp::ScmpArgCompare::new(
+                            index,
+                            op,
+                            arg.value.unwrap_or(0),
+                        ));
+                    }
+                    ctx.add_rule_conditional(action, syscall, &rule_args)
+                        .map_err(|e| {
+                            SeccompError::Message(format!("seccomp_rule_add_array `{name}`: {e}"))
+                        })?;
                 }
             }
         }
     }
-
-    ctx.load()
-        .map_err(|e| SeccompError::Message(format!("seccomp_load: {e}")))?;
-
-    if let Some(ref listener) = seccomp.listener_path {
-        if !listener.is_empty() {
-            let notify_fd = ctx
-                .get_notify_fd()
-                .map_err(|e| SeccompError::Message(format!("seccomp get_notify_fd: {e}")))?;
-            let meta = seccomp.listener_metadata.as_deref().unwrap_or("");
-            send_listener_fd(listener, notify_fd, meta)?;
-        }
-    }
-    Ok(())
+    Ok(ctx)
 }
 
-/// Send the seccomp notify fd to `listener_path` with an optional metadata payload.
+#[cfg(feature = "native")]
+fn export_ctx_bpf(ctx: &libseccomp::ScmpFilterContext) -> Result<Vec<u8>, SeccompError> {
+    // Prefer `export_bpf` to a tempfile: `export_bpf_mem` needs libseccomp
+    // 2.6+, which Fedora's package may not provide yet.
+    let tmp = tempfile_bpf_path()?;
+    {
+        let file = std::fs::File::create(&tmp)
+            .map_err(|e| SeccompError::Message(format!("create seccomp bpf tempfile: {e}")))?;
+        ctx.export_bpf(&file)
+            .map_err(|e| SeccompError::Message(format!("seccomp_export_bpf: {e}")))?;
+    }
+    let bpf = std::fs::read(&tmp)
+        .map_err(|e| SeccompError::Message(format!("read seccomp bpf tempfile: {e}")))?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(bpf)
+}
+
+#[cfg(feature = "native")]
+fn apply_seccomp_inner(
+    seccomp: &LinuxSeccomp,
+    fail_unknown_syscall: bool,
+    listener: Option<SeccompListenerInfo<'_>>,
+) -> Result<(), SeccompError> {
+    let bpf = export_seccomp_bpf(seccomp, fail_unknown_syscall)?;
+    let listener_path = seccomp.listener_path.as_deref().filter(|p| !p.is_empty());
+    let listener = if listener_path.is_some() {
+        let info = listener.ok_or_else(|| {
+            SeccompError::Message(
+                "seccomp listenerPath set but no listener context provided".into(),
+            )
+        })?;
+        let meta = seccomp.listener_metadata.as_deref().unwrap_or("");
+        Some((info, meta))
+    } else {
+        None
+    };
+    load_seccomp_bpf(&bpf, seccomp.flags.as_deref(), listener)
+}
+
+/// OCI seccomp notify receiver JSON (version 0.2.0).
+#[cfg(feature = "native")]
+fn listener_payload(info: SeccompListenerInfo<'_>, metadata: &str) -> Vec<u8> {
+    // Keep this hand-built so we do not pull serde into the apply path; the
+    // C generator emits the same keys/order the tests assert on.
+    let mut s = String::new();
+    s.push_str("{\n");
+    s.push_str("\"ociVersion\": \"0.2.0\",\n");
+    s.push_str("\"fds\": [\n");
+    s.push_str("\"seccompFd\"\n");
+    s.push_str("],\n");
+    s.push_str(&format!("\"pid\": {},\n", info.pid));
+    if !metadata.is_empty() {
+        s.push_str(&format!("\"metadata\": {},\n", json_string(metadata)));
+    }
+    s.push_str("\"state\": {\n");
+    s.push_str("\"ociVersion\": \"0.2.0\",\n");
+    s.push_str(&format!("\"id\": {},\n", json_string(info.container_id)));
+    s.push_str("\"status\": \"creating\",\n");
+    s.push_str(&format!("\"pid\": {},\n", info.pid));
+    s.push_str(&format!("\"bundle\": {}\n", json_string(info.bundle)));
+    s.push_str("}\n");
+    s.push('}');
+    s.into_bytes()
+}
+
+#[cfg(feature = "native")]
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(feature = "native")]
+fn tempfile_bpf_path() -> Result<std::path::PathBuf, SeccompError> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("crun-seccomp-{nanos}.bpf"));
+    Ok(path)
+}
+
+/// Send the seccomp notify fd over an already-connected receiver socket.
 #[cfg(feature = "native")]
 fn send_listener_fd(
-    listener_path: &str,
+    receiver_fd: std::os::fd::RawFd,
     notify_fd: std::os::fd::RawFd,
-    metadata: &str,
+    payload: &[u8],
 ) -> Result<(), SeccompError> {
-    use std::os::unix::net::UnixStream;
-
-    let stream = UnixStream::connect(listener_path).map_err(|e| {
-        SeccompError::Message(format!("connect seccomp listener `{listener_path}`: {e}"))
-    })?;
-    libcrun_sys::send_fd_as(&stream, notify_fd, metadata.as_bytes())
+    libcrun_sys::send_fd_raw(receiver_fd, notify_fd, payload)
         .map_err(|e| SeccompError::Message(format!("sendmsg seccomp listener fd: {e}")))
 }
 
@@ -253,6 +483,7 @@ fn send_listener_fd(
 fn apply_seccomp_inner(
     _seccomp: &LinuxSeccomp,
     _fail_unknown_syscall: bool,
+    _listener: Option<SeccompListenerInfo<'_>>,
 ) -> Result<(), SeccompError> {
     Err(SeccompError::Message(
         "seccomp support not built (enable crun-seccomp feature `native`)".into(),
@@ -265,6 +496,6 @@ mod tests {
 
     #[test]
     fn none_is_ok() {
-        assert!(apply_seccomp(None, false).is_ok());
+        assert!(apply_seccomp(None, false, None).is_ok());
     }
 }

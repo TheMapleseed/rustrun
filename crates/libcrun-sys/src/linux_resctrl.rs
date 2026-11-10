@@ -3,7 +3,7 @@
 use rustix::io::Errno;
 
 const INTEL_RDT_MOUNT_POINT: &str = "/sys/fs/resctrl";
-const RDTGROUP_SUPER_MAGIC: i64 = 0x7655_821;
+const RDTGROUP_SUPER_MAGIC: i64 = 0x0765_5821;
 
 /// Return whether `/sys/fs/resctrl` is mounted as the resctrl filesystem.
 pub fn is_resctrl_mounted() -> Result<bool, Errno> {
@@ -20,6 +20,6 @@ pub fn is_resctrl_mounted() -> Result<bool, Errno> {
                 .unwrap_or(libc::ENOENT),
         ))
     } else {
-        Ok(sfs.f_type as i64 == RDTGROUP_SUPER_MAGIC)
+        Ok(sfs.f_type == RDTGROUP_SUPER_MAGIC)
     }
 }

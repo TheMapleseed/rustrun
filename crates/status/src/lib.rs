@@ -442,14 +442,14 @@ pub fn create_exec_fifo(state_dir: &Path) -> Result<(), StatusError> {
     ))]
     {
         use libcrun_sys::rustix::fs::{self, CWD, Mode};
-        return match fs::mkfifoat(CWD, &path, Mode::from_raw_mode(0o700)) {
+        match fs::mkfifoat(CWD, &path, Mode::from_raw_mode(0o700)) {
             Ok(()) => Ok(()),
             Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST => Ok(()),
             Err(e) => Err(StatusError::Message(format!(
                 "mkfifo `{}`: {e}",
                 path.display()
             ))),
-        };
+        }
     }
     // Apple / other: rustix has no mkfifoat; shell out to `mkfifo`.
     #[cfg(any(

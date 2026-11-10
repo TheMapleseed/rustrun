@@ -109,6 +109,7 @@ dependencies = [
  "crun-oci-spec",
  "crun-utils",
  "libcrun-sys",
+ "serde_json",
 ]
 
 [[package]]
