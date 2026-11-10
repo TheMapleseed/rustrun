@@ -1,0 +1,21 @@
+[package]
+name = "rust-criu"
+version = "0.6.1"
+edition = "2021"
+description = "Rust bindings for CRIU (patched for crun: network_lock/tcp_close/pre_dump/lsm/join_ns/config_file/feature_check)"
+repository = "https://github.com/checkpoint-restore/rust-criu"
+readme = "README.md"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+libc = "0.2"
+thiserror = "2"
+protobuf = "= 3.7.2"
+
+[build-dependencies]
+protobuf-codegen = "= 3.7.2"
+
+[lib]
+name = "rust_criu"
+path = "src/lib.rs"

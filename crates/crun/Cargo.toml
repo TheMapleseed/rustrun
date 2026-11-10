@@ -22,6 +22,7 @@ default = []
 seccomp = ["libcrun/seccomp"]
 systemd = ["libcrun/systemd"]
 criu = ["libcrun/criu"]
+wasm = ["libcrun/wasm"]
 
 [dependencies]
 libcrun = { path = "../libcrun" }

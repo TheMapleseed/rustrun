@@ -21,9 +21,11 @@ mod start;
 
 pub use annotations::{
     delegate_cgroup, find_annotation, force_cgroup_v1, force_cgroup_v1_dest, handler_name,
-    mount_context_type, seccomp_fail_unknown_syscall, systemd_subgroup,
+    mount_context_type, seccomp_fail_unknown_syscall, seccomp_plugins, seccomp_receiver,
+    systemd_subgroup,
 };
 pub use container_api::{Container, LoadError};
+pub use create::CreateResult;
 pub use crun_criu::{
     CgroupsMode, CheckpointRequest, CheckpointRestoreOptions, CriuError, NetworkLockMethod,
     RestoreRequest, parse_manage_cgroups_mode, parse_network_lock_method, parse_page_server,

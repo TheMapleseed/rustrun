@@ -14,8 +14,16 @@ workspace = true
 [features]
 default = []
 # Individual handlers (M4.4) register via these features later.
-wasm = []
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
 krun = []
 
 [dependencies]
+crun-oci-spec = { path = "../oci-spec" }
 libcrun-sys = { path = "../libcrun-sys" }
+# MSRV-aligned Wasmtime (C linked `libwasmtime.so` via dlopen).
+wasmtime = { version = "=34.0.2", optional = true, default-features = false, features = [
+    "cranelift",
+    "runtime",
+    "wat",
+] }
+wasmtime-wasi = { version = "=34.0.2", optional = true }

@@ -42,12 +42,16 @@ mod linux_sched;
 #[cfg(target_os = "linux")]
 mod linux_seccomp;
 #[cfg(target_os = "linux")]
+mod linux_seccomp_notify;
+#[cfg(target_os = "linux")]
 mod linux_term;
 
 #[cfg(target_os = "linux")]
 pub use linux_affinity::{reset_cpu_affinity_mask, set_cpu_affinity_bytes};
 #[cfg(target_os = "linux")]
-pub use linux_bpf::{BpfInsn, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device};
+pub use linux_bpf::{
+    BpfInsn, bpf_obj_pin, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device, has_bpf_fs,
+};
 #[cfg(target_os = "linux")]
 pub use linux_fdpass::{
     connect_unix_stream, recv_fd, recv_fd_as, recv_fd_payload, send_fd, send_fd_as, send_fd_raw,
@@ -106,7 +110,14 @@ pub use linux_sched::{
 pub use linux_seccomp::{
     SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_FILTER_FLAG_SPEC_ALLOW,
     SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV, SECCOMP_SET_MODE_FILTER,
-    seccomp_set_mode_filter,
+    SeccompNotifSizes, seccomp_get_notif_sizes, seccomp_notif_recv, seccomp_notif_reply_enotsup,
+    seccomp_notif_send, seccomp_set_mode_filter,
+};
+#[cfg(target_os = "linux")]
+pub use linux_seccomp_notify::{
+    NOTIFY_HANDLE_DELAYED_RESPONSE, NOTIFY_HANDLE_NOT_HANDLED, NOTIFY_HANDLE_SEND_RESPONSE,
+    NOTIFY_HANDLE_SEND_RESPONSE_AND_CONTINUE, SeccompNotifyContext, SeccompNotifyLoadConf,
+    last_dlerror,
 };
 #[cfg(target_os = "linux")]
 pub use linux_term::{dup_to_stdio, ioctl_tiocgptpeer, ioctl_tiocsctty, ioctl_tiocswinsz};

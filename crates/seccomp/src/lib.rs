@@ -2,9 +2,16 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod notify;
+
 use crun_oci_spec::LinuxSeccomp;
 
 use libcrun_sys as _;
+
+pub use notify::{
+    NotifyContext, NotifyHandleResult, NotifyLoadConf, handle_notify, handle_notify_default,
+    load_notify_plugins, parse_plugin_list, resolve_plugins_spec,
+};
 
 #[derive(Debug)]
 pub enum SeccompError {

@@ -21,6 +21,19 @@ pub struct PreparedCreate {
     pub container: Container,
 }
 
+/// Artifacts returned from a successful `create` (C create keeps these for wait).
+pub struct CreateResult {
+    /// Absolute container state directory (for notify socket / follow-up fds).
+    pub state_dir: PathBuf,
+    /// Pty master when a terminal was allocated without `--console-socket`.
+    pub terminal_master: Option<OwnedFd>,
+    /// Seccomp user-notify listener fd (plugins path); parent drives ioctl loop.
+    pub seccomp_notify: Option<OwnedFd>,
+    /// `:`-separated plugin list when using the plugins notify path (C
+    /// `seccomp_notify_plugins`); loaded at wait time.
+    pub seccomp_notify_plugins: Option<String>,
+}
+
 impl RuntimeContext {
     /// Load `bundle/config.json`, ensure id is free, create state dir + `exec.fifo`.
     pub fn prepare_create(&self, id: &str, bundle: &str) -> Result<PreparedCreate> {
@@ -73,13 +86,19 @@ impl RuntimeContext {
 
     /// OCI `create`.
     ///
-    /// When a terminal is allocated without `--console-socket`, returns the
-    /// pty master fd for the caller to hold / proxy (see [`Self::run`]).
-    pub fn create(&self, id: &str, bundle: &str) -> Result<Option<OwnedFd>> {
-        let prepared = self.prepare_create(id, bundle)?;
+    /// Returns terminal / seccomp-notify fds the caller must hold through wait
+    /// (see [`Self::run`]).
+    pub fn create(&self, id: &str, bundle: &str) -> Result<CreateResult> {
+        let mut prepared = self.prepare_create(id, bundle)?;
         validate_terminal_options(self, &prepared)?;
-        match create_linux(self, &prepared) {
-            Ok(master) => Ok(master),
+        let no_open_tree = self.apply_handler_before_create(&mut prepared.container)?;
+        // Persist config.json if a handler rewrote the OCI spec.
+        let _ = fs::write(
+            prepared.state_dir.join("config.json"),
+            prepared.container.config_json(),
+        );
+        match create_linux(self, &prepared, no_open_tree) {
+            Ok(result) => Ok(result),
             Err(e) => {
                 // C `container_delete_internal` with a live container pointer
                 // still runs poststop when status was never written (e.g.
@@ -116,25 +135,42 @@ impl RuntimeContext {
     }
 
     fn run_direct(&self, id: &str, bundle: &str) -> Result<i32> {
-        let notify_sock = bind_notify_socket(self.notify_socket.as_deref())?;
-        let terminal_master = self.create(id, bundle)?;
+        let created = self.create(id, bundle)?;
+        // C `get_notify_fd`: socket lives under state_dir/notify/notify (the
+        // directory is bind-mounted into the container at `$NOTIFY_SOCKET`).
+        let notify_sock = if self.notify_socket.is_some() {
+            let notify_path = created.state_dir.join("notify").join("notify");
+            bind_notify_socket_at(&notify_path)?
+        } else {
+            None
+        };
         self.start(id)?;
-        if let Some(ref sock) = notify_sock {
-            #[cfg(target_os = "linux")]
-            {
-                crun_linux::wait_ready(sock, std::time::Duration::from_secs(30))
-                    .map_err(|e| Error::Message(e.to_string()))?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = sock;
-            }
-        }
+        // C: with `--detach`, wait for READY=1 then return. Without detach the
+        // wait loop reaps the init (READY is optional / concurrent).
         if self.detach {
+            if let Some(ref sock) = notify_sock {
+                #[cfg(target_os = "linux")]
+                {
+                    crun_linux::wait_ready(sock, std::time::Duration::from_secs(30))
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = sock;
+                }
+            }
             return Ok(0);
         }
+        let _ = notify_sock;
         let status = self.store().read_status(id)?;
-        let code = wait_container_exit_maybe_tty(status.pid, terminal_master)?;
+        let notify_conf = notify_load_conf(self, id, bundle);
+        let code = wait_container_exit_maybe_tty(
+            status.pid,
+            created.terminal_master,
+            created.seccomp_notify,
+            created.seccomp_notify_plugins,
+            notify_conf,
+        )?;
         if !self.keep {
             let _ = self.delete(id, true);
         }
@@ -273,7 +309,11 @@ fn run_with_prefork(ctx: &RuntimeContext, id: &str, bundle: &str) -> Result<i32>
 }
 
 #[cfg(target_os = "linux")]
-fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Option<OwnedFd>> {
+fn create_linux(
+    ctx: &RuntimeContext,
+    prepared: &PreparedCreate,
+    no_open_tree: bool,
+) -> Result<CreateResult> {
     use std::os::fd::{AsFd, AsRawFd};
 
     use crun_linux::{
@@ -389,7 +429,22 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
     let force_no_cgroup = ctx.force_no_cgroup;
     let detached = ctx.detach;
     let preserve_fds = ctx.preserve_fds;
-    let notify_env = ctx.notify_socket.clone();
+    // C `do_notify_socket`: host dir is `state_dir/notify`; container sees
+    // `$NOTIFY_SOCKET/notify` after the bind mount of that dir.
+    let notify_host_dir = ctx.notify_socket.as_ref().map(|_| {
+        let d = state_dir_abs.join("notify");
+        d
+    });
+    if let Some(ref dir) = notify_host_dir {
+        fs::create_dir_all(dir).map_err(|e| {
+            Error::Message(format!("mkdir notify dir `{}`: {e}", dir.display()))
+        })?;
+    }
+    let notify_mount_dest = ctx.notify_socket.clone();
+    let notify_env = notify_mount_dest.as_ref().map(|p| {
+        let p = p.trim_end_matches('/');
+        format!("{p}/notify")
+    });
     let console_socket = ctx.console_socket.clone();
     let wants_tty = prepared
         .container
@@ -400,10 +455,11 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
         == Some(true);
     let use_console_pair = wants_tty && console_socket.is_none() && !detached;
     let console_pair = if use_console_pair {
+        // C `create_socket_pair`: AF_UNIX + SOCK_SEQPACKET (+ CLOEXEC here).
         Some(
             socketpair(
                 AddressFamily::UNIX,
-                SocketType::STREAM,
+                SocketType::SEQPACKET,
                 SocketFlags::CLOEXEC,
                 None,
             )
@@ -414,7 +470,9 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
     };
     // C `prepare_and_send_mounts`: parent open_tree host binds after uid maps,
     // then SCM_RIGHTS to the child (mapped root cannot traverse mode-000 dirs).
-    let mount_fd_pair = if need_userns {
+    // Handlers that set `supports_open_tree_namespace = false` skip this path
+    // (C `no_open_tree_namespace`).
+    let mount_fd_pair = if need_userns && !no_open_tree {
         Some(
             socketpair(
                 AddressFamily::UNIX,
@@ -524,10 +582,11 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
         })?;
     }
 
-    // C `get_seccomp_receiver_fd`: connect to listenerPath in the parent so
-    // the child can sendmsg after pivot/chroot (host socket path is gone).
-    let seccomp_receiver =
-        open_seccomp_receiver(seccomp_cfg.and_then(|s| s.listener_path.as_deref()))?;
+    // C `get_seccomp_receiver_fd` / `setup_seccomp` notify wiring.
+    let (seccomp_receiver, own_seccomp_receiver, plugins_for_wait) = open_seccomp_notify_fds(
+        prepared.container.spec.annotations.as_ref(),
+        seccomp_cfg.and_then(|s| s.listener_path.as_deref()),
+    )?;
 
     let (fork_result, joined_cgroup) =
         clone3_or_fork(cgroup_fd).map_err(|e| Error::Message(format!("clone3/fork: {e}")))?;
@@ -545,7 +604,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
             // after a failed prestart hook). Track the init pid separately —
             // `sync_init_pid` is unlinked before hooks run.
             let init_pid_slot = std::cell::Cell::new(Some(intermediate_pid));
-            let parent_result = (|| -> Result<Option<OwnedFd>> {
+            let parent_result = (|| -> Result<CreateResult> {
                 let parent_console = console_pair.map(|(a, b)| {
                     drop(b);
                     a
@@ -651,6 +710,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                         resources,
                         false,
                         subgroup,
+                        prepared.container.spec.annotations.as_ref(),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                     (st.path, st.scope)
@@ -773,7 +833,24 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                 );
                 let _ = fs::remove_file(&sync_ok);
                 let _ = fs::remove_file(&sync_maps);
-                Ok(terminal_master)
+
+                // C: receive NEW_LISTENER fd over the plugin socketpair.
+                let seccomp_notify = if let Some(own) = own_seccomp_receiver {
+                    match libcrun_sys::recv_fd(own.as_fd()) {
+                        Ok(fd) => Some(fd),
+                        Err(e) => {
+                            return Err(Error::Message(format!("receive seccomp notify fd: {e}")));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok(CreateResult {
+                    state_dir: state_dir_abs.clone(),
+                    terminal_master,
+                    seccomp_notify,
+                    seccomp_notify_plugins: plugins_for_wait,
+                })
             })();
             if parent_result.is_err() {
                 for raw in [init_pid_slot.get(), Some(intermediate_pid)]
@@ -841,6 +918,24 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                 // reachable for createContainer and startContainer.
                 let (hooks_out, hooks_err) =
                     crate::hooks::open_hooks_output(prepared.container.spec.annotations.as_ref())?;
+
+                // Re-configure in the child (do not carry HandlerInstance across fork).
+                let custom_handler = {
+                    let args = prepared
+                        .container
+                        .spec
+                        .process
+                        .as_ref()
+                        .and_then(|p| p.args.as_deref());
+                    ctx.configure_handler(prepared.container.spec.annotations.as_ref(), args)?
+                };
+                let notify_handler = |phase: crate::ConfigurePhase, root: &Path| -> Result<()> {
+                    if let Some(ref h) = custom_handler {
+                        h.configure(phase, &root.to_string_lossy())
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                    Ok(())
+                };
 
                 // When delaying the pidns *join*, skip pid in the early setns
                 // pass and apply it after pivot via a kept fd. When creating a
@@ -957,6 +1052,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                 flags &= !clone_flags::NEWNS;
                 // NEWPID only takes effect for children — unshare now, fork later.
                 let unshared_pidns = flags & clone_flags::NEWPID != 0;
+                notify_handler(crate::ConfigurePhase::BeforeUserns, &rootfs_path)?;
                 if need_userns {
                     unshare_namespaces(clone_flags::NEWUSER)
                         .map_err(|e| Error::Message(e.to_string()))?;
@@ -1119,6 +1215,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                     }
                 };
                 if has_mnt {
+                    notify_handler(crate::ConfigurePhase::BeforeMounts, &rootfs_path)?;
                     // C `setup_mount_namespace`: unshare NEWNS (or host_mntns
                     // slave+bind), then bind-mount the rootfs onto itself.
                     let root = rootfs_path.to_string_lossy().into_owned();
@@ -1234,6 +1331,38 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                         linux.and_then(|l| l.readonly_paths.as_deref()),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
+                    // C `do_finalize_notify_socket`: bind-mount state_dir/notify
+                    // onto rootfs/$NOTIFY_SOCKET before pivot.
+                    if let (Some(ref host), Some(ref dest)) =
+                        (notify_host_dir.as_ref(), notify_mount_dest.as_ref())
+                    {
+                        let rel = dest.trim_start_matches('/');
+                        let target = rootfs_path.join(rel);
+                        fs::create_dir_all(&target).map_err(|e| {
+                            Error::Message(format!(
+                                "mkdir notify mount `{}`: {e}",
+                                target.display()
+                            ))
+                        })?;
+                        let host_s = host.to_string_lossy();
+                        let target_s = target.to_string_lossy();
+                        let bind = crun_linux::ParsedMountOptions {
+                            flags: crun_linux::ms::BIND | crun_linux::ms::REC,
+                            ..crun_linux::ParsedMountOptions::default()
+                        };
+                        crun_linux::mount_bind(host_s.as_ref(), target_s.as_ref(), &bind)
+                            .map_err(|e| Error::Message(format!("bind notify socket dir: {e}")))?;
+                        let priv_opts = crun_linux::ParsedMountOptions {
+                            flags: crun_linux::ms::REC | crun_linux::ms::PRIVATE,
+                            ..crun_linux::ParsedMountOptions::default()
+                        };
+                        let _ = crun_linux::mount_bind(
+                            target_s.as_ref(),
+                            target_s.as_ref(),
+                            &priv_opts,
+                        );
+                    }
+                    notify_handler(crate::ConfigurePhase::Mounts, &rootfs_path)?;
                     // C queues a readonly remount of the rootfs path. On
                     // host_mntns apply it here (ignore EPERM: nosuid/nodev
                     // parents can lock mount_setattr, C falls back later).
@@ -1290,6 +1419,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                     };
                     do_pivot_root_with_mode(&rootfs_path, mode)
                         .map_err(|e| Error::Message(e.to_string()))?;
+                    notify_handler(crate::ConfigurePhase::AfterMounts, Path::new("/"))?;
                 } else {
                     // No mount ns: chroot only — never umount host `/proc`.
                     if let Some(cwd) = prepared
@@ -1329,6 +1459,7 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                     }
                     do_pivot_root_with_mode(&rootfs_path, PivotMode::Chroot)
                         .map_err(|e| Error::Message(e.to_string()))?;
+                    notify_handler(crate::ConfigurePhase::AfterMounts, Path::new("/"))?;
                 }
 
                 // Delay NEWCGROUP until after start: the parent must be able to
@@ -1598,15 +1729,35 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
                 if let Some(sock) = child_console {
                     std::mem::forget(sock);
                 }
-                crun_linux::close_preserved_fds(preserve_fds, false)
-                    .map_err(|e| Error::Message(e.to_string()))?;
-                crun_linux::close_preserved_fds(preserve_fds, true)
-                    .map_err(|e| Error::Message(e.to_string()))?;
-                exec_process_with_annotations(
-                    &process,
-                    prepared.container.spec.annotations.as_ref(),
-                )
-                .map_err(|e| Error::Message(e.to_string()))
+                if let Some(ref handler) = custom_handler {
+                    let closed = handler
+                        .close_fds(preserve_fds)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                    if !closed {
+                        crun_linux::close_preserved_fds(preserve_fds, false)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        crun_linux::close_preserved_fds(preserve_fds, true)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                    let args = process.args.clone().unwrap_or_default();
+                    let pathname = args.first().cloned().unwrap_or_default();
+                    handler.run(&pathname, &args).map_err(|e| {
+                        Error::Message(format!(
+                            "exec container process failed with handler as `{}`: {e}",
+                            handler.name()
+                        ))
+                    })
+                } else {
+                    crun_linux::close_preserved_fds(preserve_fds, false)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                    crun_linux::close_preserved_fds(preserve_fds, true)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                    exec_process_with_annotations(
+                        &process,
+                        prepared.container.spec.annotations.as_ref(),
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))
+                }
             })();
             if let Err(e) = child_result {
                 eprintln!("crun-rs create child: {e}");
@@ -1618,7 +1769,11 @@ fn create_linux(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<Optio
 }
 
 #[cfg(not(target_os = "linux"))]
-fn create_linux(_ctx: &RuntimeContext, _prepared: &PreparedCreate) -> Result<Option<OwnedFd>> {
+fn create_linux(
+    _ctx: &RuntimeContext,
+    _prepared: &PreparedCreate,
+    _no_open_tree: bool,
+) -> Result<CreateResult> {
     Err(Error::Message(
         "create: linux namespace/mount/cgroup setup requires a Linux host".into(),
     ))
@@ -1640,9 +1795,49 @@ fn humantime_now() -> String {
 /// signalfd loop in `libcrun_container_run_internal`).
 #[cfg(target_os = "linux")]
 fn wait_container_exit(pid: i64) -> Result<i32> {
+    wait_container_exit_with_notify(pid, None, None, crun_seccomp::NotifyLoadConf::default())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_seccomp_notify_thread(
+    seccomp_notify: Option<OwnedFd>,
+    plugins: Option<String>,
+    conf: crun_seccomp::NotifyLoadConf,
+) -> Option<std::thread::JoinHandle<()>> {
+    use std::os::fd::AsRawFd;
+
+    seccomp_notify.map(|fd| {
+        std::thread::spawn(move || {
+            let raw = fd.as_raw_fd();
+            let _keep = fd;
+            let mut ctx = match plugins.as_deref() {
+                Some(spec) if !spec.is_empty() => match crun_seccomp::load_notify_plugins(spec, &conf)
+                {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("crun-rs: load seccomp notify plugins: {e}");
+                        return;
+                    }
+                },
+                _ => None,
+            };
+            while crun_seccomp::handle_notify(ctx.as_mut(), raw).is_ok() {}
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn wait_container_exit_with_notify(
+    pid: i64,
+    seccomp_notify: Option<OwnedFd>,
+    plugins: Option<String>,
+    conf: crun_seccomp::NotifyLoadConf,
+) -> Result<i32> {
     use std::os::fd::AsFd;
 
     use libcrun_sys::rustix::process::{Pid, WaitId, WaitIdOptions, WaitOptions, waitid, waitpid};
+
+    let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
 
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
@@ -1709,10 +1904,22 @@ fn wait_container_exit(_pid: i64) -> Result<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_container_exit_maybe_tty(pid: i64, master: Option<OwnedFd>) -> Result<i32> {
+fn wait_container_exit_maybe_tty(
+    pid: i64,
+    master: Option<OwnedFd>,
+    seccomp_notify: Option<OwnedFd>,
+    plugins: Option<String>,
+    conf: crun_seccomp::NotifyLoadConf,
+) -> Result<i32> {
     use libcrun_sys::rustix::process::Pid;
+    let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
     let Some(master) = master else {
-        return wait_container_exit(pid);
+        return wait_container_exit_with_notify(
+            pid,
+            None,
+            None,
+            crun_seccomp::NotifyLoadConf::default(),
+        );
     };
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
@@ -1721,36 +1928,104 @@ fn wait_container_exit_maybe_tty(pid: i64, master: Option<OwnedFd>) -> Result<i3
 }
 
 #[cfg(not(target_os = "linux"))]
-fn wait_container_exit_maybe_tty(pid: i64, _master: Option<OwnedFd>) -> Result<i32> {
+fn wait_container_exit_maybe_tty(
+    pid: i64,
+    _master: Option<OwnedFd>,
+    _seccomp_notify: Option<OwnedFd>,
+    _plugins: Option<String>,
+    _conf: crun_seccomp::NotifyLoadConf,
+) -> Result<i32> {
     wait_container_exit(pid)
 }
 
-/// Connect to OCI `linux.seccomp.listenerPath` before clone (C `get_seccomp_receiver_fd`).
+fn notify_load_conf(ctx: &RuntimeContext, id: &str, bundle: &str) -> crun_seccomp::NotifyLoadConf {
+    let state_dir = ctx.store().state_dir(id).ok();
+    let oci_config_path = state_dir
+        .as_ref()
+        .map(|d| d.join("config.json").to_string_lossy().into_owned());
+    let bundle_path = if bundle.is_empty() {
+        ctx.bundle.clone()
+    } else {
+        Some(bundle.to_string())
+    };
+    crun_seccomp::NotifyLoadConf {
+        runtime_root_path: state_dir.map(|d| d.to_string_lossy().into_owned()),
+        name: Some(id.to_string()),
+        bundle_path,
+        oci_config_path,
+    }
+}
+
+/// Resolve seccomp notify fds (C `get_seccomp_receiver_fd` + plugins conflict check).
+///
+/// Returns `(receiver_fd_for_child, own_receiver_fd_for_parent, plugins_spec)`.
 #[cfg(target_os = "linux")]
-fn open_seccomp_receiver(listener_path: Option<&str>) -> Result<Option<OwnedFd>> {
-    let Some(path) = listener_path.filter(|p| !p.is_empty()) else {
-        return Ok(None);
+fn open_seccomp_notify_fds(
+    annotations: Option<&std::collections::HashMap<String, Option<String>>>,
+    listener_path: Option<&str>,
+) -> Result<(Option<OwnedFd>, Option<OwnedFd>, Option<String>)> {
+    use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+    let plugins_ann = crate::annotations::seccomp_plugins(annotations);
+    let env_plugins = std::env::var("RUN_OCI_SECCOMP_PLUGINS").ok();
+    let plugins_spec = crun_seccomp::resolve_plugins_spec(plugins_ann, env_plugins.as_deref());
+
+    let receiver_path = listener_path
+        .filter(|p| !p.is_empty())
+        .or_else(|| crate::annotations::seccomp_receiver(annotations))
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("RUN_OCI_SECCOMP_RECEIVER")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+
+    if plugins_spec.is_some() && receiver_path.is_some() {
+        return Err(Error::Message(
+            "seccomp plugins and seccomp receivers cannot be declared at the same time".into(),
+        ));
+    }
+
+    if let Some(ref plugins) = plugins_spec {
+        // Validate the list early (C refuses relative-with-slash at load);
+        // `dlopen` happens at wait time with the full conf (C wait_for_process).
+        let _ = crun_seccomp::parse_plugin_list(plugins).map_err(|e| Error::Message(e.to_string()))?;
+        let (a, b) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(|e| Error::Message(format!("create seccomp plugin socket pair: {e}")))?;
+        return Ok((Some(a), Some(b), Some(plugins.clone())));
+    }
+
+    let Some(path) = receiver_path else {
+        return Ok((None, None, None));
     };
     if !path.starts_with('/') {
         return Err(Error::Message(format!(
             "the seccomp receiver `{path}` is not an absolute path"
         )));
     }
-    let fd = libcrun_sys::connect_unix_stream(path)
+    let fd = libcrun_sys::connect_unix_stream(&path)
         .map_err(|e| Error::Message(format!("open seccomp receiver `{path}`: {e}")))?;
-    Ok(Some(fd))
+    Ok((Some(fd), None, None))
 }
 
-fn bind_notify_socket(path: Option<&str>) -> Result<Option<std::os::unix::net::UnixDatagram>> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
+fn bind_notify_socket_at(path: &Path) -> Result<Option<std::os::unix::net::UnixDatagram>> {
     let _ = fs::remove_file(path);
-    if let Some(parent) = std::path::Path::new(path).parent() {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let sock = std::os::unix::net::UnixDatagram::bind(path)
-        .map_err(|e| Error::Message(format!("bind notify socket `{path}`: {e}")))?;
+    let sock = std::os::unix::net::UnixDatagram::bind(path).map_err(|e| {
+        Error::Message(format!("bind notify socket `{}`: {e}", path.display()))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o777));
+    }
     Ok(Some(sock))
 }
 

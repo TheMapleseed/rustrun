@@ -40,11 +40,29 @@ impl RuntimeContext {
         let rootfs = absolute_rootfs(&status.bundle, &status.rootfs);
         let freezer = freezer_cgroup_path(&status.cgroup_path);
 
+        // Load OCI config for dump-side external mounts / namespace keys (C).
+        let bundle = PathBuf::from(&status.bundle);
+        let config_path = bundle.join("config.json");
+        let container = Container::from_file(&config_path).ok();
+        let (external_mounts, externals, config_file) = if let Some(ref c) = container {
+            let mut mounts = collect_dump_external_mounts(c, &rootfs);
+            let store = self.store();
+            append_masked_path_mounts_for_dump(c, &store, &mut mounts)?;
+            let externals = collect_dump_externals(c)?;
+            let config_file = resolve_criu_config_file(c);
+            (mounts, externals, config_file)
+        } else {
+            (Vec::new(), Vec::new(), resolve_criu_config_file_default())
+        };
+
         let req = CheckpointRequest {
             pid: status.pid as i32,
             rootfs,
             freezer_cgroup: freezer,
             external_descriptors: status.external_descriptors.clone(),
+            external_mounts,
+            externals,
+            config_file,
             opts: opts.clone(),
         };
         crun_criu::checkpoint(&req)?;
@@ -139,6 +157,8 @@ impl RuntimeContext {
         append_masked_path_mounts(&container, &store, &mut external_mounts)?;
         let prepare_mounts = collect_prepare_mounts(&container, &bundle);
         let inherit_fds = collect_namespace_inherit_fds(&container)?;
+        let join_ns = collect_join_ns(&container)?;
+        let config_file = resolve_criu_config_file(&container);
 
         let detach = opts.detach || self.detach;
 
@@ -151,6 +171,8 @@ impl RuntimeContext {
                 freezer_cgroup: None,
                 external_mounts,
                 inherit_fds,
+                join_ns,
+                config_file,
                 prepare_mounts,
                 opts: opts.clone(),
             };
@@ -170,8 +192,11 @@ impl RuntimeContext {
                 cgroups_path,
                 resources,
                 subgroup,
+                container.spec.annotations.as_ref(),
                 external_mounts,
                 inherit_fds,
+                join_ns,
+                config_file,
                 prepare_mounts,
                 &opts,
             )?
@@ -191,6 +216,8 @@ impl RuntimeContext {
                 freezer_cgroup: freezer,
                 external_mounts,
                 inherit_fds,
+                join_ns,
+                config_file,
                 prepare_mounts,
                 opts: opts.clone(),
             };
@@ -274,8 +301,11 @@ fn restore_with_systemd_proxy(
     cgroups_path: Option<&str>,
     resources: Option<&crun_oci_spec::LinuxResources>,
     subgroup: Option<&str>,
+    annotations: Option<&std::collections::HashMap<String, Option<String>>>,
     external_mounts: Vec<(String, String)>,
     inherit_fds: Vec<(i32, String)>,
+    join_ns: Vec<(String, String)>,
+    config_file: Option<String>,
     prepare_mounts: Vec<RestoreMount>,
     opts: &CheckpointRestoreOptions,
 ) -> Result<(String, String, i32)> {
@@ -301,8 +331,16 @@ fn restore_with_systemd_proxy(
     };
     let write_keep_alive = w;
 
-    let st = crun_cgroup::enter_systemd(id, cgroups_path, proxy_pid, resources, false, subgroup)
-        .map_err(|e| Error::Message(e.to_string()))?;
+    let st = crun_cgroup::enter_systemd(
+        id,
+        cgroups_path,
+        proxy_pid,
+        resources,
+        false,
+        subgroup,
+        annotations,
+    )
+    .map_err(|e| Error::Message(e.to_string()))?;
 
     let target_cgroup = st.path.clone();
     let scope = st.scope.clone();
@@ -321,6 +359,8 @@ fn restore_with_systemd_proxy(
         freezer_cgroup: freezer,
         external_mounts,
         inherit_fds,
+        join_ns,
+        config_file,
         prepare_mounts,
         opts: opts.clone(),
     };
@@ -352,8 +392,11 @@ fn restore_with_systemd_proxy(
     _cgroups_path: Option<&str>,
     _resources: Option<&crun_oci_spec::LinuxResources>,
     _subgroup: Option<&str>,
+    _annotations: Option<&std::collections::HashMap<String, Option<String>>>,
     _external_mounts: Vec<(String, String)>,
     _inherit_fds: Vec<(i32, String)>,
+    _join_ns: Vec<(String, String)>,
+    _config_file: Option<String>,
     _prepare_mounts: Vec<RestoreMount>,
     _opts: &CheckpointRestoreOptions,
 ) -> Result<(String, String, i32)> {
@@ -442,6 +485,123 @@ fn collect_prepare_mounts(container: &Container, bundle: &Path) -> Vec<RestoreMo
         });
     }
     out
+}
+
+/// Dump-side external bind mounts (C `criu_add_ext_mount(dest, dest)`).
+fn collect_dump_external_mounts(container: &Container, rootfs: &Path) -> Vec<(String, String)> {
+    let Some(mounts) = container.spec.mounts.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let rootfs_s = rootfs.to_string_lossy();
+    for m in mounts {
+        let (is_bind, _, nofollow) = is_bind_mount(m.options.as_deref());
+        if !is_bind {
+            continue;
+        }
+        if nofollow {
+            // C errors on src-nofollow for CRIU; skip here and let dump proceed
+            // without that mount marked external (same as omitting it).
+            continue;
+        }
+        let Some(dest) = m.destination.as_deref() else {
+            continue;
+        };
+        let resolved = match crun_utils::chroot_realpath(rootfs_s.as_ref(), dest) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let dest_in_root = resolved
+            .strip_prefix(rootfs)
+            .map(|p| {
+                let s = p.to_string_lossy();
+                if s.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{}", s.trim_start_matches('/'))
+                }
+            })
+            .unwrap_or_else(|_| dest.to_string());
+        out.push((dest_in_root.clone(), dest_in_root));
+    }
+    out
+}
+
+/// Dump-side maskedPaths externals (C `register_masked_paths_mounts(..., false)`).
+fn append_masked_path_mounts_for_dump(
+    container: &Container,
+    store: &crun_status::StatusStore,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let Some(masked) = container
+        .spec
+        .linux
+        .as_ref()
+        .and_then(|l| l.masked_paths.as_ref())
+    else {
+        return Ok(());
+    };
+    let mut empty_dir: Option<String> = None;
+    for path in masked {
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            if empty_dir.is_none() {
+                let dir = store.run_dir.join(".empty-directory");
+                fs::create_dir_all(&dir).map_err(|e| {
+                    Error::Message(format!(
+                        "create shared empty directory `{}`: {e}",
+                        dir.display()
+                    ))
+                })?;
+                let s = dir.to_string_lossy().into_owned();
+                out.push((s.clone(), s.clone()));
+                empty_dir = Some(s);
+            }
+            if let Some(ref empty) = empty_dir {
+                out.push((path.clone(), empty.clone()));
+            }
+        } else if meta.is_file() {
+            // Dump: bind the path to itself (restore uses /dev/null).
+            out.push((path.clone(), path.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Dump-side external namespaces when OCI gives a join path (C net/pid external).
+fn collect_dump_externals(container: &Container) -> Result<Vec<String>> {
+    let Some(linux) = container.spec.linux.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let Some(namespaces) = linux.namespaces.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for ns in namespaces {
+        let Some(path) = ns.path.as_deref().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let (prefix, key) = match ns.r#type.as_deref() {
+            Some("network") => ("net", "extRootNetNS"),
+            Some("pid") => ("pid", "extRootPidNS"),
+            _ => continue,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(path)
+                .map_err(|e| Error::Message(format!("unable to stat(): `{path}`: {e}")))?;
+            out.push(format!("{prefix}[{}]:{key}", meta.ino()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, prefix, key);
+        }
+    }
+    Ok(out)
 }
 
 fn collect_external_mounts(container: &Container, bundle: &Path) -> Vec<(String, String)> {
@@ -550,6 +710,57 @@ fn collect_namespace_inherit_fds(container: &Container) -> Result<Vec<(i32, Stri
     Ok(out)
 }
 
+/// Shared time/ipc/uts namespaces via CRIU `join_ns` (C `criu_join_ns_add`).
+fn collect_join_ns(container: &Container) -> Result<Vec<(String, String)>> {
+    let Some(linux) = container.spec.linux.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let Some(namespaces) = linux.namespaces.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for ns in namespaces {
+        let Some(path) = ns.path.as_deref().filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let name = match ns.r#type.as_deref() {
+            Some("time") => "time",
+            Some("ipc") => "ipc",
+            Some("uts") => "uts",
+            _ => continue,
+        };
+        out.push((name.to_string(), path.to_string()));
+    }
+    Ok(out)
+}
+
+const CRIU_RUNC_CONFIG_FILE: &str = "/etc/criu/runc.conf";
+const CRIU_CRUN_CONFIG_FILE: &str = "/etc/criu/crun.conf";
+
+/// Resolve CRIU RPC config path (C `handle_criu_config_file`).
+fn resolve_criu_config_file(container: &Container) -> Option<String> {
+    if let Some(path) = container
+        .spec
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("org.criu.config"))
+        .and_then(|v| v.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(path.to_string());
+    }
+    resolve_criu_config_file_default()
+}
+
+fn resolve_criu_config_file_default() -> Option<String> {
+    if Path::new(CRIU_CRUN_CONFIG_FILE).is_file() {
+        Some(CRIU_CRUN_CONFIG_FILE.to_string())
+    } else {
+        // C always sets runc.conf when the set_config_file API exists.
+        Some(CRIU_RUNC_CONFIG_FILE.to_string())
+    }
+}
+
 fn freezer_cgroup_path(cgroup_path: &str) -> Option<String> {
     if cgroup_path.is_empty() {
         return None;
@@ -604,7 +815,7 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
             Ok(Some((_pid, status))) => {
                 libcrun_sys::clear_signal_forwarder();
                 if let Some(code) = status.exit_status() {
-                    return Ok(i32::from(code));
+                    return Ok(code);
                 }
                 if let Some(sig) = status.terminating_signal() {
                     return Ok(128 + sig);

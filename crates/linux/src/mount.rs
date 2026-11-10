@@ -363,11 +363,12 @@ pub fn prepare_userns_bind_mount_fds(
             && !path_under_rootfs(rootfs, source)
         {
             let recursive = recursive || opts.flags & ms::REC != 0;
-            let mut propagation = prop;
-            if opts.propagation & (ms::SHARED | ms::SLAVE | ms::UNBINDABLE) != 0 {
-                propagation = 0;
-            }
-            get_bind_mount(None, source, recursive, false, nofollow, propagation).ok()
+            // C `prepare_and_send_mount_mounts`: always stamp rootfs_propagation
+            // (or PRIVATE) onto the open_tree clone. Do not clear it when the
+            // mount also requests slave/shared — that is applied after move;
+            // clearing here leaves a private clone that cannot become a slave
+            // of the source peer group (`master:` missing in mountinfo).
+            get_bind_mount(None, source, recursive, false, nofollow, prop).ok()
         } else {
             None
         };

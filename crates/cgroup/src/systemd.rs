@@ -2,9 +2,11 @@
 //!
 //! Enabled with the `systemd` feature (zbus). Without it, callers get a clear error.
 
+use std::collections::HashMap;
+
 use crate::mode::CgroupError;
 #[cfg(feature = "systemd")]
-use crate::resources::update_cgroup_resources;
+use crate::resources::{convert_shares_to_weight, update_cgroup_resources};
 use crun_oci_spec::LinuxResources;
 
 /// Resolve systemd scope and slice names from OCI `cgroupsPath` / id.
@@ -48,10 +50,15 @@ pub struct SystemdCgroupStatus {
     pub scope: String,
 }
 
+const SYSTEMD_PROPERTY_PREFIX: &str = "org.systemd.property.";
+
 /// Move `pid` into a transient systemd scope (feature `systemd`).
 ///
 /// When `subgroup` is set (`run.oci.systemd.subgroup`), creates that directory
 /// under the scope and moves `pid` into it.
+///
+/// Resource limits are passed as systemd properties on create (C `append_resources`);
+/// cgroupfs files are still updated afterwards for fields systemd may not map.
 #[cfg(feature = "systemd")]
 pub fn enter_systemd(
     id: &str,
@@ -60,9 +67,10 @@ pub fn enter_systemd(
     resources: Option<&LinuxResources>,
     user: bool,
     subgroup: Option<&str>,
+    annotations: Option<&HashMap<String, Option<String>>>,
 ) -> Result<SystemdCgroupStatus, CgroupError> {
     use zbus::blocking::Connection;
-    use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     let (scope, slice) = scope_and_slice(id, cgroups_path, user);
     let conn = if user {
@@ -85,8 +93,9 @@ pub fn enter_systemd(
             .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
     }
 
-    let props: Vec<(String, OwnedValue)> = vec![
+    let mut owned_props: Vec<(String, OwnedValue)> = vec![
         ("Slice".into(), ov(slice.as_str())?),
+        ("Description".into(), ov("libcrun container")?),
         ("DefaultDependencies".into(), ov(false)?),
         ("Delegate".into(), ov(true)?),
         ("CPUAccounting".into(), ov(true)?),
@@ -95,17 +104,27 @@ pub fn enter_systemd(
         ("TasksAccounting".into(), ov(true)?),
         ("PIDs".into(), ov(vec![pid as u32])?),
     ];
-    // Convert for the call: a(sv)
-    let props_sv: Vec<(&str, Value<'_>)> = props
-        .iter()
-        .map(|(k, v)| (k.as_str(), Value::from(v)))
-        .collect();
-    let aux: &[(&str, &[(&str, Value<'_>)])] = &[];
 
-    let _job: ObjectPath<'_> = proxy
+    append_resource_props(&mut owned_props, resources)?;
+    let devices_via_bpf = append_device_props(&mut owned_props, &scope, resources)?;
+    append_annotation_props(&mut owned_props, annotations)?;
+
+    // Keep OwnedValues alive for the duration of the call.
+    let props: Vec<(&str, Value<'_>)> = owned_props
+        .iter()
+        .map(|(k, v)| {
+            let value = Value::try_from(v).map_err(|e| {
+                CgroupError::Message(format!("systemd property clone: {e}"))
+            })?;
+            Ok((k.as_str(), value))
+        })
+        .collect::<Result<Vec<_>, CgroupError>>()?;
+    let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
+
+    let _job: OwnedObjectPath = proxy
         .call(
             "StartTransientUnit",
-            &(scope.as_str(), "fail", props_sv, aux),
+            &(scope.as_str(), "fail", props, aux),
         )
         .map_err(|e| CgroupError::Message(format!("StartTransientUnit `{scope}`: {e}")))?;
 
@@ -119,9 +138,589 @@ pub fn enter_systemd(
         path = sub_path;
     }
     if let Some(res) = resources {
-        let _ = update_cgroup_resources(&path, res);
+        // When systemd attached the device filter via BPFProgram, skip
+        // re-applying devices through cgroupfs (C `bpf_dev_set`).
+        if devices_via_bpf {
+            let mut res_no_dev = res.clone();
+            res_no_dev.devices = None;
+            let _ = update_cgroup_resources(&path, &res_no_dev);
+        } else {
+            let _ = update_cgroup_resources(&path, res);
+        }
     }
     Ok(SystemdCgroupStatus { path, scope })
+}
+
+/// Append `BPFProgram` or `DeviceAllow` properties (C `add_bpf_program` / `append_devices`).
+///
+/// Returns `true` when devices were set via `BPFProgram` (caller should not
+/// re-apply the device eBPF filter on the cgroup path).
+#[cfg(all(feature = "systemd", target_os = "linux"))]
+fn append_device_props(
+    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    scope: &str,
+    resources: Option<&LinuxResources>,
+) -> Result<bool, CgroupError> {
+    use zbus::zvariant::{OwnedValue, Value};
+
+    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
+        OwnedValue::try_from(v.into())
+            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+    }
+
+    let Some(res) = resources else {
+        return Ok(false);
+    };
+    let device_rules: &[crun_oci_spec::LinuxDeviceCgroup] =
+        res.devices.as_deref().unwrap_or(&[]);
+
+    // Prefer BPFProgram when possible (C `add_bpf_program`).
+    if can_use_bpf_program()
+        && let Ok(pin_path) =
+            crate::devices_ebpf::pin_devices_program_for_systemd(scope, device_rules)
+    {
+        let path_s = pin_path.to_string_lossy().into_owned();
+        let entries: Vec<(String, String)> = vec![("device".into(), path_s)];
+        props.push(("BPFProgram".into(), ov(entries)?));
+        return Ok(true);
+    }
+
+    append_device_allow_props(device_rules, props)?;
+    Ok(false)
+}
+
+#[cfg(all(feature = "systemd", not(target_os = "linux")))]
+fn append_device_props(
+    _props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    _scope: &str,
+    _resources: Option<&LinuxResources>,
+) -> Result<bool, CgroupError> {
+    Ok(false)
+}
+
+#[cfg(all(feature = "systemd", target_os = "linux"))]
+fn can_use_bpf_program() -> bool {
+    if !crate::devices_ebpf::has_bpf_fs() {
+        return false;
+    }
+    if libcrun_sys::rustix::process::getuid().as_raw() != 0 {
+        return false;
+    }
+    if let Ok(map) = std::fs::read_to_string("/proc/self/uid_map") {
+        let parts: Vec<&str> = map.split_whitespace().collect();
+        if parts.is_empty() {
+            return false;
+        }
+        if parts.len() >= 2 && parts[1] != "0" {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(all(feature = "systemd", target_os = "linux"))]
+fn append_device_allow_props(
+    devices: &[crun_oci_spec::LinuxDeviceCgroup],
+    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+) -> Result<(), CgroupError> {
+    use zbus::zvariant::{OwnedValue, Value};
+
+    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
+        OwnedValue::try_from(v.into())
+            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+    }
+
+    if device_list_allows_all(devices) {
+        props.push(("DevicePolicy".into(), ov("auto")?));
+        let empty: Vec<(String, String)> = Vec::new();
+        props.push(("DeviceAllow".into(), ov(empty)?));
+        return Ok(());
+    }
+
+    props.push(("DevicePolicy".into(), ov("strict")?));
+
+    // Each DeviceAllow is its own (sv) with a(ss) of one pair (C append_device_allow).
+    for (name, access) in crate::devices_ebpf::default_device_allows() {
+        let entry: Vec<(String, String)> = vec![(name, access)];
+        props.push(("DeviceAllow".into(), ov(entry)?));
+    }
+
+    let start = first_non_default_device_rule(devices);
+    for d in &devices[start..] {
+        if d.allow == Some(false) {
+            return Err(CgroupError::Message(
+                "systemd does not support deny rules for devices".into(),
+            ));
+        }
+        let type_ch = d
+            .r#type
+            .as_deref()
+            .and_then(|s| s.chars().next())
+            .unwrap_or('a');
+        let major = d.major.map(|m| m as i32).unwrap_or(-1);
+        let minor = d.minor.map(|m| m as i32).unwrap_or(-1);
+        let access = d.access.clone().unwrap_or_default();
+        if type_ch == 'a' {
+            for t in ['c', 'b'] {
+                if let Some(name) = crate::devices_ebpf::device_allow_name(t, major, minor) {
+                    let entry: Vec<(String, String)> = vec![(name, access.clone())];
+                    props.push(("DeviceAllow".into(), ov(entry)?));
+                }
+            }
+        } else if let Some(name) = crate::devices_ebpf::device_allow_name(type_ch, major, minor) {
+            let entry: Vec<(String, String)> = vec![(name, access)];
+            props.push(("DeviceAllow".into(), ov(entry)?));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "systemd", target_os = "linux"))]
+fn device_list_allows_all(devices: &[crun_oci_spec::LinuxDeviceCgroup]) -> bool {
+    devices.iter().any(|d| {
+        d.allow == Some(true)
+            && (d.r#type.as_deref().is_none() || d.r#type.as_deref() == Some("a"))
+            && d.major.unwrap_or(-1) < 0
+            && d.minor.unwrap_or(-1) < 0
+            && d.access
+                .as_deref()
+                .map(|a| {
+                    let mut r = false;
+                    let mut w = false;
+                    let mut m = false;
+                    for c in a.chars() {
+                        match c {
+                            'r' => r = true,
+                            'w' => w = true,
+                            'm' => m = true,
+                            _ => {}
+                        }
+                    }
+                    r && w && m
+                })
+                .unwrap_or(true)
+    })
+}
+
+/// Skip leading rules that only restate default allows (C `find_first_rule_no_default`).
+#[cfg(all(feature = "systemd", target_os = "linux"))]
+fn first_non_default_device_rule(devices: &[crun_oci_spec::LinuxDeviceCgroup]) -> usize {
+    let defaults = crate::devices_ebpf::default_device_allows();
+    let mut i = 0;
+    while i < devices.len() {
+        let d = &devices[i];
+        if d.allow != Some(true) {
+            break;
+        }
+        let type_ch = d
+            .r#type
+            .as_deref()
+            .and_then(|s| s.chars().next())
+            .unwrap_or('a');
+        let major = d.major.map(|m| m as i32).unwrap_or(-1);
+        let minor = d.minor.map(|m| m as i32).unwrap_or(-1);
+        let access = d.access.as_deref().unwrap_or("rwm");
+        let Some(name) = crate::devices_ebpf::device_allow_name(
+            if type_ch == 'a' { 'c' } else { type_ch },
+            major,
+            minor,
+        ) else {
+            break;
+        };
+        let is_default = defaults
+            .iter()
+            .any(|(n, a)| n == &name && a == access);
+        if !is_default {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[cfg(feature = "systemd")]
+fn append_resource_props(
+    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    resources: Option<&LinuxResources>,
+) -> Result<(), CgroupError> {
+    use zbus::zvariant::{OwnedValue, Value};
+
+    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
+        OwnedValue::try_from(v.into())
+            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+    }
+
+    let Some(resources) = resources else {
+        return Ok(());
+    };
+
+    if let Some(mem) = resources.memory.as_ref() {
+        if let Some(limit) = mem.limit {
+            let v = if limit < 0 {
+                u64::MAX
+            } else {
+                limit as u64
+            };
+            props.push(("MemoryMax".into(), ov(v)?));
+        }
+        if let Some(res) = mem.reservation {
+            if res >= 0 {
+                props.push(("MemoryLow".into(), ov(res as u64)?));
+            }
+        }
+        if let Some(swap) = mem.swap {
+            if let Some(v) = memory_swap_max(mem.limit, swap)? {
+                props.push(("MemorySwapMax".into(), ov(v)?));
+            }
+        }
+        if let Some(unified) = resources.unified.as_ref() {
+            if mem.limit.is_none() {
+                if let Some(v) = parse_unified_u64(unified.get("memory.max")) {
+                    props.push(("MemoryMax".into(), ov(v)?));
+                }
+            }
+            if mem.reservation.is_none() {
+                if let Some(v) = parse_unified_u64(unified.get("memory.low")) {
+                    props.push(("MemoryLow".into(), ov(v)?));
+                }
+            }
+            if let Some(v) = parse_unified_u64(unified.get("memory.min")) {
+                props.push(("MemoryMin".into(), ov(v)?));
+            }
+            if let Some(v) = parse_unified_u64(unified.get("memory.high")) {
+                props.push(("MemoryHigh".into(), ov(v)?));
+            }
+        }
+    } else if let Some(unified) = resources.unified.as_ref() {
+        if let Some(v) = parse_unified_u64(unified.get("memory.max")) {
+            props.push(("MemoryMax".into(), ov(v)?));
+        }
+        if let Some(v) = parse_unified_u64(unified.get("memory.low")) {
+            props.push(("MemoryLow".into(), ov(v)?));
+        }
+        if let Some(v) = parse_unified_u64(unified.get("memory.min")) {
+            props.push(("MemoryMin".into(), ov(v)?));
+        }
+        if let Some(v) = parse_unified_u64(unified.get("memory.high")) {
+            props.push(("MemoryHigh".into(), ov(v)?));
+        }
+        if let Some(v) = parse_unified_u64(unified.get("memory.swap.max")) {
+            props.push(("MemorySwapMax".into(), ov(v)?));
+        }
+    }
+
+    if let Some(pids) = resources.pids.as_ref() {
+        if let Some(limit) = pids.limit {
+            let v = if limit < 0 {
+                u64::MAX
+            } else {
+                limit as u64
+            };
+            props.push(("TasksMax".into(), ov(v)?));
+        }
+    } else if let Some(v) = resources
+        .unified
+        .as_ref()
+        .and_then(|u| parse_unified_u64(u.get("pids.max")))
+    {
+        props.push(("TasksMax".into(), ov(v)?));
+    }
+
+    if let Some(weight) = cpu_weight(resources)? {
+        props.push(("CPUWeight".into(), ov(weight)?));
+    }
+
+    let cpus = resources
+        .cpu
+        .as_ref()
+        .and_then(|c| c.cpus.as_deref())
+        .or_else(|| {
+            resources
+                .unified
+                .as_ref()
+                .and_then(|u| u.get("cpuset.cpus").map(String::as_str))
+        });
+    if let Some(cpus) = cpus {
+        let mask = cpuset_string_to_bitmask(cpus)?;
+        props.push(("AllowedCPUs".into(), ov(mask)?));
+    }
+    let mems = resources
+        .cpu
+        .as_ref()
+        .and_then(|c| c.mems.as_deref())
+        .or_else(|| {
+            resources
+                .unified
+                .as_ref()
+                .and_then(|u| u.get("cpuset.mems").map(String::as_str))
+        });
+    if let Some(mems) = mems {
+        let mask = cpuset_string_to_bitmask(mems)?;
+        props.push(("AllowedMemoryNodes".into(), ov(mask)?));
+    }
+
+    Ok(())
+}
+
+/// C `cpuset_string_to_bitmask` (local copy; avoids a `crun-linux` dependency).
+#[cfg(feature = "systemd")]
+fn cpuset_string_to_bitmask(s: &str) -> Result<Vec<u8>, CgroupError> {
+    let mut mask: Vec<u8> = Vec::new();
+    let mut p = s.trim();
+    if p.is_empty() {
+        return Ok(mask);
+    }
+    while !p.is_empty() {
+        let (start, rest) = parse_nonneg_cpuset(p, s)?;
+        p = rest;
+        let end = if let Some(r) = p.strip_prefix('-') {
+            let (e, rest2) = parse_nonneg_cpuset(r, s)?;
+            if e < start {
+                return Err(CgroupError::Message(format!("cannot parse input `{s}`")));
+            }
+            p = rest2;
+            e
+        } else {
+            start
+        };
+        if end > (1 << 20) {
+            return Err(CgroupError::Message(format!("cannot parse input `{s}`")));
+        }
+        let need = (end / 8) + 1;
+        if mask.len() < need {
+            mask.resize(need, 0);
+        }
+        for i in start..=end {
+            mask[i / 8] |= 1 << (i % 8);
+        }
+        if let Some(r) = p.strip_prefix(',') {
+            p = r;
+        } else if !p.is_empty() {
+            return Err(CgroupError::Message(format!("cannot parse input `{s}`")));
+        }
+    }
+    Ok(mask)
+}
+
+#[cfg(feature = "systemd")]
+fn parse_nonneg_cpuset<'a>(s: &'a str, full: &str) -> Result<(usize, &'a str), CgroupError> {
+    let mut i = 0;
+    while i < s.len() && s.as_bytes()[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return Err(CgroupError::Message(format!("cannot parse input `{full}`")));
+    }
+    let n: usize = s[..i]
+        .parse()
+        .map_err(|_| CgroupError::Message(format!("cannot parse input `{full}`")))?;
+    Ok((n, &s[i..]))
+}
+
+/// OCI memory+swap → systemd `MemorySwapMax` (swap only).
+#[cfg(feature = "systemd")]
+fn memory_swap_max(mem_limit: Option<i64>, swap: i64) -> Result<Option<u64>, CgroupError> {
+    if swap == -1 || (mem_limit == Some(-1) && swap == 0) {
+        return Ok(Some(u64::MAX));
+    }
+    if swap == 0 {
+        return Ok(None);
+    }
+    let mem = match mem_limit {
+        Some(m) if m > 0 => m,
+        _ => {
+            return Err(CgroupError::Message(
+                "cannot set swap limit without the memory limit".into(),
+            ));
+        }
+    };
+    if swap < mem {
+        return Err(CgroupError::Message(
+            "cannot set memory+swap limit less than the memory limit".into(),
+        ));
+    }
+    Ok(Some((swap - mem) as u64))
+}
+
+#[cfg(feature = "systemd")]
+fn parse_unified_u64(raw: Option<&String>) -> Option<u64> {
+    let s = raw?.trim();
+    if s.is_empty() || s == "max" {
+        return Some(u64::MAX);
+    }
+    s.parse().ok()
+}
+
+#[cfg(feature = "systemd")]
+fn cpu_weight(resources: &LinuxResources) -> Result<Option<u64>, CgroupError> {
+    let mut has_idle = false;
+    if let Some(unified) = resources.unified.as_ref() {
+        if parse_unified_u64(unified.get("cpu.idle")) == Some(1) {
+            has_idle = true;
+        }
+        if let Some(w) = parse_unified_u64(unified.get("cpu.weight")) {
+            if has_idle {
+                return Err(CgroupError::Message(
+                    "cannot set both `cpu.idle` and `cpu.weight`".into(),
+                ));
+            }
+            return Ok(Some(w));
+        }
+    }
+    if let Some(cpu) = resources.cpu.as_ref() {
+        if cpu.idle == Some(1) {
+            has_idle = true;
+        }
+        if let Some(shares) = cpu.shares {
+            if has_idle {
+                return Err(CgroupError::Message(
+                    "cannot set both `cpu.idle` and `cpu.shares`".into(),
+                ));
+            }
+            if shares == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(convert_shares_to_weight(shares)));
+        }
+    }
+    if has_idle {
+        // CPUWeight=0 tells systemd to set cpu.idle.
+        return Ok(Some(0));
+    }
+    Ok(None)
+}
+
+/// Parse `org.systemd.property.*` annotations (C `append_systemd_annotation`).
+#[cfg(feature = "systemd")]
+fn append_annotation_props(
+    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    annotations: Option<&HashMap<String, Option<String>>>,
+) -> Result<(), CgroupError> {
+    let Some(annotations) = annotations else {
+        return Ok(());
+    };
+    for (key, value) in annotations {
+        let Some(value) = value.as_deref() else {
+            continue;
+        };
+        let Some(name) = key.strip_prefix(SYSTEMD_PROPERTY_PREFIX) else {
+            continue;
+        };
+        if name.len() < 3 {
+            return Err(CgroupError::Message(format!(
+                "invalid systemd property name `{key}`"
+            )));
+        }
+        let (prop_name, owned) = parse_systemd_annotation(name, value)?;
+        props.push((prop_name, owned));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "systemd")]
+fn parse_systemd_annotation(
+    name: &str,
+    value: &str,
+) -> Result<(String, zbus::zvariant::OwnedValue), CgroupError> {
+    use zbus::zvariant::{OwnedValue, Value};
+
+    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
+        OwnedValue::try_from(v.into())
+            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+    }
+
+    let value = value.trim_start();
+    let mut prop_name = name.to_string();
+    let mut factor: f64 = 1.0;
+
+    // NameSec → NameUSec with seconds→microseconds conversion (C/runc parity).
+    if name.len() > 4
+        && !name.as_bytes()[name.len() - 4].eq_ignore_ascii_case(&b'u')
+        && name.ends_with("Sec")
+    {
+        factor = 1_000_000.0;
+        prop_name = format!("{}USec", &name[..name.len() - 3]);
+    }
+
+    if factor != 1.0 {
+        let mut num = value;
+        for prefix in ["uint64 ", "int64 ", "uint32 ", "int32 "] {
+            if let Some(rest) = num.strip_prefix(prefix) {
+                num = rest;
+                break;
+            }
+        }
+        let v: f64 = num.parse().map_err(|_| {
+            CgroupError::Message(format!("invalid value for `{prop_name}`: `{value}`"))
+        })?;
+        if v < 0.0 || v * factor >= u64::MAX as f64 {
+            return Err(CgroupError::Message(format!(
+                "invalid value for `{prop_name}`: `{value}`"
+            )));
+        }
+        return Ok((prop_name, ov((v * factor) as u64)?));
+    }
+
+    if value == "true" || value == "false" {
+        return Ok((prop_name, ov(value == "true")?));
+    }
+    if let Some(inner) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Ok((prop_name, ov(inner)?));
+    }
+    for (prefix, parse) in [
+        ("uint64 ", AnnotationKind::U64),
+        ("int64 ", AnnotationKind::I64),
+        ("uint32 ", AnnotationKind::U32),
+        ("int32 ", AnnotationKind::I32),
+        ("string ", AnnotationKind::Str),
+    ] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            return Ok((prop_name, parse_typed(rest, parse)?));
+        }
+    }
+    // Bare number → uint64 (common for Limits).
+    if let Ok(v) = value.parse::<u64>() {
+        return Ok((prop_name, ov(v)?));
+    }
+    Err(CgroupError::Message(format!(
+        "invalid variant `{value}` for systemd property `{prop_name}`"
+    )))
+}
+
+#[cfg(feature = "systemd")]
+enum AnnotationKind {
+    U64,
+    I64,
+    U32,
+    I32,
+    Str,
+}
+
+#[cfg(feature = "systemd")]
+fn parse_typed(
+    raw: &str,
+    kind: AnnotationKind,
+) -> Result<zbus::zvariant::OwnedValue, CgroupError> {
+    use zbus::zvariant::{OwnedValue, Value};
+    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
+        OwnedValue::try_from(v.into())
+            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+    }
+    match kind {
+        AnnotationKind::U64 => ov(raw
+            .parse::<u64>()
+            .map_err(|e| CgroupError::Message(format!("invalid uint64 `{raw}`: {e}")))?),
+        AnnotationKind::I64 => ov(raw
+            .parse::<i64>()
+            .map_err(|e| CgroupError::Message(format!("invalid int64 `{raw}`: {e}")))?),
+        AnnotationKind::U32 => ov(raw
+            .parse::<u32>()
+            .map_err(|e| CgroupError::Message(format!("invalid uint32 `{raw}`: {e}")))?),
+        AnnotationKind::I32 => ov(raw
+            .parse::<i32>()
+            .map_err(|e| CgroupError::Message(format!("invalid int32 `{raw}`: {e}")))?),
+        AnnotationKind::Str => ov(raw),
+    }
 }
 
 #[cfg(feature = "systemd")]
@@ -143,6 +742,7 @@ pub fn enter_systemd(
     _resources: Option<&LinuxResources>,
     _user: bool,
     _subgroup: Option<&str>,
+    _annotations: Option<&HashMap<String, Option<String>>>,
 ) -> Result<SystemdCgroupStatus, CgroupError> {
     Err(CgroupError::Message(
         "systemd cgroup support not built (enable crun-cgroup feature `systemd`)".into(),
@@ -156,7 +756,7 @@ pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError>
         return Ok(());
     }
     use zbus::blocking::Connection;
-    use zbus::zvariant::ObjectPath;
+    use zbus::zvariant::OwnedObjectPath;
 
     let conn = if user {
         Connection::session()
@@ -173,8 +773,11 @@ pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError>
     )
     .map_err(|e| CgroupError::Message(format!("systemd proxy: {e}")))?;
 
-    let _job: ObjectPath<'_> = proxy
-        .call("StopUnit", &(scope, "replace"))
+    let stop_result = proxy.call("StopUnit", &(scope, "replace"));
+    // C unlinks the BPF pin after StopUnit regardless of stop errors.
+    #[cfg(target_os = "linux")]
+    crate::devices_ebpf::unlink_bpfprog_for_scope(scope);
+    let _job: OwnedObjectPath = stop_result
         .map_err(|e| CgroupError::Message(format!("StopUnit `{scope}`: {e}")))?;
     Ok(())
 }
@@ -200,5 +803,33 @@ mod tests {
         let (scope, slice) = scope_and_slice("ctr", Some("foo.slice:crun-bar"), false);
         assert_eq!(scope, "crun-bar.scope");
         assert_eq!(slice, "foo.slice");
+    }
+
+    #[cfg(feature = "systemd")]
+    #[test]
+    fn swap_max_conversion() {
+        assert_eq!(memory_swap_max(Some(100), 250).unwrap(), Some(150));
+        assert_eq!(memory_swap_max(Some(100), -1).unwrap(), Some(u64::MAX));
+        assert!(memory_swap_max(None, 100).unwrap_err().to_string().contains("without"));
+    }
+
+    #[cfg(feature = "systemd")]
+    #[test]
+    fn annotation_bool_and_usec() {
+        let (name, _) = parse_systemd_annotation("TimeoutStopSec", "2").unwrap();
+        assert_eq!(name, "TimeoutStopUSec");
+        let (name, _) = parse_systemd_annotation("Foo", "true").unwrap();
+        assert_eq!(name, "Foo");
+        let (name, _) = parse_systemd_annotation("Bar", "'hello'").unwrap();
+        assert_eq!(name, "Bar");
+    }
+
+    #[cfg(feature = "systemd")]
+    #[test]
+    fn cpuset_bitmask_basic() {
+        let m = cpuset_string_to_bitmask("0-3,8").unwrap();
+        assert_eq!(m[0] & 0x0f, 0x0f);
+        assert_eq!(m[1] & 0x01, 0x01);
+        assert!(cpuset_string_to_bitmask("3-1").is_err());
     }
 }

@@ -1,12 +1,17 @@
 //! cgroup v2 device filter via eBPF (C `create_dev_bpf` / `libcrun_ebpf_load`).
 
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crun_oci_spec::LinuxDeviceCgroup;
-use libcrun_sys::{BpfInsn, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device};
+use libcrun_sys::{
+    BpfInsn, bpf_obj_pin, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device,
+};
 
 use crate::mode::CgroupError;
+
+/// C `SYS_FS_BPF`.
+pub const SYS_FS_BPF: &str = "/sys/fs/bpf";
 
 // Instruction class / size / mode bits (linux/bpf_common.h).
 const BPF_LDX: u8 = 0x01;
@@ -31,11 +36,12 @@ const BPF_REG_3: u8 = 3;
 const BPF_REG_4: u8 = 4;
 const BPF_REG_5: u8 = 5;
 
-const BPF_DEVCG_DEV_BLOCK: i32 = 1;
-const BPF_DEVCG_DEV_CHAR: i32 = 2;
-const BPF_DEVCG_ACC_READ: i32 = 1;
-const BPF_DEVCG_ACC_WRITE: i32 = 2;
-const BPF_DEVCG_ACC_MKNOD: i32 = 4;
+// linux/bpf.h `enum bpf_devcg_dev_type` / `enum bpf_devcg_acc_type`.
+const BPF_DEVCG_DEV_BLOCK: i32 = 1 << 0;
+const BPF_DEVCG_DEV_CHAR: i32 = 1 << 1;
+const BPF_DEVCG_ACC_MKNOD: i32 = 1 << 0;
+const BPF_DEVCG_ACC_READ: i32 = 1 << 1;
+const BPF_DEVCG_ACC_WRITE: i32 = 1 << 2;
 
 const HAS_WILDCARD: u32 = 1;
 
@@ -140,40 +146,16 @@ impl Program {
     }
 }
 
-fn init_dev(program: &mut Program, load_minor: bool) {
-    // type -> R2; access -> R3; major -> R4; minor -> R5 (from systemd).
-    // Some hosts (e.g. OrbStack) reject ctx access at off=8 (minor); skip it there.
+fn init_dev(program: &mut Program) {
+    // type -> R2; access -> R3; major -> R4; minor -> R5 (from systemd / C).
     program.append(&[
         BpfInsn::new(BPF_LDX | BPF_SIZE_W | BPF_MEM, BPF_REG_2, BPF_REG_1, 0, 0),
         BpfInsn::new(BPF_ALU | BPF_AND | BPF_K, BPF_REG_2, 0, 0, 0xffff),
         BpfInsn::new(BPF_LDX | BPF_SIZE_W | BPF_MEM, BPF_REG_3, BPF_REG_1, 0, 0),
         BpfInsn::new(BPF_ALU | BPF_RSH | BPF_K, BPF_REG_3, 0, 0, 16),
         BpfInsn::new(BPF_LDX | BPF_SIZE_W | BPF_MEM, BPF_REG_4, BPF_REG_1, 4, 0),
+        BpfInsn::new(BPF_LDX | BPF_SIZE_W | BPF_MEM, BPF_REG_5, BPF_REG_1, 8, 0),
     ]);
-    if load_minor {
-        program.append(&[BpfInsn::new(
-            BPF_LDX | BPF_SIZE_W | BPF_MEM,
-            BPF_REG_5,
-            BPF_REG_1,
-            8,
-            0,
-        )]);
-    }
-}
-
-/// Probe whether this kernel allows reading `bpf_cgroup_dev_ctx.minor`.
-fn cgroup_dev_ctx_has_minor() -> bool {
-    use std::sync::OnceLock;
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let probe = [
-            BpfInsn::new(BPF_LDX | BPF_SIZE_W | BPF_MEM, BPF_REG_2, BPF_REG_1, 0, 0),
-            BpfInsn::new(BPF_LDX | BPF_SIZE_W | BPF_MEM, BPF_REG_5, BPF_REG_1, 8, 0),
-            BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, 1),
-            BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
-        ];
-        bpf_prog_load_cgroup_device(&probe).is_ok()
-    })
 }
 
 const BPF_SIZE_W: u8 = BPF_W;
@@ -185,7 +167,6 @@ fn append_dev(
     major: i32,
     minor: i32,
     accept: bool,
-    load_minor: bool,
 ) {
     if program.private & HAS_WILDCARD != 0 {
         return;
@@ -198,7 +179,7 @@ fn append_dev(
     };
     let has_type = type_ch != 'a';
     let has_major = major >= 0;
-    let has_minor = load_minor && minor >= 0;
+    let has_minor = minor >= 0;
 
     let mut bpf_access = 0i32;
     for c in access.chars() {
@@ -300,21 +281,12 @@ fn complete_dev(program: &mut Program) {
 }
 
 fn build_program(devs: &[LinuxDeviceCgroup]) -> Program {
-    let load_minor = cgroup_dev_ctx_has_minor();
     let mut program = Program::new(2048);
-    init_dev(&mut program, load_minor);
+    init_dev(&mut program);
 
     // C appends default_devices in reverse, then OCI rules in reverse.
     for d in DEFAULT_DEVICES.iter().rev() {
-        append_dev(
-            &mut program,
-            d.access,
-            d.type_ch,
-            d.major,
-            d.minor,
-            true,
-            load_minor,
-        );
+        append_dev(&mut program, d.access, d.type_ch, d.major, d.minor, true);
     }
     for d in devs.iter().rev() {
         let type_ch = d
@@ -326,15 +298,7 @@ fn build_program(devs: &[LinuxDeviceCgroup]) -> Program {
         let minor = d.minor.map(|m| m as i32).unwrap_or(-1);
         let access = d.access.as_deref().unwrap_or("");
         let accept = d.allow.unwrap_or(false);
-        append_dev(
-            &mut program,
-            access,
-            type_ch,
-            major,
-            minor,
-            accept,
-            load_minor,
-        );
+        append_dev(&mut program, access, type_ch, major, minor, accept);
     }
     complete_dev(&mut program);
     program
@@ -386,24 +350,91 @@ pub fn apply_devices_v2(
     match write_devices_resources_v2(cgroup_dir, devs) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let msg = e.to_string();
-            let attach_unsupported = msg.contains("bpf attach")
-                && (msg.contains("Invalid argument")
-                    || msg.contains("os error 22")
-                    || msg.contains("Not supported")
-                    || msg.contains("os error 95"));
+            // Match C: ignore eBPF install failures when the config has only
+            // allow rules (filtering unavailable is soft). Deny rules must
+            // surface the error so callers know enforcement is inactive.
             let has_deny = devs.iter().any(|d| d.allow == Some(false));
-            if attach_unsupported {
-                // Attach unavailable (common on nested Docker/OrbStack cgroups:
-                // BPF_PROG_ATTACH BPF_CGROUP_DEVICE → EINVAL). Allow-only and
-                // mixed configs still create; pure enforcement is env-limited.
-                let _ = has_deny;
-                Ok(())
-            } else if has_deny {
-                Err(e)
-            } else {
-                Ok(())
-            }
+            if has_deny { Err(e) } else { Ok(()) }
         }
     }
+}
+
+/// Whether `/sys/fs/bpf` is a BPF filesystem (C `has_bpf_fs`).
+pub fn has_bpf_fs() -> bool {
+    libcrun_sys::has_bpf_fs()
+}
+
+/// Pin path for a systemd scope (C `bpfprog_path_from_scope`).
+pub fn bpfprog_path_from_scope(scope: &str) -> PathBuf {
+    let flat: String = scope.chars().map(|c| if c == '.' { '_' } else { c }).collect();
+    Path::new(SYS_FS_BPF).join("crun").join(flat)
+}
+
+/// Best-effort unlink of a systemd-scoped BPF pin (C destroy path).
+pub fn unlink_bpfprog_for_scope(scope: &str) {
+    if scope.is_empty() {
+        return;
+    }
+    let _ = std::fs::remove_file(bpfprog_path_from_scope(scope));
+}
+
+/// Pin a device eBPF program for systemd `BPFProgram=` (C `add_bpf_program`).
+///
+/// Loads and pins under `/sys/fs/bpf/crun/<flat_scope>` without attaching;
+/// systemd attaches via the `BPFProgram` property. Returns the pin path.
+pub fn pin_devices_program_for_systemd(
+    scope: &str,
+    devices: &[LinuxDeviceCgroup],
+) -> Result<PathBuf, CgroupError> {
+    if !has_bpf_fs() {
+        return Err(CgroupError::Message("BPF filesystem not available".into()));
+    }
+    // C `CRUN_BPF_DIR` = `SYS_FS_BPF "/crun"`.
+    let crun_bpf_dir = Path::new(SYS_FS_BPF).join("crun");
+    std::fs::create_dir_all(&crun_bpf_dir).map_err(|e| {
+        CgroupError::Message(format!("mkdir `{}`: {e}", crun_bpf_dir.display()))
+    })?;
+
+    let path = bpfprog_path_from_scope(scope);
+    let _ = std::fs::remove_file(&path);
+
+    let program = build_program(devices);
+    let prog = bpf_prog_load_cgroup_device(&program.insns).map_err(|(e, log)| {
+        if log.is_empty() {
+            CgroupError::Message(format!("bpf create: {e}"))
+        } else {
+            CgroupError::Message(format!("bpf create `{log}`: {e}"))
+        }
+    })?;
+    bpf_obj_pin(&prog, &path)
+        .map_err(|e| CgroupError::Message(format!("bpf pin to `{}`: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// Format one systemd `DeviceAllow` device string (C `append_device_allow`).
+pub fn device_allow_name(type_ch: char, major: i32, minor: i32) -> Option<String> {
+    const WILDCARD: i32 = -1;
+    if major == WILDCARD && minor != WILDCARD {
+        // C warns and ignores wildcard-major + concrete-minor.
+        return None;
+    }
+    let kind = if type_ch == 'b' { "block" } else { "char" };
+    Some(if major == WILDCARD && minor == WILDCARD {
+        format!("{kind}-*")
+    } else if minor == WILDCARD {
+        format!("{kind}-{major}")
+    } else {
+        format!("/dev/{kind}/{major}:{minor}")
+    })
+}
+
+/// Default devices used for systemd `DeviceAllow` (C `get_default_devices`).
+pub fn default_device_allows() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for d in DEFAULT_DEVICES {
+        if let Some(name) = device_allow_name(d.type_ch, d.major, d.minor) {
+            out.push((name, d.access.to_string()));
+        }
+    }
+    out
 }

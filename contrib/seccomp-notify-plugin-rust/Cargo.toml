@@ -2,7 +2,7 @@
 name = "seccomp-watcher"
 version = "0.1.0"
 authors = ["Giuseppe Scrivano <giuseppe@scrivano.org>"]
-edition = "2018"
+edition = "2024"
 
 [dependencies]
 libc = { version = "0.2.14", default-features = false }

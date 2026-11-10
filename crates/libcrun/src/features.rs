@@ -189,11 +189,14 @@ pub struct FeaturesConfig {
 
 impl Default for FeaturesConfig {
     fn default() -> Self {
+        let manager = crun_handlers::HandlerManager::new();
+        // C: `run.oci.crun.wasm` when a handler named `wasm` is registered.
+        let wasm_handler = cfg!(feature = "wasm") || manager.by_name("wasm").is_some();
         Self {
             seccomp_enabled: cfg!(feature = "seccomp"),
             systemd_cgroup: cfg!(feature = "systemd"),
             criu_enabled: cfg!(feature = "criu"),
-            wasm_handler: cfg!(feature = "wasm"),
+            wasm_handler,
             package_version: env!("CARGO_PKG_VERSION").to_string(),
             git_commit: option_env!("CRUN_GIT_VERSION")
                 .unwrap_or("unknown")

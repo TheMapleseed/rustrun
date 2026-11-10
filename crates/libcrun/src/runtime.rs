@@ -42,6 +42,11 @@ pub struct RuntimeContext {
     pub prefork: bool,
     /// Explicit global handler name (C `context->handler` / argv0 `crun-wasm`).
     pub handler: Option<String>,
+    /// Extra directory of handler `.so` plugins (C `CRUN_LIBDIR/handlers`).
+    ///
+    /// Loaded lazily on first [`Self::configure_handler`]. Empty / missing is OK;
+    /// presence of C ABI `.so` plugins errors (Rust uses Cargo features instead).
+    pub handlers_dir: Option<String>,
 }
 
 impl Default for RuntimeContext {
@@ -63,6 +68,7 @@ impl Default for RuntimeContext {
             keep: false,
             prefork: false,
             handler: None,
+            handlers_dir: None,
         }
     }
 }
@@ -84,12 +90,27 @@ impl RuntimeContext {
     }
 
     /// Resolve a custom handler for `container` (C `libcrun_configure_handler`).
+    ///
+    /// Do not carry the returned instance across `fork`/`clone` — Arc refcounts
+    /// are not fork-safe. Re-configure in the child instead.
     pub fn configure_handler(
         &self,
         annotations: Option<&std::collections::HashMap<String, Option<String>>>,
         process_args: Option<&[String]>,
     ) -> crate::Result<Option<crun_handlers::HandlerInstance>> {
-        let manager = crun_handlers::HandlerManager::new();
+        let mut manager = crun_handlers::HandlerManager::new();
+        // C: load `CRUN_LIBDIR/handlers` when present. Rust Cargo features cover
+        // first-party handlers; `.so` plugins are skipped (see load_directory).
+        let dir = self
+            .handlers_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(crun_handlers::HandlerManager::default_handlers_dir);
+        if dir.exists() {
+            manager
+                .load_directory(&dir)
+                .map_err(|e| crate::Error::Message(e.to_string()))?;
+        }
         let view = crun_handlers::HandlerContainerView {
             annotations,
             process_args,
@@ -97,6 +118,29 @@ impl RuntimeContext {
         manager
             .configure(self.handler.as_deref(), &view)
             .map_err(|e| crate::Error::Message(e.to_string()))
+    }
+
+    /// Parent-side handler setup before clone (modify OCI + open_tree flag).
+    pub fn apply_handler_before_create(
+        &self,
+        container: &mut crate::container_api::Container,
+    ) -> crate::Result<bool> {
+        let args = container
+            .spec
+            .process
+            .as_ref()
+            .and_then(|p| p.args.as_deref());
+        let Some(inst) = self.configure_handler(container.spec.annotations.as_ref(), args)? else {
+            return Ok(false);
+        };
+        let no_open_tree = !inst.supports_open_tree_namespace();
+        inst.modify_oci(&mut container.spec)
+            .map_err(|e| crate::Error::Message(e.to_string()))?;
+        // Refresh cached JSON after modify.
+        if let Ok(json) = serde_json::to_string_pretty(&container.spec) {
+            container.config_json = json;
+        }
+        Ok(no_open_tree)
     }
 
     pub fn read_status(&self, id: &str) -> Result<StatusFile> {

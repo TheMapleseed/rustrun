@@ -80,6 +80,14 @@ pub struct CheckpointRequest {
     /// JSON array of stdin/stdout/stderr link targets (written to
     /// `descriptors.json` under the image path).
     pub external_descriptors: Option<String>,
+    /// External bind mounts for dump (`criu_add_ext_mount`; key/val usually
+    /// both the destination-in-rootfs path).
+    pub external_mounts: Vec<(String, String)>,
+    /// External namespaces for dump (`criu_add_external`), e.g.
+    /// `net[<ino>]:extRootNetNS`.
+    pub externals: Vec<String>,
+    /// Optional CRIU RPC config file (`criu_set_config_file` / `org.criu.config`).
+    pub config_file: Option<String>,
     pub opts: CheckpointRestoreOptions,
 }
 
@@ -106,6 +114,10 @@ pub struct RestoreRequest {
     pub external_mounts: Vec<(String, String)>,
     /// Inherit-fd pairs for shared namespaces: `(fd, key)` e.g. `extRootNetNS`.
     pub inherit_fds: Vec<(i32, String)>,
+    /// Shared time/ipc/uts namespace joins: `(ns, ns_file)` for `criu_join_ns_add`.
+    pub join_ns: Vec<(String, String)>,
+    /// Optional CRIU RPC config file (`criu_set_config_file` / `org.criu.config`).
+    pub config_file: Option<String>,
     /// Mounts used only to ensure destinations exist under the restore root.
     pub prepare_mounts: Vec<RestoreMount>,
     pub opts: CheckpointRestoreOptions,
@@ -233,6 +245,18 @@ pub fn restore(req: &RestoreRequest) -> Result<i32> {
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
+fn apply_network_lock(criu: &mut rust_criu::Criu, method: NetworkLockMethod) {
+    use rust_criu::rust_criu_protobuf::rpc::Criu_network_lock_method;
+    let lock = match method {
+        NetworkLockMethod::Default => return,
+        NetworkLockMethod::Iptables => Criu_network_lock_method::IPTABLES,
+        NetworkLockMethod::Nftables => Criu_network_lock_method::NFTABLES,
+        NetworkLockMethod::Skip => Criu_network_lock_method::SKIP,
+    };
+    criu.set_network_lock(lock);
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
 fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     use std::fs::{self, OpenOptions};
     use std::os::fd::AsRawFd;
@@ -242,12 +266,6 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
 
     if !is_root() {
         return Err(CriuError::Message("checkpointing requires root".into()));
-    }
-    if req.opts.pre_dump {
-        // rust-criu 0.4 exposes DUMP but not a public PRE_DUMP helper yet.
-        return Err(CriuError::Message(
-            "pre-dump requires a newer rust-criu; not available in this build".into(),
-        ));
     }
 
     let image_path = resolve_image_path(&req.opts)?;
@@ -303,6 +321,9 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     criu.set_ext_unix_sk(req.opts.ext_unix_sk);
     criu.set_shell_job(req.opts.shell_job);
     criu.set_tcp_established(req.opts.tcp_established);
+    if req.opts.tcp_close {
+        criu.set_tcp_close(true);
+    }
     criu.set_file_locks(req.opts.file_locks);
     criu.set_orphan_pts_master(true);
     criu.set_manage_cgroups(true);
@@ -314,6 +335,7 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
             CgroupsMode::Strict => CgMode::STRICT,
         },
     );
+    apply_network_lock(&mut criu, req.opts.network_lock_method);
 
     if let Some(ref work) = work_dir {
         criu.set_work_dir_fd(work.as_raw_fd());
@@ -344,13 +366,38 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
         }
         criu.set_status_fd(fd);
     }
+    for (key, val) in &req.external_mounts {
+        criu.set_external_mount(key.clone(), val.clone());
+    }
+    for external in &req.externals {
+        criu.add_external(external.clone());
+    }
+    if let Some(ref config_file) = req.config_file {
+        criu.set_config_file(config_file.clone());
+    }
 
     // Keep fds alive across the dump RPC.
     let _image_dir = image_dir;
     let _work_dir = work_dir;
 
-    criu.dump()
-        .map_err(|e| CriuError::Message(format!("CRIU checkpoint failed: {e}")))?;
+    if req.opts.pre_dump {
+        // C: criu_check_mem_track() then criu_set_track_mem(true) before pre_dump.
+        // Feature-check uses a separate swrk session and does not clear dump opts.
+        let supported = criu.check_mem_track().map_err(|e| {
+            CriuError::Message(format!("CRIU feature checking failed: {e}"))
+        })?;
+        if !supported {
+            return Err(CriuError::Message(
+                "CRIU memory tracking not supported".into(),
+            ));
+        }
+        criu.set_track_mem(true);
+        criu.pre_dump()
+            .map_err(|e| CriuError::Message(format!("CRIU pre-dump failed: {e}")))?;
+    } else {
+        criu.dump()
+            .map_err(|e| CriuError::Message(format!("CRIU checkpoint failed: {e}")))?;
+    }
     Ok(())
 }
 
@@ -367,10 +414,11 @@ fn restore_notify_cb(
     notify: &rust_criu::rust_criu_protobuf::rpc::Criu_notify,
     _fd: Option<i32>,
 ) -> i32 {
-    if notify.has_pid() && notify.pid() > 0 {
-        if script == "post-restore" || RESTORE_PID.load(Ordering::SeqCst) <= 0 {
-            RESTORE_PID.store(notify.pid(), Ordering::SeqCst);
-        }
+    if notify.has_pid()
+        && notify.pid() > 0
+        && (script == "post-restore" || RESTORE_PID.load(Ordering::SeqCst) <= 0)
+    {
+        RESTORE_PID.store(notify.pid(), Ordering::SeqCst);
     }
     0
 }
@@ -443,17 +491,6 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
     };
 
     let result = (|| {
-        if req.opts.lsm_profile.is_some() {
-            return Err(CriuError::Message(
-                "lsm-profile is not supported by this CRIU client yet".into(),
-            ));
-        }
-        if req.opts.lsm_mount_context.is_some() {
-            return Err(CriuError::Message(
-                "lsm-mount-context is not supported by this CRIU client yet".into(),
-            ));
-        }
-
         prepare_restore_mounts(&criu_root, &req.prepare_mounts)?;
 
         let mut criu =
@@ -465,6 +502,9 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         criu.set_ext_unix_sk(req.opts.ext_unix_sk);
         criu.set_shell_job(req.opts.shell_job);
         criu.set_tcp_established(req.opts.tcp_established);
+        if req.opts.tcp_close {
+            criu.set_tcp_close(true);
+        }
         criu.set_file_locks(req.opts.file_locks);
         criu.set_orphan_pts_master(true);
         criu.set_manage_cgroups(true);
@@ -477,6 +517,7 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
                 CgroupsMode::Strict => CgMode::STRICT,
             },
         );
+        apply_network_lock(&mut criu, req.opts.network_lock_method);
         if let Some(ref work) = work_dir {
             criu.set_work_dir_fd(work.as_raw_fd());
         }
@@ -486,7 +527,24 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
             }
         }
         if req.opts.lazy_pages {
+            let supported = criu.check_lazy_pages().map_err(|e| {
+                CriuError::Message(format!("CRIU feature checking failed: {e}"))
+            })?;
+            if !supported {
+                return Err(CriuError::Message(
+                    "CRIU lazy pages not supported".into(),
+                ));
+            }
             criu.set_lazy_pages(true);
+        }
+        if let Some(ref profile) = req.opts.lsm_profile {
+            criu.set_lsm_profile(profile.clone());
+        }
+        if let Some(ref ctx) = req.opts.lsm_mount_context {
+            criu.set_lsm_mount_context(ctx.clone());
+        }
+        if let Some(ref config_file) = req.config_file {
+            criu.set_config_file(config_file.clone());
         }
         for (key, source) in &req.external_mounts {
             criu.set_external_mount(key.clone(), source.clone());
@@ -494,6 +552,9 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         for (fd, key) in &req.inherit_fds {
             criu.add_inherit_fd(*fd, key.clone())
                 .map_err(|e| CriuError::Message(format!("CRIU: failed adding inherit fd: {e}")))?;
+        }
+        for (ns, ns_file) in &req.join_ns {
+            criu.join_ns_add(ns.clone(), ns_file.clone(), None);
         }
 
         apply_descriptors_inherit(&image_path, &mut criu)?;
@@ -743,6 +804,9 @@ mod tests {
             rootfs: PathBuf::from("/"),
             freezer_cgroup: None,
             external_descriptors: None,
+            external_mounts: Vec::new(),
+            externals: Vec::new(),
+            config_file: None,
             opts: CheckpointRestoreOptions {
                 image_path: Some(PathBuf::from("/tmp/crun-criu-test")),
                 ..Default::default()
@@ -764,6 +828,8 @@ mod tests {
                 freezer_cgroup: None,
                 external_mounts: Vec::new(),
                 inherit_fds: Vec::new(),
+                join_ns: Vec::new(),
+                config_file: None,
                 prepare_mounts: Vec::new(),
                 opts: req.opts.clone(),
             };

@@ -6,13 +6,21 @@ use rustix::io::Errno;
 
 /// `BPF_PROG_LOAD`
 const BPF_PROG_LOAD: u32 = 5;
+/// `BPF_OBJ_PIN`
+const BPF_OBJ_PIN: u32 = 6;
 /// `BPF_PROG_ATTACH`
 const BPF_PROG_ATTACH: u32 = 8;
+/// `BPF_PROG_DETACH`
+const BPF_PROG_DETACH: u32 = 9;
+/// `BPF_PROG_GET_FD_BY_ID`
+const BPF_PROG_GET_FD_BY_ID: u32 = 14;
+/// `BPF_PROG_QUERY`
+const BPF_PROG_QUERY: u32 = 17;
 
-/// `BPF_PROG_TYPE_CGROUP_DEVICE`
-const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 14;
-/// `BPF_CGROUP_DEVICE`
-const BPF_CGROUP_DEVICE: u32 = 4;
+/// `BPF_PROG_TYPE_CGROUP_DEVICE` (`linux/bpf.h`; after `SK_SKB` = 14).
+const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+/// `BPF_CGROUP_DEVICE` attach type (`linux/bpf.h`; after SK_SKB stream types).
+const BPF_CGROUP_DEVICE: u32 = 6;
 /// `BPF_F_ALLOW_MULTI` — `(1 << 1)` (not `ALLOW_OVERRIDE` which is `1 << 0`).
 const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
 
@@ -133,12 +141,101 @@ pub fn bpf_prog_load_cgroup_device(insns: &[BpfInsn]) -> Result<OwnedFd, (Errno,
     Err((err, msg))
 }
 
+fn bpf_prog_query_cgroup_device(cgroup_dirfd: RawFd) -> Result<Vec<u32>, Errno> {
+    let mut size: u32 = 64;
+    loop {
+        let mut ids = vec![0u32; size as usize];
+        let mut attr = [0u8; BPF_ATTR_SIZE];
+        // `bpf_attr.query`: target_fd, attach_type, query_flags, attach_flags,
+        // prog_ids, prog_cnt (linux/bpf.h).
+        write_u32(&mut attr, 0, cgroup_dirfd as u32);
+        write_u32(&mut attr, 4, BPF_CGROUP_DEVICE);
+        write_u32(&mut attr, 8, 0);
+        write_u32(&mut attr, 12, 0);
+        write_u64(&mut attr, 16, ids.as_mut_ptr() as u64);
+        write_u32(&mut attr, 24, size);
+        match bpf(BPF_PROG_QUERY, &mut attr) {
+            Ok(_) => {
+                let mut n_buf = [0u8; 4];
+                n_buf.copy_from_slice(&attr[24..28]);
+                let n = u32::from_ne_bytes(n_buf) as usize;
+                ids.truncate(n.min(ids.len()));
+                return Ok(ids);
+            }
+            Err(e) if e == Errno::NOSPC && size < 4096 => {
+                size = size.saturating_mul(2);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn bpf_prog_fd_by_id(id: u32) -> Result<OwnedFd, Errno> {
+    let mut attr = [0u8; BPF_ATTR_SIZE];
+    write_u32(&mut attr, 0, id); // prog_id
+    let fd = bpf(BPF_PROG_GET_FD_BY_ID, &mut attr)?;
+    #[allow(unsafe_code)]
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+fn bpf_prog_detach_cgroup_device(prog: &OwnedFd, cgroup_dirfd: RawFd) -> Result<(), Errno> {
+    let mut attr = [0u8; BPF_ATTR_SIZE];
+    write_u32(&mut attr, 0, cgroup_dirfd as u32); // target_fd
+    write_u32(&mut attr, 4, prog.as_raw_fd() as u32); // attach_bpf_fd
+    write_u32(&mut attr, 8, BPF_CGROUP_DEVICE); // attach_type
+    bpf(BPF_PROG_DETACH, &mut attr).map(|_| ())
+}
+
+/// Whether `/sys/fs/bpf` is mounted as a BPF filesystem (C `has_bpf_fs`).
+pub fn has_bpf_fs() -> bool {
+    use std::mem::MaybeUninit;
+    let mut buf = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `statfs` writes into `buf`; path is a valid C string.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::statfs(c"/sys/fs/bpf".as_ptr(), buf.as_mut_ptr()) };
+    if ret != 0 {
+        return false;
+    }
+    #[allow(unsafe_code)]
+    let st = unsafe { buf.assume_init() };
+    // linux/magic.h `BPF_FS_MAGIC` = 0xcafe4a11
+    st.f_type == 0xcafe_4a11
+}
+
+/// Pin a loaded BPF object to `path` (`BPF_OBJ_PIN`; C `libcrun_ebpf_load` pin).
+pub fn bpf_obj_pin(prog: &OwnedFd, path: &std::path::Path) -> Result<(), Errno> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno::INVAL)?;
+    let mut attr = [0u8; BPF_ATTR_SIZE];
+    // `bpf_attr` for OBJ_PIN: pathname, bpf_fd (linux/bpf.h).
+    write_u64(&mut attr, 0, c_path.as_ptr() as u64);
+    write_u32(&mut attr, 8, prog.as_raw_fd() as u32);
+    bpf(BPF_OBJ_PIN, &mut attr).map(|_| ())
+}
+
 /// Attach a loaded program to a cgroup directory fd (`BPF_F_ALLOW_MULTI`).
+///
+/// Matches C `ebpf_attach_program`: attach the new program, then detach any
+/// programs that were already installed on the cgroup.
 pub fn bpf_prog_attach_cgroup_device(prog: &OwnedFd, cgroup_dirfd: RawFd) -> Result<(), Errno> {
+    let existing = bpf_prog_query_cgroup_device(cgroup_dirfd).unwrap_or_default();
+
     let mut attr = [0u8; BPF_ATTR_SIZE];
     write_u32(&mut attr, 0, cgroup_dirfd as u32); // target_fd
     write_u32(&mut attr, 4, prog.as_raw_fd() as u32); // attach_bpf_fd
     write_u32(&mut attr, 8, BPF_CGROUP_DEVICE); // attach_type
     write_u32(&mut attr, 12, BPF_F_ALLOW_MULTI); // attach_flags
-    bpf(BPF_PROG_ATTACH, &mut attr).map(|_| ())
+    bpf(BPF_PROG_ATTACH, &mut attr).map(|_| ())?;
+
+    for id in existing {
+        match bpf_prog_fd_by_id(id) {
+            Ok(old) => {
+                let _ = bpf_prog_detach_cgroup_device(&old, cgroup_dirfd);
+            }
+            Err(e) if e == Errno::NOENT => {}
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }

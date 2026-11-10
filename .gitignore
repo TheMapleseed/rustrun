@@ -70,6 +70,8 @@ tests/tests_*
 tests/*.log
 tests/*.trs
 test-suite.log
+.testsuite-run-*/
+tests/.testsuite-run-*/
 
 # Cached files
 .cache/

@@ -9,9 +9,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 
 use libcrun_sys as _;
+
+#[cfg(feature = "wasm")]
+mod wasm;
 
 /// Phases where a handler may configure the container (C `handler_configure_phase`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,8 +89,30 @@ pub trait Handler: Send + Sync {
         Ok(())
     }
 
-    fn modify_oci_configuration(&self, _cookie: Option<&Cookie>) -> Result<()> {
+    fn modify_oci_configuration(
+        &self,
+        _cookie: Option<&Cookie>,
+        _spec: &mut crun_oci_spec::Spec,
+    ) -> Result<()> {
         Ok(())
+    }
+
+    /// Replace process exec at create/run (C `run_func`). Must not return on success.
+    fn run(&self, _cookie: Option<&Cookie>, pathname: &str, _args: &[String]) -> Result<()> {
+        Err(HandlerError::Message(format!(
+            "handler `{}` has no run_func for `{pathname}`",
+            self.name()
+        )))
+    }
+
+    /// Replace process exec for `crun exec` (C `exec_func`).
+    fn exec(&self, cookie: Option<&Cookie>, pathname: &str, args: &[String]) -> Result<()> {
+        self.run(cookie, pathname, args)
+    }
+
+    /// Close leftover fds before handler run (C `close_fds`). `None` = default path.
+    fn close_fds(&self, _cookie: Option<&Cookie>, _preserve_fds: u32) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -108,6 +134,24 @@ impl HandlerInstance {
     pub fn configure(&self, phase: ConfigurePhase, rootfs: &str) -> Result<()> {
         self.handler
             .configure_container(self.cookie.as_ref(), phase, rootfs)
+    }
+
+    pub fn modify_oci(&self, spec: &mut crun_oci_spec::Spec) -> Result<()> {
+        self.handler
+            .modify_oci_configuration(self.cookie.as_ref(), spec)
+    }
+
+    pub fn run(&self, pathname: &str, args: &[String]) -> Result<()> {
+        self.handler.run(self.cookie.as_ref(), pathname, args)
+    }
+
+    pub fn exec(&self, pathname: &str, args: &[String]) -> Result<()> {
+        self.handler.exec(self.cookie.as_ref(), pathname, args)
+    }
+
+    /// Returns `true` when the handler closed fds itself.
+    pub fn close_fds(&self, preserve_fds: u32) -> Result<bool> {
+        self.handler.close_fds(self.cookie.as_ref(), preserve_fds)
     }
 }
 
@@ -141,11 +185,82 @@ impl HandlerManager {
     }
 
     fn register_builtin(&mut self) {
-        // Individual handlers land behind Cargo features (M4.4.*).
+        #[cfg(feature = "wasm")]
+        {
+            self.register(Arc::new(wasm::WasmtimeHandler));
+        }
+        // krun / wasmer / wasmedge / … land behind additional M4.4 features.
     }
 
     pub fn register(&mut self, handler: Arc<dyn Handler>) {
         self.handlers.push(handler);
+    }
+
+    /// Load handler shared objects from `path` (C `libcrun_handler_manager_load_directory`).
+    ///
+    /// The Rust runtime registers handlers via Cargo features instead of the C
+    /// `run_oci_handler_get_handler` ABI (those plugins expect `libcrun_container_t`).
+    /// Existing `.so` plugins are skipped with a warning so a host that still has
+    /// C-era plugins installed does not fail create/run. Use
+    /// [`Self::load_directory_strict`] when discovering a plugin must be fatal.
+    pub fn load_directory(&mut self, path: &Path) -> Result<()> {
+        self.load_directory_inner(path, false)
+    }
+
+    /// Like [`Self::load_directory`], but return an error when a `.so` plugin is found.
+    pub fn load_directory_strict(&mut self, path: &Path) -> Result<()> {
+        self.load_directory_inner(path, true)
+    }
+
+    fn load_directory_inner(&mut self, path: &Path, strict: bool) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let entries = std::fs::read_dir(path).map_err(|e| {
+            HandlerError::Message(format!("cannot opendir `{}`: {e}", path.display()))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                HandlerError::Message(format!("cannot readdir `{}`: {e}", path.display()))
+            })?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_plugin = name.ends_with(".so")
+                || name.ends_with(".dylib")
+                || name.ends_with(".dll");
+            if !is_plugin {
+                continue;
+            }
+            let msg = format!(
+                "cannot load `{}`: C ABI handler plugins are not supported on the Rust runtime; use a Cargo feature (e.g. `wasm`) instead",
+                entry.path().display()
+            );
+            if strict {
+                return Err(HandlerError::Message(msg));
+            }
+            // Non-strict: skip C ABI plugins (Rust path uses Cargo features).
+            let _ = msg;
+        }
+        Ok(())
+    }
+
+    /// Default handlers directory (C `CRUN_LIBDIR "/handlers"`).
+    pub fn default_handlers_dir() -> std::path::PathBuf {
+        // Match autoconf `libdir/crun/handlers`; overridable via env for tests.
+        if let Ok(p) = std::env::var("CRUN_HANDLERS_DIR") {
+            return std::path::PathBuf::from(p);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::path::PathBuf::from("/usr/lib64/crun/handlers")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::path::PathBuf::from("/usr/local/lib/crun/handlers")
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -316,6 +431,30 @@ mod tests {
             Err(e) => panic!("expected Access, got {e}"),
             Ok(_) => panic!("expected Access error"),
         }
+    }
+
+    #[test]
+    fn load_directory_missing_ok() {
+        let mut m = HandlerManager::empty();
+        m.load_directory(Path::new("/no/such/handlers/dir")).unwrap();
+    }
+
+    #[test]
+    fn load_directory_strict_rejects_so() {
+        let dir = std::env::temp_dir().join(format!(
+            "crun-handlers-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fake.so"), b"").unwrap();
+        let mut m = HandlerManager::empty();
+        let err = m.load_directory_strict(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("not supported"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

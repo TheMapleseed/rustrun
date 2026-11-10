@@ -51,6 +51,16 @@ pub fn handler_name(annotations: Option<&HashMap<String, Option<String>>>) -> Op
     find_annotation(annotations, "run.oci.handler")
 }
 
+/// `run.oci.seccomp.plugins` — colon-separated seccomp notify plugin paths.
+pub fn seccomp_plugins(annotations: Option<&HashMap<String, Option<String>>>) -> Option<&str> {
+    find_annotation(annotations, "run.oci.seccomp.plugins")
+}
+
+/// `run.oci.seccomp.receiver` — alternate seccomp notify receiver path.
+pub fn seccomp_receiver(annotations: Option<&HashMap<String, Option<String>>>) -> Option<&str> {
+    find_annotation(annotations, "run.oci.seccomp.receiver")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

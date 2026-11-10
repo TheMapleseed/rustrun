@@ -284,13 +284,19 @@ fn listen_fds_for_self() -> u32 {
 }
 
 fn context_from(opts: &GlobalOpts) -> RuntimeContext {
+    // C `crun.c`: `libcrun_context_set_notify_socket(con, getenv("NOTIFY_SOCKET"))`
+    // when `--notify-socket` is not set.
+    let notify_socket = opts
+        .notify_socket
+        .clone()
+        .or_else(|| env::var("NOTIFY_SOCKET").ok().filter(|s| !s.is_empty()));
     RuntimeContext {
         state_root: opts.root.clone(),
         no_pivot: opts.no_pivot,
         no_new_keyring: opts.no_new_keyring,
         systemd_cgroup: opts.systemd_cgroup,
         force_no_cgroup: opts.force_no_cgroup,
-        notify_socket: opts.notify_socket.clone(),
+        notify_socket,
         preserve_fds: listen_fds_for_self(),
         handler: opts.handler.clone(),
         ..RuntimeContext::default()
@@ -1038,7 +1044,7 @@ fn cmd_create(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
     apply_create_run(ctx, &opts);
     let bundle_path = RuntimeContext::resolve_bundle(opts.bundle.as_deref());
     match ctx.create(id, &bundle_path.to_string_lossy()) {
-        Ok(_master) => ExitCode::SUCCESS,
+        Ok(_created) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("crun create: {e}");
             ExitCode::from(1)

@@ -32,3 +32,8 @@ panic = "abort"
 panic = "abort"
 lto = true
 codegen-units = 1
+
+# Patched rust-criu: network_lock / tcp_close / pre_dump setters needed for
+# CRIU checkpoint parity (upstream 0.6.1 omits them).
+[patch.crates-io]
+rust-criu = { path = "third_party/rust-criu" }

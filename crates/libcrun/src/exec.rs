@@ -366,7 +366,11 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                             .as_ref()
                             .filter(|a| !a.is_empty())
                             .ok_or_else(|| Error::Message("process.args is empty".into()))?;
-                        if !std::path::Path::new(&args[0]).exists() {
+                        // Re-configure in this process (not across fork).
+                        let custom_handler =
+                            ctx.configure_handler(annotations.as_ref(), Some(args.as_slice()))?;
+                        // C skips the on-disk executable check when a handler runs.
+                        if custom_handler.is_none() && !std::path::Path::new(&args[0]).exists() {
                             return Err(Error::Message(format!(
                                 "executable file `{}` not found",
                                 args[0]
@@ -375,14 +379,34 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                         if let Some(mut w) = sync_w.take() {
                             let _ = w.write_all(&[0]);
                         }
-                        crun_linux::close_preserved_fds(preserve_fds, false)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        crun_linux::close_preserved_fds(preserve_fds, true)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        crun_linux::apply_exec_cpu_affinity_final(&process)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        exec_process_with_annotations(&process, annotations.as_ref())
-                            .map_err(|e| Error::Message(e.to_string()))
+                        if let Some(ref handler) = custom_handler {
+                            let closed = handler
+                                .close_fds(preserve_fds)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                            if !closed {
+                                crun_linux::close_preserved_fds(preserve_fds, false)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                                crun_linux::close_preserved_fds(preserve_fds, true)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                            }
+                            crun_linux::apply_exec_cpu_affinity_final(&process)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                            handler.exec(&args[0], args).map_err(|e| {
+                                Error::Message(format!(
+                                    "exec container process failed with handler as `{}`: {e}",
+                                    handler.name()
+                                ))
+                            })
+                        } else {
+                            crun_linux::close_preserved_fds(preserve_fds, false)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                            crun_linux::close_preserved_fds(preserve_fds, true)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                            crun_linux::apply_exec_cpu_affinity_final(&process)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                            exec_process_with_annotations(&process, annotations.as_ref())
+                                .map_err(|e| Error::Message(e.to_string()))
+                        }
                     }
                 }
             })();

@@ -20,7 +20,7 @@ default = []
 seccomp = ["crun-seccomp/native"]
 systemd = ["crun-cgroup/systemd"]
 criu = ["crun-criu/native"]
-wasm = []
+wasm = ["crun-handlers/wasm"]
 
 [dependencies]
 crun-cgroup = { path = "../cgroup" }
