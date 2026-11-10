@@ -1,11 +1,17 @@
 //! Checkpoint / restore entry points (CRIU).
 
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crun_cgroup::CgroupMode;
-use crun_criu::{self, CheckpointRequest, CheckpointRestoreOptions, CriuError, RestoreRequest};
+use crun_criu::{
+    self, CheckpointRequest, CheckpointRestoreOptions, CriuError, RestoreMount, RestoreRequest,
+};
 use crun_linux::is_bind_mount;
 
 use crate::container_api::Container;
@@ -96,6 +102,20 @@ impl RuntimeContext {
         fs::create_dir_all(&state_dir)?;
         fs::write(state_dir.join("config.json"), container.config_json())?;
 
+        // C regenerates seccomp.bpf so later `exec` can reload the filter.
+        write_restore_seccomp_bpf(&container, &state_dir)?;
+
+        // CRIU child would inherit the session keyring; create one first.
+        if !self.no_new_keyring {
+            let label = container
+                .spec
+                .process
+                .as_ref()
+                .and_then(|p| p.selinux_label.as_deref());
+            crun_linux::create_keyring(Some(id), label)
+                .map_err(|e| Error::Message(e.to_string()))?;
+        }
+
         let rootfs_rel = container
             .spec
             .root
@@ -109,47 +129,86 @@ impl RuntimeContext {
             .linux
             .as_ref()
             .and_then(|l| l.cgroups_path.as_deref());
-        let (cgroup_rel, _cgroup_abs, _created) = crun_cgroup::precreate_cgroup(id, cgroups_path)
-            .unwrap_or_else(|_| {
-                (
-                    crun_cgroup::make_cgroup_path(cgroups_path, id),
-                    PathBuf::new(),
-                    false,
-                )
-            });
-        let freezer = freezer_cgroup_path(&cgroup_rel);
+        let resources = container
+            .spec
+            .linux
+            .as_ref()
+            .and_then(|l| l.resources.as_ref());
 
-        let external_mounts = collect_external_mounts(&container, &bundle, rootfs_rel);
+        let mut external_mounts = collect_external_mounts(&container, &bundle);
+        append_masked_path_mounts(&container, &store, &mut external_mounts)?;
+        let prepare_mounts = collect_prepare_mounts(&container, &bundle);
         let inherit_fds = collect_namespace_inherit_fds(&container)?;
 
         let detach = opts.detach || self.detach;
-        let req = RestoreRequest {
-            bundle: bundle.clone(),
-            rootfs: rootfs_abs,
-            freezer_cgroup: freezer,
-            external_mounts,
-            inherit_fds,
-            opts: opts.clone(),
-        };
 
-        let pid = match crun_criu::restore(&req) {
-            Ok(pid) => pid,
-            Err(e) => {
-                let _ = store.delete_status(id);
-                return Err(e.into());
-            }
-        };
+        let subgroup = crate::annotations::systemd_subgroup(container.spec.annotations.as_ref());
 
-        // Move restored init into the prepared cgroup (best-effort when CRIU
-        // manage_cgroups did not place it).
-        if !cgroup_rel.is_empty() {
-            let _ = crun_cgroup::move_process_to_cgroup(pid, &cgroup_rel, None);
-            if let Some(ref linux) = container.spec.linux {
-                if let Some(ref resources) = linux.resources {
-                    let _ = crun_cgroup::update_cgroup_resources(&cgroup_rel, resources);
+        let (cgroup_rel, scope, pid) = if self.force_no_cgroup {
+            let req = RestoreRequest {
+                bundle: bundle.clone(),
+                rootfs: rootfs_abs,
+                freezer_cgroup: None,
+                external_mounts,
+                inherit_fds,
+                prepare_mounts,
+                opts: opts.clone(),
+            };
+            match crun_criu::restore(&req) {
+                Ok(pid) => (String::new(), String::new(), pid),
+                Err(e) => {
+                    let _ = store.delete_status(id);
+                    return Err(e.into());
                 }
             }
-        }
+        } else if self.systemd_cgroup {
+            restore_with_systemd_proxy(
+                self,
+                id,
+                &bundle,
+                &rootfs_abs,
+                cgroups_path,
+                resources,
+                subgroup,
+                external_mounts,
+                inherit_fds,
+                prepare_mounts,
+                &opts,
+            )?
+        } else {
+            let (cgroup_rel, _cgroup_abs, _created) =
+                crun_cgroup::precreate_cgroup(id, cgroups_path).unwrap_or_else(|_| {
+                    (
+                        crun_cgroup::make_cgroup_path(cgroups_path, id),
+                        PathBuf::new(),
+                        false,
+                    )
+                });
+            let freezer = freezer_cgroup_path(&cgroup_rel);
+            let req = RestoreRequest {
+                bundle: bundle.clone(),
+                rootfs: rootfs_abs,
+                freezer_cgroup: freezer,
+                external_mounts,
+                inherit_fds,
+                prepare_mounts,
+                opts: opts.clone(),
+            };
+            let pid = match crun_criu::restore(&req) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    let _ = store.delete_status(id);
+                    return Err(e.into());
+                }
+            };
+            if !cgroup_rel.is_empty() {
+                let _ = crun_cgroup::move_process_to_cgroup(pid, &cgroup_rel, None);
+                if let Some(res) = resources {
+                    let _ = crun_cgroup::update_cgroup_resources(&cgroup_rel, res);
+                }
+            }
+            (cgroup_rel, String::new(), pid)
+        };
 
         let starttime = read_pid_stat(i64::from(pid))
             .map(|s| {
@@ -165,7 +224,7 @@ impl RuntimeContext {
             pid: i64::from(pid),
             process_start_time: starttime,
             cgroup_path: cgroup_rel,
-            scope: String::new(),
+            scope,
             rootfs: rootfs_rel.to_string(),
             systemd_cgroup: self.systemd_cgroup,
             bundle: bundle.to_string_lossy().into_owned(),
@@ -202,11 +261,190 @@ impl RuntimeContext {
     }
 }
 
-fn collect_external_mounts(
-    container: &Container,
+/// Systemd needs a live process before a scope can be created. Fork a proxy,
+/// enter the scope with it, move it under `.proxy-crun`, restore into the
+/// parent cgroup, then kill the proxy (C `restore_proxy_process`).
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn restore_with_systemd_proxy(
+    ctx: &RuntimeContext,
+    id: &str,
     bundle: &Path,
-    rootfs_rel: &str,
-) -> Vec<(String, String)> {
+    rootfs_abs: &Path,
+    cgroups_path: Option<&str>,
+    resources: Option<&crun_oci_spec::LinuxResources>,
+    subgroup: Option<&str>,
+    external_mounts: Vec<(String, String)>,
+    inherit_fds: Vec<(i32, String)>,
+    prepare_mounts: Vec<RestoreMount>,
+    opts: &CheckpointRestoreOptions,
+) -> Result<(String, String, i32)> {
+    use libcrun_sys::{ForkResult, fork};
+
+    let (r, w): (OwnedFd, OwnedFd) =
+        libcrun_sys::rustix::pipe::pipe_with(libcrun_sys::rustix::pipe::PipeFlags::CLOEXEC)
+            .map_err(|e| Error::Message(format!("restore proxy pipe: {e}")))?;
+
+    let proxy_pid = match fork().map_err(|e| Error::Message(format!("restore proxy fork: {e}")))? {
+        ForkResult::Parent(pid) => {
+            drop(r);
+            pid.as_raw_nonzero().get()
+        }
+        ForkResult::Child => {
+            drop(w);
+            // Block until the parent closes the write end or kills us.
+            let mut buf = [0_u8; 1];
+            let mut reader = std::fs::File::from(r);
+            let _ = reader.read(&mut buf);
+            std::process::exit(0);
+        }
+    };
+    let write_keep_alive = w;
+
+    let st = crun_cgroup::enter_systemd(id, cgroups_path, proxy_pid, resources, false, subgroup)
+        .map_err(|e| Error::Message(e.to_string()))?;
+
+    let target_cgroup = st.path.clone();
+    let scope = st.scope.clone();
+    let proxy_cgroup = format!("{}/.proxy-crun", target_cgroup.trim_end_matches('/'));
+    let abs_proxy = Path::new(crun_cgroup::CGROUP_ROOT).join(proxy_cgroup.trim_start_matches('/'));
+    let _ = fs::create_dir_all(&abs_proxy);
+    if let Err(e) = crun_cgroup::move_process_to_cgroup(proxy_pid, &proxy_cgroup, None) {
+        terminate_proxy_best_effort(proxy_pid, &proxy_cgroup);
+        return Err(Error::Message(e.to_string()));
+    }
+
+    let freezer = freezer_cgroup_path(&target_cgroup);
+    let req = RestoreRequest {
+        bundle: bundle.to_path_buf(),
+        rootfs: rootfs_abs.to_path_buf(),
+        freezer_cgroup: freezer,
+        external_mounts,
+        inherit_fds,
+        prepare_mounts,
+        opts: opts.clone(),
+    };
+    let pid = match crun_criu::restore(&req) {
+        Ok(pid) => pid,
+        Err(e) => {
+            terminate_proxy_best_effort(proxy_pid, &proxy_cgroup);
+            let _ = ctx.store().delete_status(id);
+            return Err(e.into());
+        }
+    };
+
+    // Notify systemd of the real main pid (best-effort; C `send_sd_notify`).
+    send_sd_notify(&format!("MAINPID={pid}"));
+
+    terminate_proxy_best_effort(proxy_pid, &proxy_cgroup);
+    drop(write_keep_alive);
+
+    Ok((target_cgroup, scope, pid))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn restore_with_systemd_proxy(
+    _ctx: &RuntimeContext,
+    _id: &str,
+    _bundle: &Path,
+    _rootfs_abs: &Path,
+    _cgroups_path: Option<&str>,
+    _resources: Option<&crun_oci_spec::LinuxResources>,
+    _subgroup: Option<&str>,
+    _external_mounts: Vec<(String, String)>,
+    _inherit_fds: Vec<(i32, String)>,
+    _prepare_mounts: Vec<RestoreMount>,
+    _opts: &CheckpointRestoreOptions,
+) -> Result<(String, String, i32)> {
+    Err(Error::Message(
+        "systemd restore proxy requires Linux".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_proxy_best_effort(proxy_pid: i32, proxy_cgroup: &str) {
+    use libcrun_sys::rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+
+    if let Some(p) = Pid::from_raw(proxy_pid) {
+        let _ = kill_process(p, Signal::KILL);
+        let mode = crun_cgroup::cgroup_mode().unwrap_or(CgroupMode::Unified);
+        let opts = match mode {
+            CgroupMode::Unified => WaitOptions::empty(),
+            CgroupMode::Legacy | CgroupMode::Hybrid => WaitOptions::NOHANG,
+        };
+        let _ = waitpid(Some(p), opts);
+    }
+    let _ = crun_cgroup::destroy_cgroup_path(proxy_cgroup);
+}
+
+/// Best-effort `sd_notify`-style datagram to `$NOTIFY_SOCKET`.
+#[cfg(target_os = "linux")]
+fn send_sd_notify(msg: &str) {
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    use std::os::unix::net::UnixDatagram;
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return;
+    };
+    if path.starts_with('@') {
+        // Abstract namespace needs a nul-prefixed sockaddr; skip without unsafe.
+        return;
+    }
+    let _ = sock.send_to(msg.as_bytes(), path.as_str());
+}
+
+fn write_restore_seccomp_bpf(container: &Container, state_dir: &Path) -> Result<()> {
+    let Some(seccomp) = container
+        .spec
+        .linux
+        .as_ref()
+        .and_then(|l| l.seccomp.as_ref())
+    else {
+        return Ok(());
+    };
+    let fail_unknown =
+        crate::annotations::seccomp_fail_unknown_syscall(container.spec.annotations.as_ref());
+    let bpf = crun_seccomp::export_seccomp_bpf(seccomp, fail_unknown)
+        .map_err(|e| Error::Message(e.to_string()))?;
+    fs::write(state_dir.join("seccomp.bpf"), bpf)
+        .map_err(|e| Error::Message(format!("write `{}/seccomp.bpf`: {e}", state_dir.display())))?;
+    Ok(())
+}
+
+fn collect_prepare_mounts(container: &Container, bundle: &Path) -> Vec<RestoreMount> {
+    let Some(mounts) = container.spec.mounts.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        let Some(dest) = m.destination.as_deref() else {
+            continue;
+        };
+        let (is_bind, _, nofollow) = is_bind_mount(m.options.as_deref());
+        let source = m.source.as_ref().map(|s| {
+            if Path::new(s).is_absolute() {
+                s.clone()
+            } else {
+                bundle.join(s).to_string_lossy().into_owned()
+            }
+        });
+        out.push(RestoreMount {
+            destination: dest.to_string(),
+            mount_type: m.r#type.clone(),
+            source,
+            is_bind,
+            nofollow,
+        });
+    }
+    out
+}
+
+fn collect_external_mounts(container: &Container, bundle: &Path) -> Vec<(String, String)> {
     let Some(mounts) = container.spec.mounts.as_ref() else {
         return Vec::new();
     };
@@ -233,10 +471,52 @@ fn collect_external_mounts(
         } else {
             bundle.join(source).to_string_lossy().into_owned()
         };
-        let _ = rootfs_rel;
         out.push((key, host));
     }
     out
+}
+
+fn append_masked_path_mounts(
+    container: &Container,
+    store: &crun_status::StatusStore,
+    out: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let Some(masked) = container
+        .spec
+        .linux
+        .as_ref()
+        .and_then(|l| l.masked_paths.as_ref())
+    else {
+        return Ok(());
+    };
+    let mut empty_dir: Option<String> = None;
+    for path in masked {
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            if empty_dir.is_none() {
+                let dir = store.run_dir.join(".empty-directory");
+                fs::create_dir_all(&dir).map_err(|e| {
+                    Error::Message(format!(
+                        "create shared empty directory `{}`: {e}",
+                        dir.display()
+                    ))
+                })?;
+                let s = dir.to_string_lossy().into_owned();
+                // Register the empty dir as its own external mount once (C).
+                out.push((s.clone(), s.clone()));
+                empty_dir = Some(s);
+            }
+            if let Some(ref empty) = empty_dir {
+                out.push((path.clone(), empty.clone()));
+            }
+        } else if meta.is_file() {
+            out.push((path.clone(), "/dev/null".into()));
+        }
+    }
+    Ok(())
 }
 
 fn collect_namespace_inherit_fds(container: &Container) -> Result<Vec<(i32, String)>> {

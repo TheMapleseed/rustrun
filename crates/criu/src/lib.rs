@@ -83,6 +83,17 @@ pub struct CheckpointRequest {
     pub opts: CheckpointRestoreOptions,
 }
 
+/// One OCI mount used to recreate missing destinations under `criu-root`
+/// before CRIU restore (C `prepare_restore_mounts`).
+#[derive(Debug, Clone)]
+pub struct RestoreMount {
+    pub destination: String,
+    pub mount_type: Option<String>,
+    pub source: Option<String>,
+    pub is_bind: bool,
+    pub nofollow: bool,
+}
+
 /// Inputs for a CRIU restore beyond CLI options.
 #[derive(Debug, Clone)]
 pub struct RestoreRequest {
@@ -95,6 +106,8 @@ pub struct RestoreRequest {
     pub external_mounts: Vec<(String, String)>,
     /// Inherit-fd pairs for shared namespaces: `(fd, key)` e.g. `extRootNetNS`.
     pub inherit_fds: Vec<(i32, String)>,
+    /// Mounts used only to ensure destinations exist under the restore root.
+    pub prepare_mounts: Vec<RestoreMount>,
     pub opts: CheckpointRestoreOptions,
 }
 
@@ -320,8 +333,7 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     if req.opts.lazy_pages {
         criu.set_lazy_pages(true);
     }
-    if let (Some(ref addr), Some(port)) = (&req.opts.page_server_address, req.opts.page_server_port)
-    {
+    if let (Some(addr), Some(port)) = (&req.opts.page_server_address, req.opts.page_server_port) {
         criu.set_page_server(addr.clone(), i32::from(port));
     }
     if let Some(fd) = req.opts.status_fd {
@@ -442,6 +454,8 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
             ));
         }
 
+        prepare_restore_mounts(&criu_root, &req.prepare_mounts)?;
+
         let mut criu =
             Criu::new().map_err(|e| CriuError::Message(format!("CRIU init failed: {e}")))?;
         criu.set_images_dir_fd(image_dir.as_raw_fd());
@@ -505,6 +519,127 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
 
     cleanup_criu_root(&criu_root);
     result
+}
+
+/// Recreate missing mount destinations under the restore root (C
+/// `prepare_restore_mounts`). Temporary bind mounts are undone before return.
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn prepare_restore_mounts(root: &Path, mounts: &[RestoreMount]) -> Result<()> {
+    use std::fs;
+
+    use libcrun_sys::rustix::mount::{UnmountFlags, mount_bind, unmount};
+
+    let mut mounted: Vec<PathBuf> = Vec::new();
+    let result = (|| {
+        for m in mounts {
+            if matches!(m.mount_type.as_deref(), Some("cgroup") | Some("cgroup2")) {
+                continue;
+            }
+            if destination_on_tmpfs(&m.destination, mounts) {
+                continue;
+            }
+            if m.nofollow {
+                return Err(CriuError::Message(
+                    "CRIU does not support `src-nofollow` for bind mounts".into(),
+                ));
+            }
+            let is_dir = if m.is_bind {
+                match m.source.as_deref() {
+                    Some(src) => Path::new(src).is_dir(),
+                    None => true,
+                }
+            } else {
+                true
+            };
+            let target = join_under_root(root, &m.destination)?;
+            if is_dir {
+                fs::create_dir_all(&target).map_err(|e| {
+                    CriuError::Message(format!(
+                        "error creating mountpoint `{}`: {e}",
+                        target.display()
+                    ))
+                })?;
+            } else {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        CriuError::Message(format!(
+                            "error creating parent for `{}`: {e}",
+                            target.display()
+                        ))
+                    })?;
+                }
+                if !target.exists() {
+                    fs::File::create(&target).map_err(|e| {
+                        CriuError::Message(format!(
+                            "error creating mountpoint file `{}`: {e}",
+                            target.display()
+                        ))
+                    })?;
+                }
+            }
+            if m.is_bind {
+                let Some(source) = m.source.as_deref() else {
+                    continue;
+                };
+                // Non-recursive: matches C (nested points created into the source).
+                mount_bind(source, &target).map_err(|e| {
+                    CriuError::Message(format!("bind mount `{source}` to `{}`: {e}", m.destination))
+                })?;
+                mounted.push(target);
+            }
+        }
+        Ok(())
+    })();
+
+    for target in mounted.iter().rev() {
+        let _ = unmount(target.as_path(), UnmountFlags::DETACH);
+    }
+    result
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn destination_on_tmpfs(dest: &str, mounts: &[RestoreMount]) -> bool {
+    let dest_len = dest.len();
+    for other in mounts {
+        if other.mount_type.as_deref() != Some("tmpfs") {
+            continue;
+        }
+        let mount_len = other.destination.len();
+        if mount_len < dest_len
+            && dest.as_bytes().get(mount_len) == Some(&b'/')
+            && dest.starts_with(&other.destination)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn join_under_root(root: &Path, dest: &str) -> Result<PathBuf> {
+    let trimmed = dest.trim_start_matches('/');
+    let joined = if trimmed.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(trimmed)
+    };
+    // Reject `..` escapes without requiring the path to exist yet.
+    let mut depth = 0_i32;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(CriuError::Message(format!(
+                        "invalid mount destination `{dest}`"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(joined)
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
@@ -629,6 +764,7 @@ mod tests {
                 freezer_cgroup: None,
                 external_mounts: Vec::new(),
                 inherit_fds: Vec::new(),
+                prepare_mounts: Vec::new(),
                 opts: req.opts.clone(),
             };
             let err = restore(&restore_req).unwrap_err();
