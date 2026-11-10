@@ -182,14 +182,14 @@ pub fn precreate_cgroup(
 
     // C: ensure parent, mkdir leaf, remember only on successful mkdir.
     let newly_created = if mode == CgroupMode::Unified {
-        if let Some(parent) = abs.parent() {
-            if parent != Path::new(CGROUP_ROOT) {
-                let parent_rel = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                if !parent_rel.is_empty() && parent_rel != "/" {
-                    let _ = enable_controllers(parent_rel);
-                }
-                let _ = fs::create_dir_all(parent);
+        if let Some(parent) = abs.parent()
+            && parent != Path::new(CGROUP_ROOT)
+        {
+            let parent_rel = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            if !parent_rel.is_empty() && parent_rel != "/" {
+                let _ = enable_controllers(parent_rel);
             }
+            let _ = fs::create_dir_all(parent);
         }
         match fs::create_dir(&abs) {
             Ok(()) => true,

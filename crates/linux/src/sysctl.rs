@@ -75,12 +75,12 @@ fn validate_sysctl(
             )));
         }
         if rel == "kernel/domainname" {
-            if let Some(d) = domainname.filter(|s| !s.is_empty()) {
-                if d != value {
-                    return Err(SysctlError::Message(format!(
-                        "the sysctl `{key}` conflicts with OCI field `domainname`"
-                    )));
-                }
+            if let Some(d) = domainname.filter(|s| !s.is_empty())
+                && d != value
+            {
+                return Err(SysctlError::Message(format!(
+                    "the sysctl `{key}` conflicts with OCI field `domainname`"
+                )));
             }
             if namespaces_created & clone_flags::NEWUTS != 0 {
                 return Ok(());

@@ -54,8 +54,17 @@ jobs:
         run: ${{ matrix.run }}
 
   crun-rs:
-    name: build crun-rs
+    name: build crun-rs (${{ matrix.features }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - ""
+          - "seccomp,systemd"
+          - "seccomp,wasm"
+          - "seccomp,wasmer"
+          - "seccomp,krun,spin,mono,wasmedge,wamr"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,4 +74,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: build product CLI
-        run: cargo build -p crun --release
+        run: |
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo build -p crun --release --features "${{ matrix.features }}"
+          else
+            cargo build -p crun --release
+          fi
+

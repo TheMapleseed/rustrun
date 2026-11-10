@@ -113,10 +113,10 @@ fn probe_frozen_any(cgroup_path: &str) -> bool {
         ),
     ];
     for (path, marker) in &candidates {
-        if let Ok(data) = fs::read_to_string(path) {
-            if data.contains(marker) {
-                return true;
-            }
+        if let Ok(data) = fs::read_to_string(path)
+            && data.contains(marker)
+        {
+            return true;
         }
     }
     false

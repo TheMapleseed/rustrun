@@ -187,18 +187,20 @@ pub fn set_id_init(linux: Option<&Linux>, process: Option<&Process>) -> Result<(
 
     let mut uid: u32 = 0;
     let mut gid: u32 = 0;
-    if let (Some(linux), Some(process)) = (linux, process) {
-        if let Some(user) = process.user.as_ref() {
-            if let Some(maps) = linux.uid_mappings.as_deref() {
-                if !maps.is_empty() && !root_mapped_in_container(maps) {
-                    uid = user.uid.unwrap_or(0);
-                }
-            }
-            if let Some(maps) = linux.gid_mappings.as_deref() {
-                if !maps.is_empty() && !root_mapped_in_container(maps) {
-                    gid = user.gid.unwrap_or(0);
-                }
-            }
+    if let (Some(linux), Some(process)) = (linux, process)
+        && let Some(user) = process.user.as_ref()
+    {
+        if let Some(maps) = linux.uid_mappings.as_deref()
+            && !maps.is_empty()
+            && !root_mapped_in_container(maps)
+        {
+            uid = user.uid.unwrap_or(0);
+        }
+        if let Some(maps) = linux.gid_mappings.as_deref()
+            && !maps.is_empty()
+            && !root_mapped_in_container(maps)
+        {
+            gid = user.gid.unwrap_or(0);
         }
     }
     if uid == u32::MAX || gid == u32::MAX {

@@ -101,7 +101,7 @@ pub fn make_runtime_mounts(
 
     run_in_owner_and_mntns(&owner_fd, &mntns_fd, false, || {
         chroot_to_rootfd(&root_fd)?;
-        for (m, pre) in mounts.iter().zip(prepared.into_iter()) {
+        for (m, pre) in mounts.iter().zip(prepared) {
             let Some(fd) = pre else {
                 continue;
             };

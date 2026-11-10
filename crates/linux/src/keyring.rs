@@ -20,10 +20,10 @@ impl std::error::Error for KeyringError {}
 /// Best-effort: missing `keyctl` (`ENOSYS`) is ignored with a warning, matching C.
 #[cfg(target_os = "linux")]
 pub fn create_keyring(name: Option<&str>, selinux_label: Option<&str>) -> Result<(), KeyringError> {
-    if let Some(label) = selinux_label {
-        if let Ok(()) = std::fs::write("/proc/self/attr/keycreate", label.as_bytes()) {
-            // label applied; reset below after join.
-        }
+    if let Some(label) = selinux_label
+        && let Ok(()) = std::fs::write("/proc/self/attr/keycreate", label.as_bytes())
+    {
+        // label applied; reset below after join.
     }
 
     match libcrun_sys::keyctl_join_session_keyring(name) {

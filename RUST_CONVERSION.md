@@ -288,6 +288,22 @@ smoke on cgroup v2 rootless and rootful.
 **Exit:** Documented handler matrix; CI covers at least one Wasm handler and
 krun build flavor.
 
+#### Handler support matrix (Rust `crun-rs`)
+
+| Handler | Cargo feature | Engine linkage | `run` status |
+|---------|---------------|----------------|--------------|
+| wasmtime (`wasm` alias) | `wasm` | crates.io `wasmtime` 50 + `wasmtime-wasi` p1 | linked |
+| wasmer (`wasm` alias) | `wasmer` | crates.io `wasmer` 7.5 + `wasmer-wasix` 0.705 | linked |
+| wasmedge (`wasm` alias) | `wasmedge` | feature tag + plugin-dir mount | fail-closed (no safe Wasmedge binding yet) |
+| wamr (`wasm` alias) | `wamr` | feature tag | fail-closed |
+| spin | `spin` | host `/usr/local/bin/spin` bind + exec | linked when host binary present |
+| dotnet (Mono) | `mono` | `/etc/mono` + `/usr/lib/mono` mounts | fail-closed (no safe libmono binding yet) |
+| krun | `krun` | config dump + kvm/sev/nitro device allow | fail-closed (no safe libkrun binding yet) |
+
+Build examples: `cargo build -p crun --features seccomp,wasm` (and likewise
+`wasmer`, `krun`, …). CI builds these feature sets in `.github/workflows/rust.yml`.
+Workspace MSRV is **1.97**.
+
 ### Milestone 5 — CRIU + bindings + C removal (4–8 weeks)
 
 - Checkpoint/restore options struct parity and CRIU integration tests.

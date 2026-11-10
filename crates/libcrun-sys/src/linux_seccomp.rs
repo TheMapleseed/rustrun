@@ -30,7 +30,7 @@ struct SockFprog {
 /// fd is the userspace notification listener (caller owns it). Otherwise
 /// returns `Ok(None)`.
 pub fn seccomp_set_mode_filter(bpf: &[u8], flags: u32) -> Result<Option<OwnedFd>, Errno> {
-    if bpf.len() % 8 != 0 {
+    if !bpf.len().is_multiple_of(8) {
         return Err(Errno::INVAL);
     }
     let ninsn = bpf.len() / 8;

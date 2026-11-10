@@ -119,7 +119,7 @@ pub fn install_signal_forwarder(pid: i32) -> Result<(), Errno> {
         #[allow(unsafe_code)]
         let ret = unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = forward_signal_handler as libc::sighandler_t;
+            sa.sa_sigaction = forward_signal_handler as *const () as libc::sighandler_t;
             sa.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut sa.sa_mask);
             libc::sigaction(sig, &sa, std::ptr::null_mut())

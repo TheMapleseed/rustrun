@@ -64,11 +64,11 @@ pub fn set_container_groups(
     let additional = user.additional_gids.as_deref().unwrap_or(&[]);
     let can = can_setgroups(annotations)?;
     if !can {
-        if let Some(v) = annotation_value(annotations, "run.oci.keep_original_groups") {
-            if v != "0" {
-                // Keep host groups; uid/gid still applied by caps path.
-                return Ok(());
-            }
+        if let Some(v) = annotation_value(annotations, "run.oci.keep_original_groups")
+            && v != "0"
+        {
+            // Keep host groups; uid/gid still applied by caps path.
+            return Ok(());
         }
         let primary = user.gid.unwrap_or(0);
         for &g in additional {

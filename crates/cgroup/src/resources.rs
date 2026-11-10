@@ -104,15 +104,15 @@ fn write_memory(dir: &Path, cgroup2: bool, memory: &LinuxMemory) -> Result<(), C
         write_file_ignore_enoent(&dir.join(name), &cg_limit(swap_val, cgroup2))?;
     }
 
-    if let Some(limit) = memory.limit {
-        if !wrote_limit {
-            let name = if cgroup2 {
-                "memory.max"
-            } else {
-                "memory.limit_in_bytes"
-            };
-            write_file(&dir.join(name), &cg_limit(limit, cgroup2))?;
-        }
+    if let Some(limit) = memory.limit
+        && !wrote_limit
+    {
+        let name = if cgroup2 {
+            "memory.max"
+        } else {
+            "memory.limit_in_bytes"
+        };
+        write_file(&dir.join(name), &cg_limit(limit, cgroup2))?;
     }
 
     if memory.kernel.is_some() && cgroup2 {

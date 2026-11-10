@@ -62,10 +62,10 @@ pub fn recv_fd_payload(
     let ret = recvmsg(socket, &mut iov, &mut cmsg, RecvFlags::empty())?;
     let mut fd = None;
     for msg in cmsg.drain() {
-        if let RecvAncillaryMessage::ScmRights(mut fds) = msg {
-            if let Some(got) = fds.next() {
-                fd = Some(got);
-            }
+        if let RecvAncillaryMessage::ScmRights(mut fds) = msg
+            && let Some(got) = fds.next()
+        {
+            fd = Some(got);
         }
     }
     Ok((fd, ret.bytes))

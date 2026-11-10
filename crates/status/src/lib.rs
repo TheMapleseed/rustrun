@@ -144,10 +144,10 @@ pub fn validate_id(id: &str) -> Result<(), StatusError> {
 
 /// Resolve the run directory the same way as C `get_run_directory`.
 pub fn resolve_run_directory(state_root: Option<&str>) -> PathBuf {
-    if let Some(root) = state_root {
-        if !root.is_empty() {
-            return PathBuf::from(root);
-        }
+    if let Some(root) = state_root
+        && !root.is_empty()
+    {
+        return PathBuf::from(root);
     }
     PathBuf::from(default_run_directory(
         std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
@@ -500,10 +500,10 @@ fn cgroup_paused(status: &StatusFile) -> bool {
         ),
     ];
     for (path, marker) in &candidates {
-        if let Ok(data) = fs::read_to_string(path) {
-            if data.contains(marker) {
-                return true;
-            }
+        if let Ok(data) = fs::read_to_string(path)
+            && data.contains(marker)
+        {
+            return true;
         }
     }
     false

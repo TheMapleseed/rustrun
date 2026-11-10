@@ -510,18 +510,18 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 Each handler: Cargo feature, FFI bindings, CI job or documented manual test, no stub that claims support without linkage.
 
 - [x] **M4.4.1a** wasmedge — feature tag / selection / plugin-dir bind-mount; `run` fail-closed until safe Wasmedge binding (C used `dlopen`)
-- [x] **M4.4.2** wasmer — handler registration + can_handle + WASIX run via crates.io `wasmer` 6 / `wasmer-wasix` 0.601 (feature `wasmer`; Wasmer 4 blocked by `wat` conflict with Wasmtime 34)
-- [x] **M4.4.3** wasmtime — handler registration + can_handle/open_tree + WASI run via crates.io `wasmtime`/`wasmtime-wasi` (feature `wasm`)
+- [x] **M4.4.2** wasmer — handler registration + can_handle + WASIX run via crates.io `wasmer` 7.5 / `wasmer-wasix` 0.705 (feature `wasmer`)
+- [x] **M4.4.3** wasmtime — handler registration + can_handle/open_tree + WASI p1 run via crates.io `wasmtime`/`wasmtime-wasi` 50.0.1 (feature `wasm`)
 - [x] **M4.4.4a** wamr — feature tag / selection; `run` fail-closed until safe WAMR binding
 - [x] **M4.4.5** spin — host `/usr/local/bin/spin` probe, entrypoint=`/` selection, rootfs bind-mount, `spin up` exec (feature `spin`)
 - [x] **M4.4.6a** mono/dotnet — name=`dotnet`, `.NET:mono` tag, `/etc/mono`+`/usr/lib/mono` mounts; `run` fail-closed until safe libmono binding
-- [x] **M4.4.7a** krun — feature tag / annotation selection / `.krun_config.json` drop / host char-device allow-list; `run` fail-closed until safe libkrun binding
-- [ ] **M4.4.8** Docs: `docs/wasm-*.md`, `docs/mono-example.md` updated for Rust build flags
-- [ ] **M4.4.9** CI: at least one Wasm handler build + krun-build job equivalent to `tests/krun-build` / `tests/wasmedge-build`
+- [x] **M4.4.7a** krun — feature tag / annotation selection / CVE-2025-24965 config dump / kvm+sev+nitro device allow+create; `run` fail-closed until safe libkrun binding
+- [x] **M4.4.8** Docs: `docs/wasm-*.md`, `docs/mono-example.md` updated for Rust build flags
+- [x] **M4.4.9** CI: `.github/workflows/rust.yml` builds `wasm` / `wasmer` / `krun,spin,mono,wasmedge,wamr` feature matrices
 
 ### M4.5 Milestone 4 verification
 
-- [ ] **M4.5.1** Handler support matrix table published in README or `RUST_CONVERSION.md`
+- [x] **M4.5.1** Handler support matrix table published in `RUST_CONVERSION.md`
 - [ ] **M4.5.2** Mark Milestone 4 `DONE`
 
 ---

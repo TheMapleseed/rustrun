@@ -126,11 +126,11 @@ fn resctl_create(name: &str, explicit: bool, rdt: &LinuxIntelRdt) -> Result<bool
     let exist = path.exists();
     let mut l3 = rdt.l3_cache_schema.as_deref();
     let cleaned;
-    if let Some(schema) = l3 {
-        if schema.contains("MB:") {
-            cleaned = clean_l3_cache_schema(schema);
-            l3 = Some(cleaned.as_str());
-        }
+    if let Some(schema) = l3
+        && schema.contains("MB:")
+    {
+        cleaned = clean_l3_cache_schema(schema);
+        l3 = Some(cleaned.as_str());
     }
     let mb = rdt.mem_bw_schema.as_deref();
     let schemata_empty = rdt.schemata.as_ref().map(|s| s.is_empty()).unwrap_or(true);

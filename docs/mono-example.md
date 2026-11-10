@@ -54,3 +54,13 @@ hello
 
 #### Known-Issues
 * Crun-mono containers needs user namespace for containers so with podman use `--userns=auto` or `--userns=keep-id`.
+
+## Rust build flags
+
+```console
+cargo build -p crun --release --features seccomp,mono
+```
+
+The Rust handler registers as `dotnet` (feature tag `.NET:mono`). Full Mono
+JIT still needs a safe `libmono` binding; until then `run` fails closed after
+selection / host directory bind-mounts.

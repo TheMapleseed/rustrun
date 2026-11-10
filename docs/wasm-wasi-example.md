@@ -52,3 +52,19 @@ $ buildah build --platform=wasi/wasm -t mywasm-image .
 $ podman run mywasm-image:latest
 This is from a main function from a wasm module
 ```
+
+## Rust build flags
+
+The Rust product binary (`crun-rs`) enables Wasm handlers via Cargo features
+(MSRV **1.97**+):
+
+```console
+# Wasmtime WASI (default Wasm handler name/alias)
+cargo build -p crun --release --features seccomp,wasm
+
+# Wasmer WASIX
+cargo build -p crun --release --features seccomp,wasmer
+
+# Selection / feature-tag scaffolds (fail closed at run until native bindings land)
+cargo build -p crun --release --features seccomp,wasmedge,wamr
+```

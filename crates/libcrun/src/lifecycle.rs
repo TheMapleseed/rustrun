@@ -66,20 +66,20 @@ impl RuntimeContext {
         }
 
         let config_path = store.state_dir(id)?.join("config.json");
-        if let Ok(json) = std::fs::read_to_string(&config_path) {
-            if let Ok(spec) = crate::oci_spec::Spec::from_json(&json) {
-                let _ = crate::hooks::run_poststop_hooks(
-                    spec.hooks.as_ref(),
-                    id,
-                    status.pid,
-                    &status.bundle,
-                    &spec,
-                );
-                let _ = crun_linux::destroy_intelrdt(
-                    id,
-                    spec.linux.as_ref().and_then(|l| l.intel_rdt.as_ref()),
-                );
-            }
+        if let Ok(json) = std::fs::read_to_string(&config_path)
+            && let Ok(spec) = crate::oci_spec::Spec::from_json(&json)
+        {
+            let _ = crate::hooks::run_poststop_hooks(
+                spec.hooks.as_ref(),
+                id,
+                status.pid,
+                &status.bundle,
+                &spec,
+            );
+            let _ = crun_linux::destroy_intelrdt(
+                id,
+                spec.linux.as_ref().and_then(|l| l.intel_rdt.as_ref()),
+            );
         }
 
         if status.systemd_cgroup && !status.scope.is_empty() {

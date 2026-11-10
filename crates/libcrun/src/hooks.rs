@@ -89,10 +89,10 @@ fn run_one_hook(
         .as_deref()
         .ok_or_else(|| Error::Message(format!("{name} hook #{index}: missing path")))?;
     let mut cmd = Command::new(path);
-    if let Some(ref args) = hook.args {
-        if args.len() > 1 {
-            cmd.args(&args[1..]);
-        }
+    if let Some(ref args) = hook.args
+        && args.len() > 1
+    {
+        cmd.args(&args[1..]);
     }
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);

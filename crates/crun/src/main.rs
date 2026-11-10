@@ -488,10 +488,10 @@ fn cmd_delete(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
             }
         };
         for row in rows {
-            if re.is_match(&row.id) {
-                if let Err(e) = ctx.delete(&row.id, force) {
-                    eprintln!("crun delete: {e}");
-                }
+            if re.is_match(&row.id)
+                && let Err(e) = ctx.delete(&row.id, force)
+            {
+                eprintln!("crun delete: {e}");
             }
         }
         return ExitCode::SUCCESS;

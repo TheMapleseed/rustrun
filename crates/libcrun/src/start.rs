@@ -34,21 +34,21 @@ impl RuntimeContext {
 
         // C: poststart failures fail start and force-delete the container.
         let config_path = dir.join("config.json");
-        if let Ok(json) = std::fs::read_to_string(&config_path) {
-            if let Ok(spec) = crate::oci_spec::Spec::from_json(&json) {
-                let stdin =
-                    crate::hooks::hook_state_json(&spec, id, status.pid, &status.bundle, "running");
-                if let Err(e) = crate::hooks::run_named_hooks(
-                    spec.hooks.as_ref(),
-                    "poststart",
-                    false,
-                    Some(std::path::Path::new(&status.bundle)),
-                    &stdin,
-                    spec.annotations.as_ref(),
-                ) {
-                    let _ = self.delete(id, true);
-                    return Err(e);
-                }
+        if let Ok(json) = std::fs::read_to_string(&config_path)
+            && let Ok(spec) = crate::oci_spec::Spec::from_json(&json)
+        {
+            let stdin =
+                crate::hooks::hook_state_json(&spec, id, status.pid, &status.bundle, "running");
+            if let Err(e) = crate::hooks::run_named_hooks(
+                spec.hooks.as_ref(),
+                "poststart",
+                false,
+                Some(std::path::Path::new(&status.bundle)),
+                &stdin,
+                spec.annotations.as_ref(),
+            ) {
+                let _ = self.delete(id, true);
+                return Err(e);
             }
         }
         Ok(())

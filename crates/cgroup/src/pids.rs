@@ -30,10 +30,10 @@ fn read_pid_file(path: &Path, into: &mut BTreeSet<i32>) -> Result<(), CgroupErro
         }
     };
     for line in data.lines() {
-        if let Ok(pid) = line.trim().parse::<i32>() {
-            if pid > 0 {
-                into.insert(pid);
-            }
+        if let Ok(pid) = line.trim().parse::<i32>()
+            && pid > 0
+        {
+            into.insert(pid);
         }
     }
     Ok(())

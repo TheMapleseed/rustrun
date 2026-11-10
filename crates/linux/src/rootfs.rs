@@ -239,10 +239,10 @@ fn topmost_fstype(path: &str) -> Option<String> {
         if parts[4] != path && parts[4] != canon.as_str() {
             continue;
         }
-        if let Some(dash) = parts.iter().position(|p| *p == "-") {
-            if let Some(fstype) = parts.get(dash + 1) {
-                found = Some((*fstype).to_string());
-            }
+        if let Some(dash) = parts.iter().position(|p| *p == "-")
+            && let Some(fstype) = parts.get(dash + 1)
+        {
+            found = Some((*fstype).to_string());
         }
     }
     found
@@ -528,10 +528,10 @@ fn mount_oci_cgroup_from(
     // bind under a user namespace).
     {
         let rdonly = options.flags & ms::RDONLY != 0;
-        if let Ok(fd) = crate::mount::get_bind_mount(None, src, true, rdonly, false, ms::PRIVATE) {
-            if move_bind_onto_dest(&fd, Path::new(target), false).is_ok() {
-                return Ok(());
-            }
+        if let Ok(fd) = crate::mount::get_bind_mount(None, src, true, rdonly, false, ms::PRIVATE)
+            && move_bind_onto_dest(&fd, Path::new(target), false).is_ok()
+        {
+            return Ok(());
         }
     }
     let bind = crate::mount_flags::ParsedMountOptions {
@@ -628,12 +628,12 @@ pub fn apply_mount_with_opts(
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::symlink_metadata(&target) {
-                if meta.file_type().is_dir() {
-                    options
-                        .data
-                        .push(format!("mode={:o}", meta.permissions().mode() & 0o7777));
-                }
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.file_type().is_dir()
+            {
+                options
+                    .data
+                    .push(format!("mode={:o}", meta.permissions().mode() & 0o7777));
             }
         }
     }
@@ -744,17 +744,18 @@ pub fn apply_mount_with_opts(
     }
 
     // force_cgroup_v1: replace matching cgroup destination with name=systemd layout.
-    if let Some(v1_dest) = opts.force_cgroup_v1_dest {
-        if dest_s == v1_dest || dest_s.trim_end_matches('/') == v1_dest.trim_end_matches('/') {
-            return mount_cgroup_systemd_v1(&target.to_string_lossy(), &options);
-        }
+    if let Some(v1_dest) = opts.force_cgroup_v1_dest
+        && (dest_s == v1_dest || dest_s.trim_end_matches('/') == v1_dest.trim_end_matches('/'))
+    {
+        return mount_cgroup_systemd_v1(&target.to_string_lossy(), &options);
     }
 
     // Attach mount label into data when context_type is set (classic mount(2) path).
-    if let (Some(ctype), Some(label)) = (opts.context_type, opts.mount_label) {
-        if !ctype.is_empty() && !label.is_empty() {
-            options.data.push(format!("{ctype}=\"{label}\""));
-        }
+    if let (Some(ctype), Some(label)) = (opts.context_type, opts.mount_label)
+        && !ctype.is_empty()
+        && !label.is_empty()
+    {
+        options.data.push(format!("{ctype}=\"{label}\""));
     }
 
     match fstype {

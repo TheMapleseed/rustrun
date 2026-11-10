@@ -352,26 +352,26 @@ fn append_resource_props(
             let v = if limit < 0 { u64::MAX } else { limit as u64 };
             props.push(("MemoryMax".into(), ov(v)?));
         }
-        if let Some(res) = mem.reservation {
-            if res >= 0 {
-                props.push(("MemoryLow".into(), ov(res as u64)?));
-            }
+        if let Some(res) = mem.reservation
+            && res >= 0
+        {
+            props.push(("MemoryLow".into(), ov(res as u64)?));
         }
-        if let Some(swap) = mem.swap {
-            if let Some(v) = memory_swap_max(mem.limit, swap)? {
-                props.push(("MemorySwapMax".into(), ov(v)?));
-            }
+        if let Some(swap) = mem.swap
+            && let Some(v) = memory_swap_max(mem.limit, swap)?
+        {
+            props.push(("MemorySwapMax".into(), ov(v)?));
         }
         if let Some(unified) = resources.unified.as_ref() {
-            if mem.limit.is_none() {
-                if let Some(v) = parse_unified_u64(unified.get("memory.max")) {
-                    props.push(("MemoryMax".into(), ov(v)?));
-                }
+            if mem.limit.is_none()
+                && let Some(v) = parse_unified_u64(unified.get("memory.max"))
+            {
+                props.push(("MemoryMax".into(), ov(v)?));
             }
-            if mem.reservation.is_none() {
-                if let Some(v) = parse_unified_u64(unified.get("memory.low")) {
-                    props.push(("MemoryLow".into(), ov(v)?));
-                }
+            if mem.reservation.is_none()
+                && let Some(v) = parse_unified_u64(unified.get("memory.low"))
+            {
+                props.push(("MemoryLow".into(), ov(v)?));
             }
             if let Some(v) = parse_unified_u64(unified.get("memory.min")) {
                 props.push(("MemoryMin".into(), ov(v)?));
