@@ -10,11 +10,33 @@ dnf -y install \
   python3 git curl rsync util-linux \
   libseccomp-devel libcap-devel yajl-devel systemd-devel \
   json-c-devel glibc-static \
-  rust cargo \
   >/tmp/dnf.log 2>&1 || {
   tail -80 /tmp/dnf.log
   exit 1
 }
+
+# Workspace MSRV is 1.97+ (Wasmtime 50 / Wasmer 7). Prefer rustup over
+# distro rust packages, which lag too far behind on Fedora. Install the
+# toolchain into $HOME/.cargo even when CARGO_HOME points at a shared cache.
+if ! command -v rustup >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+  echo "==> installing rustup (stable)"
+  saved_cargo_home="${CARGO_HOME-}"
+  unset CARGO_HOME
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal
+  # shellcheck disable=SC1091
+  source "$HOME/.cargo/env"
+  if [[ -n "$saved_cargo_home" ]]; then
+    export CARGO_HOME="$saved_cargo_home"
+  fi
+fi
+# shellcheck disable=SC1091
+[[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
+export PATH="${HOME}/.cargo/bin:${PATH}"
+if [[ -f rust-toolchain.toml ]]; then
+  rustup show >/dev/null
+fi
+
 
 # OrbStack/Docker Desktop share the Mac tree via virtiofs/9p. Bind-mounts of
 # those paths inside a new mount namespace often fail with ENOENT. Copy onto

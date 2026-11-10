@@ -5,7 +5,7 @@ Companion to [RUST_CONVERSION.md](RUST_CONVERSION.md) and
 
 ## Edition and toolchain
 
-- Edition **2024**; workspace `rust-version` (MSRV) is **1.85**.
+- Edition **2024**; workspace `rust-version` (MSRV) is **1.97** (Wasmtime 50 / Wasmer 7).
 - `panic = "abort"` in dev and release.
 
 ## Architecture (product binary)

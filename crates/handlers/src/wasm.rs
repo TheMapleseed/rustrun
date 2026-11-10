@@ -44,13 +44,12 @@ impl Handler for WasmtimeHandler {
 
 fn run_wasmtime(pathname: &str, args: &[String]) -> Result<()> {
     use wasmtime::{Engine, Linker, Module, Store};
-    use wasmtime_wasi::p2::WasiCtxBuilder;
-    use wasmtime_wasi::preview1::{self, WasiP1Ctx};
-    use wasmtime_wasi::{DirPerms, FilePerms, I32Exit};
+    use wasmtime_wasi::p1::{self, WasiP1Ctx};
+    use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
 
     let engine = Engine::default();
     let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
-    preview1::add_to_linker_sync(&mut linker, |t| t)
+    p1::add_to_linker_sync(&mut linker, |t| t)
         .map_err(|e| HandlerError::Message(format!("failed to link wasi: {e}")))?;
 
     let mut builder = WasiCtxBuilder::new();
@@ -65,7 +64,7 @@ fn run_wasmtime(pathname: &str, args: &[String]) -> Result<()> {
         }
     }
     builder
-        .preopened_dir(".", ".", DirPerms::all(), FilePerms::all())
+        .preopened_dir(".", ".", FsPerms::ReadWrite)
         .map_err(|e| HandlerError::Message(format!("failed to preopen `.`: {e}")))?;
     let wasi = builder.build_p1();
     let mut store = Store::new(&engine, wasi);
