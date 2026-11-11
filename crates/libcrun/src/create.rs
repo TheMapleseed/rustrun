@@ -586,12 +586,20 @@ fn create_linux(
         seccomp_cfg.and_then(|s| s.listener_path.as_deref()),
     )?;
 
+    // C `block_signals` before clone/fork so the child inherits a blocked mask
+    // until the init entrypoint unblocks.
+    libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
+
     let (fork_result, joined_cgroup) =
         clone3_or_fork(cgroup_fd).map_err(|e| Error::Message(format!("clone3/fork: {e}")))?;
     drop(cgroup_file);
 
     match fork_result {
         ForkResult::Parent(child) => {
+            // C keeps signals blocked and drains them via signalfd in
+            // `wait_for_process`. Until that path is ported, unblock so the
+            // sigaction forwarder can deliver SIGUSR1/SIGINT to the init.
+            let _ = libcrun_sys::unblock_all_signals();
             drop(state_dir_fd);
             drop(rootfs_fd);
             drop(mount_fd_child);
@@ -880,6 +888,9 @@ fn create_linux(
                 b
             });
             let child_result = (|| -> Result<()> {
+                // C entrypoint `unblock_signals` once the init process is running.
+                libcrun_sys::unblock_all_signals()
+                    .map_err(|e| Error::Message(format!("unblock signals: {e}")))?;
                 drop(mount_fd_parent);
                 // Prefer the cwd-relative rootfs (C). If CLONE_INTO_CGROUP left
                 // the nested runtime's mount domain, fall back to the O_PATH fd

@@ -452,6 +452,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.9.2** `exec_with_options` parity (`merge_env`, process.json, LSM, cpu affinity final, detach+tty console-socket check)
 - [x] **M3.9.2b** Exec parent helper: `execCPUAffinity.initial` before cgroup join, then scheduler / final affinity / intelrdt MOVE / io_priority (C `join_process_parent_helper`; `resources-unified-exec-cgroup-with-initial-cpu-affinity`)
 - [x] **M3.9.2c** Exec pre-join: inherit empty `process.rlimits` from container config; `set_rlimits` + `set_mempolicy` before fork; `linux.personality` in grandchild (C `libcrun_container_exec`)
+- [x] **M3.9.2d** `block_signals` / `unblock_signals` + `PR_SET_DUMPABLE` on create/exec (child inherits blocked mask; parent unblocks after fork until signalfd `wait_for_process` is ported)
 - [x] **M3.9.3** Keep `tests/test_exec.py` green
 - [x] **M3.9.4a** `run.oci.pidfd_receiver` annotation → `pidfd_open` + SCM_RIGHTS (`test_annotations.py`)
 

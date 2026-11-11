@@ -86,6 +86,59 @@ pub fn set_child_subreaper() -> Result<(), Errno> {
     if ret < 0 { Err(errno_last()) } else { Ok(()) }
 }
 
+/// `prctl(PR_SET_DUMPABLE, dumpable)` — control core dumps / `/proc/self` access.
+pub fn set_dumpable(dumpable: bool) -> Result<(), Errno> {
+    let v = if dumpable { 1_isize } else { 0_isize };
+    // SAFETY: PR_SET_DUMPABLE with a 0/1 arg; remaining args unused.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, v, 0, 0, 0) };
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+}
+
+/// Block all signals (C `block_signals` via `sigprocmask(SIG_BLOCK, fillset)`).
+pub fn block_all_signals() -> Result<(), Errno> {
+    // SAFETY: stack-allocated sigset_t filled then passed to sigprocmask.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigfillset(mask.as_mut_ptr()) < 0 {
+            return Err(errno_last());
+        }
+        if libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut()) < 0 {
+            return Err(errno_last());
+        }
+    }
+    Ok(())
+}
+
+/// Unblock all signals and reset handlers to `SIG_DFL` (C `unblock_signals`).
+pub fn unblock_all_signals() -> Result<(), Errno> {
+    // SAFETY: fillset + sigprocmask + per-signal sigaction(SIG_DFL).
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigfillset(mask.as_mut_ptr()) < 0 {
+            return Err(errno_last());
+        }
+        if libc::sigprocmask(libc::SIG_UNBLOCK, mask.as_ptr(), std::ptr::null_mut()) < 0 {
+            return Err(errno_last());
+        }
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = libc::SIG_DFL;
+        // Linux `_NSIG` is 64; EINVAL for unused slots is ignored (C parity).
+        for sig in 1..64 {
+            let ret = libc::sigaction(sig, &act, std::ptr::null_mut());
+            if ret < 0 {
+                let e = errno_last();
+                if e != Errno::INVAL {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 static FORWARD_TO_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Signal handler that re-sends the signal to [`FORWARD_TO_PID`].

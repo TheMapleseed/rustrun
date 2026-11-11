@@ -229,6 +229,11 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
     if let Some(score) = process.oom_score_adj {
         crun_linux::set_oom_score_adj(score).map_err(|e| Error::Message(e.to_string()))?;
     }
+    // C `block_signals` then `PR_SET_DUMPABLE, 0` before join (after oom so
+    // /proc/self/oom_score_adj is still writable).
+    libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
+    libcrun_sys::set_dumpable(false)
+        .map_err(|e| Error::Message(format!("prctl unset dumpable: {e}")))?;
 
     if let Some(ref sub) = opts.cgroup {
         // C `path_has_dot_dot_component`.
@@ -461,6 +466,10 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                         if i32::from_ne_bytes(unblock) < 0 {
                             return Err(Error::Message("exec parent setup failed".into()));
                         }
+
+                        // C `unblock_signals` in the exec grandchild after parent setup.
+                        libcrun_sys::unblock_all_signals()
+                            .map_err(|e| Error::Message(format!("unblock signals: {e}")))?;
 
                         libcrun_sys::rustix::process::setsid()
                             .map_err(|e| Error::Message(format!("setsid: {e}")))?;
