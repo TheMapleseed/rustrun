@@ -102,7 +102,10 @@ pub use sysctl::{SysctlError, set_oom_score_adj, set_sysctl};
 pub use terminal::{
     TerminalError, new_terminal, send_master_to_console_socket, set_terminal, setup_size,
 };
-pub use terminal_proxy::{ProxyError, wait_with_terminal_proxy, wait_with_terminal_proxy_notify};
+pub use terminal_proxy::{
+    ProxyError, wait_with_terminal_proxy, wait_with_terminal_proxy_full,
+    wait_with_terminal_proxy_notify,
+};
 pub use timens::{TimensError, apply_time_offsets};
 pub use userns::{
     UsernsError, format_default_id_mapping, set_id_init, write_id_mappings,

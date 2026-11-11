@@ -1873,35 +1873,6 @@ fn wait_container_exit(pid: i64) -> Result<i32> {
     )
 }
 
-#[cfg(target_os = "linux")]
-fn spawn_seccomp_notify_thread(
-    seccomp_notify: Option<OwnedFd>,
-    plugins: Option<String>,
-    conf: crun_seccomp::NotifyLoadConf,
-) -> Option<std::thread::JoinHandle<()>> {
-    use std::os::fd::AsRawFd;
-
-    seccomp_notify.map(|fd| {
-        std::thread::spawn(move || {
-            let raw = fd.as_raw_fd();
-            let _keep = fd;
-            let mut ctx = match plugins.as_deref() {
-                Some(spec) if !spec.is_empty() => {
-                    match crun_seccomp::load_notify_plugins(spec, &conf) {
-                        Ok(c) => Some(c),
-                        Err(e) => {
-                            eprintln!("crun-rs: load seccomp notify plugins: {e}");
-                            return;
-                        }
-                    }
-                }
-                _ => None,
-            };
-            while crun_seccomp::handle_notify(ctx.as_mut(), raw).is_ok() {}
-        })
-    })
-}
-
 /// Non-blocking waitpid for `child`; `None` if still running.
 #[cfg(target_os = "linux")]
 fn try_reap_container(child: libcrun_sys::rustix::process::Pid) -> Result<Option<i32>> {
@@ -2075,14 +2046,38 @@ fn wait_container_exit_maybe_tty(
     let Some(master) = master else {
         return wait_for_process(pid, detach, notify_sock, seccomp_notify, plugins, conf);
     };
-    // Terminal path: seccomp in a helper thread; notify READY drained in the
-    // same poll loop as pty I/O + signalfd (C `wait_for_process`).
-    let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
+    // Terminal path: notify READY + seccomp notify in the same poll loop as
+    // pty I/O + signalfd (C `wait_for_process`).
+    use std::os::fd::AsRawFd;
+
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
-    crun_linux::wait_with_terminal_proxy_notify(child, master, notify_sock, detach)
-        .map_err(|e| Error::Message(e.to_string()))
+    let mut seccomp_ctx = match plugins.as_deref() {
+        Some(spec) if !spec.is_empty() && seccomp_notify.is_some() => Some(
+            crun_seccomp::load_notify_plugins(spec, &conf)
+                .map_err(|e| Error::Message(format!("load seccomp notify plugins: {e}")))?,
+        ),
+        _ => None,
+    };
+    let seccomp_ref = seccomp_notify.as_ref();
+    crun_linux::wait_with_terminal_proxy_full(
+        child,
+        master,
+        notify_sock,
+        detach,
+        seccomp_ref,
+        || {
+            let Some(ref fd) = seccomp_notify else {
+                return Ok(());
+            };
+            let raw = fd.as_raw_fd();
+            crun_seccomp::handle_notify(seccomp_ctx.as_mut(), raw)
+                .map(|_| ())
+                .map_err(|e| crun_linux::ProxyError::Message(format!("seccomp notify: {e}")))
+        },
+    )
+    .map_err(|e| Error::Message(e.to_string()))
 }
 
 #[cfg(target_os = "linux")]

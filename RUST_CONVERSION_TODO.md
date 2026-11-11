@@ -457,7 +457,8 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.9.2f** `wait_for_process` epoll: signalfd + notify READY (`send_sd_notify`) + seccomp notify in one loop; detach returns on READY
 - [x] **M3.9.2g** Terminal proxy drains signalfd (SIGCHLD / SIGWINCH→pty winsize / forward other signals) while pumping stdio
 - [x] **M3.9.2h** Terminal wait also drains notify READY (+ detach-on-READY) in the same poll loop
-- [x] **M3.3.1c** `format_default_id_mapping` via `/etc/subuid`/`subgid` when OCI omits maps (fallback `0 host 1`)
+- [x] **M3.9.2i** Terminal wait drains seccomp notify in the same poll loop (no helper thread)
+- [x] **M3.3.1c** `format_default_id_mapping` via `/etc/subuid`/`subgid` when OCI omits maps (fallback `0 host host+1`)
 - [x] **M3.9.3** Keep `tests/test_exec.py` green
 - [x] **M3.9.4a** `run.oci.pidfd_receiver` annotation → `pidfd_open` + SCM_RIGHTS (`test_annotations.py`)
 

@@ -43,6 +43,21 @@ pub fn wait_with_terminal_proxy_notify(
     notify: Option<std::os::unix::net::UnixDatagram>,
     detach: bool,
 ) -> Result<i32, ProxyError> {
+    wait_with_terminal_proxy_full(child, master, notify, detach, None, |_| Ok(()))
+}
+
+/// Full C `wait_for_process` terminal path: notify + optional seccomp notify fd.
+///
+/// `on_seccomp` is invoked when `seccomp` is readable (plugins / default reply).
+#[cfg(target_os = "linux")]
+pub fn wait_with_terminal_proxy_full(
+    child: libcrun_sys::rustix::process::Pid,
+    master: OwnedFd,
+    notify: Option<std::os::unix::net::UnixDatagram>,
+    detach: bool,
+    seccomp: Option<&OwnedFd>,
+    mut on_seccomp: impl FnMut() -> Result<(), ProxyError>,
+) -> Result<i32, ProxyError> {
     use std::os::fd::AsFd;
 
     use crun_utils::RingBuffer;
@@ -71,6 +86,9 @@ pub fn wait_with_terminal_proxy_notify(
     if let Some(ref sock) = notify {
         sock.set_nonblocking(true)
             .map_err(|e| ProxyError::Message(format!("notify nonblocking: {e}")))?;
+    }
+    if let Some(fd) = seccomp {
+        set_nb(fd.as_fd())?;
     }
 
     let stdin_fd = stdin();
@@ -109,13 +127,18 @@ pub fn wait_with_terminal_proxy_notify(
             }
         }
 
-        let mut fds = Vec::with_capacity(6);
+        let mut fds = Vec::with_capacity(7);
         // Index 0 is always the signalfd so revents checks stay stable.
         fds.push(PollFd::new(&sfd, PollFlags::IN));
         let mut notify_idx = None;
         if let Some(ref sock) = notify {
             notify_idx = Some(fds.len());
             fds.push(PollFd::new(sock, PollFlags::IN));
+        }
+        let mut seccomp_idx = None;
+        if let Some(fd) = seccomp {
+            seccomp_idx = Some(fds.len());
+            fds.push(PollFd::new(fd, PollFlags::IN));
         }
         let mut master_idx = None;
         if master_open {
@@ -186,6 +209,12 @@ pub fn wait_with_terminal_proxy_notify(
             }
         }
 
+        if let Some(idx) = seccomp_idx
+            && fds[idx].revents().contains(PollFlags::IN)
+        {
+            on_seccomp()?;
+        }
+
         // Re-check hangups on master / stdin via a follow-up pump; EIO/EOF
         // from the ring buffer read marks the channel done.
         if master_open {
@@ -236,6 +265,18 @@ pub fn wait_with_terminal_proxy_notify(
     _master: OwnedFd,
     _notify: Option<std::os::unix::net::UnixDatagram>,
     _detach: bool,
+) -> Result<i32, ProxyError> {
+    Err(ProxyError::Message("terminal proxy requires Linux".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn wait_with_terminal_proxy_full(
+    _child: i32,
+    _master: OwnedFd,
+    _notify: Option<std::os::unix::net::UnixDatagram>,
+    _detach: bool,
+    _seccomp: Option<&OwnedFd>,
+    _on_seccomp: impl FnMut() -> Result<(), ProxyError>,
 ) -> Result<i32, ProxyError> {
     Err(ProxyError::Message("terminal proxy requires Linux".into()))
 }
