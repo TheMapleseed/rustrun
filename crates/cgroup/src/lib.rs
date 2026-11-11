@@ -13,6 +13,7 @@ mod mode;
 mod move_pid;
 mod oom;
 mod pids;
+mod process;
 mod resources;
 mod systemd;
 
@@ -29,6 +30,7 @@ pub use mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode, detect_cgroup_
 pub use move_pid::{join_process_to_cgroup, move_process_to_cgroup};
 pub use oom::{MEMORY_LIMIT_TOO_LOW, cgroup_has_oom, is_memory_limit_too_low, oom_cleanup_message};
 pub use pids::read_pids_from_path;
+pub use process::get_cgroup_process;
 pub use resources::{convert_shares_to_weight, update_cgroup_resources};
 pub use systemd::{
     SystemdCgroupStatus, destroy_systemd_scope, enter_systemd, get_cgroup_scope_path,

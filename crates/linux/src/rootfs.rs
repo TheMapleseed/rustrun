@@ -50,6 +50,10 @@ pub struct ApplyMountsOpts<'a> {
     pub mount_label: Option<&'a str>,
     /// `run.oci.systemd.force_cgroup_v1` value — destination to override as name=systemd.
     pub force_cgroup_v1_dest: Option<&'a str>,
+    /// Absolute process cgroup (C `unified_cgroup_path`) for cgroup2 bind fallback.
+    pub unified_cgroup_path: Option<&'a str>,
+    /// Container unshares a cgroup namespace — use `unified_cgroup_path` as bind src.
+    pub has_cgroup_ns: bool,
 }
 
 /// Mounts held back by [`apply_mounts_with_opts`] for a later phase.
@@ -531,16 +535,6 @@ fn mount_cgroup_systemd_v1(
 /// `EPERM`/`EBUSY`, try a tiny tmpfs underlay then `cgroup2`, then bind-mount
 /// `src_cgroup` (process cgroup when namespaced, else host root).
 #[cfg(target_os = "linux")]
-fn mount_oci_cgroup(
-    target: &str,
-    options: &crate::mount_flags::ParsedMountOptions,
-) -> Result<(), RootfsError> {
-    mount_oci_cgroup_from(target, options, None)
-}
-
-/// Like [`mount_oci_cgroup`], with an optional bind-mount source for the C
-/// EPERM/EBUSY fallback (`unified_cgroup_path` when cgroupns is set).
-#[cfg(target_os = "linux")]
 fn mount_oci_cgroup_from(
     target: &str,
     options: &crate::mount_flags::ParsedMountOptions,
@@ -673,9 +667,10 @@ fn mount_oci_cgroup_from(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn mount_oci_cgroup(
+fn mount_oci_cgroup_from(
     _target: &str,
     _options: &crate::mount_flags::ParsedMountOptions,
+    _src_cgroup: Option<&str>,
 ) -> Result<(), RootfsError> {
     Err(RootfsError::Message("cgroup mount requires Linux".into()))
 }
@@ -997,7 +992,14 @@ pub fn apply_mount_with_opts(
 
     match fstype {
         "cgroup" | "cgroup2" => {
-            return mount_oci_cgroup(&target.to_string_lossy(), &options);
+            // C `do_mount_cgroup_v2`: with cgroupns, bind the captured process
+            // cgroup; otherwise fall back to `CGROUP_ROOT`.
+            let src = if opts.has_cgroup_ns {
+                opts.unified_cgroup_path
+            } else {
+                None
+            };
+            return mount_oci_cgroup_from(&target.to_string_lossy(), &options, src);
         }
         "proc" | "sysfs" | "tmpfs" | "devpts" | "mqueue" => {
             let src = if source.is_empty() { fstype } else { source };

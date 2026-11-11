@@ -1330,6 +1330,9 @@ fn create_linux(
                         context_type: crate::annotations::mount_context_type(ann),
                         mount_label: linux.and_then(|l| l.mount_label.as_deref()),
                         force_cgroup_v1_dest: crate::annotations::force_cgroup_v1_dest(ann),
+                        // Filled after `enter_cgroup_ns` for deferred cgroup mounts.
+                        unified_cgroup_path: None,
+                        has_cgroup_ns: false,
                     }
                 };
                 if has_mnt {
@@ -1757,8 +1760,13 @@ fn create_linux(
                 crun_linux::enter_cgroup_ns(want_cgroupns)
                     .map_err(|e| Error::Message(e.to_string()))?;
                 if !deferred.cgroup.is_empty() {
+                    // C captures `unified_cgroup_path` after enter_cgroup_ns
+                    // (setup_mount_namespace) for the cgroup2 bind fallback.
+                    let unified = crun_cgroup::get_cgroup_process(None, true).ok();
                     let mut cg_opts = mount_opts.clone();
                     cg_opts.defer_cgroup = false;
+                    cg_opts.has_cgroup_ns = want_cgroupns;
+                    cg_opts.unified_cgroup_path = unified.as_deref();
                     apply_deferred_cgroup_mounts(
                         std::path::Path::new("/"),
                         &deferred.cgroup,
