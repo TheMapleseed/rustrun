@@ -275,8 +275,6 @@ pub fn wait_with_terminal_proxy_full(
 /// C `is_fd_pollable` — false for regular files / `/dev/null` (`EPERM` on epoll).
 #[cfg(target_os = "linux")]
 fn is_fd_pollable(fd: impl std::os::fd::AsFd) -> bool {
-    use std::os::fd::AsFd;
-
     use libcrun_sys::rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
     use libcrun_sys::rustix::io::Errno;
 
