@@ -1,7 +1,7 @@
 //! Container delete / kill / pause / resume (pure Rust).
 
 use crun_cgroup::{self, CgroupError};
-use crun_linux::{kill_cgroup_procs, kill_pid, parse_signal};
+use crun_linux::{kill_pid, parse_signal};
 use libcrun_sys::rustix::process::Signal;
 
 use crate::error::{Error, Result};
@@ -59,7 +59,7 @@ impl RuntimeContext {
             if status.cgroup_path.is_empty() {
                 let _ = Self::warn_no_cgroup_no_pidns_at(&store, id);
             } else {
-                let _ = kill_cgroup_procs(&status.cgroup_path, Signal::KILL);
+                let _ = crun_cgroup::cgroup_killall_path(&status.cgroup_path, Signal::KILL);
             }
         }
 
@@ -127,9 +127,13 @@ impl RuntimeContext {
             self.warn_no_cgroup_no_pidns(id)?;
             return Ok(());
         }
-        match kill_cgroup_procs(&status.cgroup_path, sig) {
+        match crun_cgroup::cgroup_killall_path(&status.cgroup_path, sig) {
             Ok(()) => Ok(()),
-            Err(crun_linux::SignalError::Message(_)) => {
+            Err(CgroupError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Fall back to init if the cgroup is already gone.
+                self.kill(id, signal)
+            }
+            Err(CgroupError::Message(_)) => {
                 // Fall back to init if cgroup.procs is unavailable.
                 self.kill(id, signal)
             }

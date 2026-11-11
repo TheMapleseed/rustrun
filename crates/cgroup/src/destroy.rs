@@ -6,7 +6,6 @@ use std::thread;
 use std::time::Duration;
 
 use crate::mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode};
-use crate::pids::read_pids_from_path;
 
 fn absolute_unified(rel: &str) -> PathBuf {
     Path::new(CGROUP_ROOT).join(rel.trim_start_matches('/'))
@@ -101,19 +100,13 @@ fn destroy_legacy_controllers(cgroup_path: &str, mode: CgroupMode) -> Result<boo
 }
 
 fn kill_all_in_cgroup(cgroup_path: &str) {
-    if let Ok(pids) = read_pids_from_path(cgroup_path, true) {
-        for pid in pids {
-            #[cfg(target_os = "linux")]
-            {
-                use libcrun_sys::rustix::process::{Pid, Signal, kill_process};
-                if let Some(p) = Pid::from_raw(pid) {
-                    let _ = kill_process(p, Signal::KILL);
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = pid;
-        }
+    #[cfg(target_os = "linux")]
+    {
+        use libcrun_sys::rustix::process::Signal;
+        let _ = crate::cgroup_killall_path(cgroup_path, Signal::KILL);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cgroup_path;
 }
 
 /// Destroy the cgroup at `cgroup_path` (status path). Empty path is a no-op.

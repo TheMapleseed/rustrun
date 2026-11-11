@@ -39,7 +39,14 @@ fn read_pid_file(path: &Path, into: &mut BTreeSet<i32>) -> Result<(), CgroupErro
     Ok(())
 }
 
-fn read_pids_at_dir(dir: &Path, into: &mut BTreeSet<i32>) -> Result<(), CgroupError> {
+fn read_pids_at_dir(
+    dir: &Path,
+    threads_only: bool,
+    into: &mut BTreeSet<i32>,
+) -> Result<(), CgroupError> {
+    if threads_only {
+        return read_pid_file(&dir.join("cgroup.threads"), into);
+    }
     let procs = dir.join("cgroup.procs");
     let before = into.len();
     read_pid_file(&procs, into)?;
@@ -80,15 +87,20 @@ fn list_subdir_names(dir: &Path) -> Result<Vec<PathBuf>, CgroupError> {
     Ok(kids)
 }
 
-fn read_pids_at(dir: &Path, recurse: bool, into: &mut BTreeSet<i32>) -> Result<(), CgroupError> {
+fn read_pids_at(
+    dir: &Path,
+    recurse: bool,
+    threads_only: bool,
+    into: &mut BTreeSet<i32>,
+) -> Result<(), CgroupError> {
     if !recurse {
-        return read_pids_at_dir(dir, into);
+        return read_pids_at_dir(dir, threads_only, into);
     }
     // Iterative DFS / BFS so depth does not consume one fd per level.
     let mut queue = VecDeque::new();
     queue.push_back(dir.to_path_buf());
     while let Some(cur) = queue.pop_front() {
-        read_pids_at_dir(&cur, into)?;
+        read_pids_at_dir(&cur, threads_only, into)?;
         for kid in list_subdir_names(&cur)? {
             queue.push_back(kid);
         }
@@ -98,13 +110,30 @@ fn read_pids_at(dir: &Path, recurse: bool, into: &mut BTreeSet<i32>) -> Result<(
 
 /// Collect PIDs under `cgroup_path` (status `cgroup-path`), optionally recursing.
 pub fn read_pids_from_path(cgroup_path: &str, recurse: bool) -> Result<Vec<i32>, CgroupError> {
+    read_pids_from_path_ex(cgroup_path, recurse, false)
+}
+
+/// C `read_pids_from_path` — when `threads` is set on unified, read
+/// `cgroup.threads` so orphaned threads (leader already exited) are listed.
+pub fn read_pids_from_path_ex(
+    cgroup_path: &str,
+    recurse: bool,
+    threads: bool,
+) -> Result<Vec<i32>, CgroupError> {
     if cgroup_path.is_empty() {
         return Ok(Vec::new());
     }
     let mode = cgroup_mode()?;
     let dir = cgroup_dir(cgroup_path, mode);
+    if !dir.is_dir() {
+        return Err(CgroupError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("open `{}`", dir.display()),
+        )));
+    }
+    let threads_only = threads && matches!(mode, CgroupMode::Unified);
     let mut set = BTreeSet::new();
-    read_pids_at(&dir, recurse, &mut set)?;
+    read_pids_at(&dir, recurse, threads_only, &mut set)?;
     Ok(set.into_iter().collect())
 }
 
