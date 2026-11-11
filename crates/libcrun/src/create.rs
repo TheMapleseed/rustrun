@@ -821,6 +821,26 @@ fn create_linux(
                     cgroup_path = delegated;
                 }
 
+                // C `chown_cgroups` after enter (unified + userns mapped root).
+                if need_userns && !cgroup_path.is_empty() {
+                    let linux = prepared.container.spec.linux.as_ref();
+                    let uids = linux.and_then(|l| l.uid_mappings.as_deref()).unwrap_or(&[]);
+                    let gids = linux.and_then(|l| l.gid_mappings.as_deref()).unwrap_or(&[]);
+                    let root_uid = uids
+                        .iter()
+                        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
+                        .and_then(|m| m.host_id)
+                        .unwrap_or(prepared.container.host_uid);
+                    let root_gid = gids
+                        .iter()
+                        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
+                        .and_then(|m| m.host_id)
+                        .unwrap_or(prepared.container.host_gid);
+                    if let Ok(crun_cgroup::CgroupMode::Unified) = crun_cgroup::cgroup_mode() {
+                        let _ = crun_cgroup::chown_cgroups(&cgroup_path, root_uid, root_gid);
+                    }
+                }
+
                 if let Some(devices) = linux.and_then(|l| l.net_devices.as_ref()) {
                     crun_linux::move_network_devices(devices, pid as i32)
                         .map_err(|e| Error::Message(e.to_string()))?;

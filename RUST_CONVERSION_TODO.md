@@ -453,6 +453,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b4** `get_file_type` / `get_file_type_fd`; `copy-symlink` only when source is `S_ISLNK` + mutual exclusion with nofollow
 - [x] **M3.8.10b5** `safe_create_symlink` (+ under-root helper) wired into `copy-symlink`
 - [x] **M3.8.10b6** `prepare_sysfs_or_proc_mount` + `check_valid_no_follow_file_system` (dest-nofollow); cgroup destroy retries 500 like C
+- [x] **M3.8.10b7** `chown_cgroups` (delegate file list) after userns cgroup enter
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

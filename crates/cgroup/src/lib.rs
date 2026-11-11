@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod chown;
 mod delegate;
 mod destroy;
 #[cfg(target_os = "linux")]
@@ -14,6 +15,7 @@ mod pids;
 mod resources;
 mod systemd;
 
+pub use chown::chown_cgroups;
 pub use delegate::{apply_delegate_cgroup, path_has_dot_dot_component};
 pub use destroy::destroy_cgroup_path;
 pub use enter::{
