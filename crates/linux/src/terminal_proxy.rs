@@ -21,6 +21,9 @@ impl std::error::Error for ProxyError {}
 
 /// Pump stdin → pty master and pty master → stdout until `child` exits;
 /// return the child's exit code.
+///
+/// Also drains a signalfd (C `wait_for_process`): SIGCHLD reaps, SIGWINCH
+/// resizes the pty, other signals are forwarded to the child.
 #[cfg(target_os = "linux")]
 pub fn wait_with_terminal_proxy(
     child: libcrun_sys::rustix::process::Pid,
@@ -32,8 +35,9 @@ pub fn wait_with_terminal_proxy(
     use libcrun_sys::rustix::event::{PollFd, PollFlags, Timespec, poll};
     use libcrun_sys::rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use libcrun_sys::rustix::io::Errno;
-    use libcrun_sys::rustix::process::{WaitOptions, waitpid};
+    use libcrun_sys::rustix::process::{Signal, kill_process};
     use libcrun_sys::rustix::stdio::{stdin, stdout};
+    use libcrun_sys::rustix::termios::{tcgetwinsize, tcsetwinsize};
 
     fn set_nb(fd: impl AsFd) -> Result<(), ProxyError> {
         let flags =
@@ -42,6 +46,10 @@ pub fn wait_with_terminal_proxy(
             .map_err(|e| ProxyError::Message(format!("fcntl_setfl: {e}")))?;
         Ok(())
     }
+
+    let _ = libcrun_sys::block_all_signals();
+    let sfd = libcrun_sys::create_signalfd()
+        .map_err(|e| ProxyError::Message(format!("signalfd: {e}")))?;
 
     set_nb(master.as_fd())?;
     let mut stdin_fwd = set_nb(stdin()).is_ok();
@@ -75,7 +83,10 @@ pub fn wait_with_terminal_proxy(
             }
         }
 
-        let mut fds = Vec::with_capacity(4);
+        let mut fds = Vec::with_capacity(5);
+        // Index 0 is always the signalfd so revents checks stay stable.
+        fds.push(PollFd::new(&sfd, PollFlags::IN));
+        let mut master_idx = None;
         if master_open {
             let mut ev = PollFlags::empty();
             if from_terminal.space_available() > 0 {
@@ -85,6 +96,7 @@ pub fn wait_with_terminal_proxy(
                 ev |= PollFlags::OUT;
             }
             if !ev.is_empty() {
+                master_idx = Some(fds.len());
                 fds.push(PollFd::new(&master, ev));
             }
         }
@@ -95,22 +107,33 @@ pub fn wait_with_terminal_proxy(
             fds.push(PollFd::new(&stdout_fd, PollFlags::OUT));
         }
 
-        if fds.is_empty() {
-            match waitpid(Some(child), WaitOptions::empty()) {
-                Ok(Some((_pid, status))) => {
-                    flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
-                    return Ok(status_to_code(status));
-                }
-                Ok(None) => continue,
-                Err(e) if e == Errno::INTR => continue,
-                Err(e) => return Err(ProxyError::Message(format!("waitpid: {e}"))),
-            }
-        }
-
         match poll(&mut fds, Some(&timeout)) {
             Ok(_) => {}
             Err(e) if e == Errno::INTR => continue,
             Err(e) => return Err(ProxyError::Message(format!("poll: {e}"))),
+        }
+
+        if fds[0].revents().contains(PollFlags::IN) {
+            match libcrun_sys::read_signalfd_signo(&sfd) {
+                Ok(signo) => {
+                    if let Some(sig) = Signal::from_named_raw(signo as i32) {
+                        if sig == Signal::CHILD {
+                            if let Some(code) = try_reap(child)? {
+                                flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
+                                return Ok(code);
+                            }
+                        } else if sig == Signal::WINCH {
+                            if let Ok(ws) = tcgetwinsize(stdin_fd) {
+                                let _ = tcsetwinsize(master.as_fd(), ws);
+                            }
+                        } else {
+                            let _ = kill_process(child, sig);
+                        }
+                    }
+                }
+                Err(e) if e == Errno::AGAIN || e == Errno::INTR => {}
+                Err(e) => return Err(ProxyError::Message(format!("read signalfd: {e}"))),
+            }
         }
 
         // Re-check hangups on master / stdin via a follow-up pump; EIO/EOF
@@ -139,19 +162,14 @@ pub fn wait_with_terminal_proxy(
             }
         }
 
-        // Detect master hangup: if space available but read returns EAGAIN
-        // repeatedly after POLLHUP, close. Probe with a non-space read after
-        // checking revents on the first fd when it is the master.
-        if !fds.is_empty() {
-            let rev = fds[0].revents();
+        if let Some(idx) = master_idx {
+            let rev = fds[idx].revents();
             if rev.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
                 && !rev.contains(PollFlags::IN)
                 && master_open
+                && (from_terminal.space_available() > 0 || to_terminal.data_available() > 0)
             {
-                // First fd is master when master_open and we registered it.
-                if from_terminal.space_available() > 0 || to_terminal.data_available() > 0 {
-                    master_open = false;
-                }
+                master_open = false;
             }
         }
     }
