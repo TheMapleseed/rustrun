@@ -61,7 +61,10 @@ pub use intelrdt::{
 };
 pub use io_priority::{IoPriorityError, set_io_priority};
 pub use keyring::{KeyringError, create_keyring};
-pub use lsm::{LsmError, apply_process_lsm, set_apparmor_profile, set_selinux_label};
+pub use lsm::{
+    LsmError, add_selinux_mount_label, apply_process_lsm, is_selinux_enabled, set_apparmor_profile,
+    set_selinux_label,
+};
 pub use mempolicy::{MempolicyError, set_mempolicy};
 pub use mount::{
     MountError, do_bind_mount, get_bind_mount, make_parent_mount_private, mount_bind, mount_fs,

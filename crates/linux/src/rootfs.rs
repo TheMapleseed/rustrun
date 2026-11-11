@@ -237,12 +237,7 @@ fn finish_tmpcopyup(
     let Some(srcfd) = copy_from else {
         return Ok(());
     };
-    let destfd = open(
-        target,
-        OFlags::CLOEXEC | OFlags::DIRECTORY,
-        Mode::empty(),
-    )
-    .map_err(|e| {
+    let destfd = open(target, OFlags::CLOEXEC | OFlags::DIRECTORY, Mode::empty()).map_err(|e| {
         RootfsError::Message(format!("open `{target}` to write for tmpcopyup: {e}"))
     })?;
     crun_utils::copy_recursive_fd_to_fd(srcfd, destfd, target, target)
@@ -370,8 +365,15 @@ fn try_fsopen_move(
 
     use crate::idmap::move_mount_fd_to_path;
 
-    let ctx_key = context_type.filter(|k| !k.is_empty());
-    let ctx_val = mount_label.filter(|v| !v.is_empty());
+    // Only attach SELinux fs context when the host has SELinux (C gate).
+    let (ctx_key, ctx_val) = if crate::lsm::is_selinux_enabled() {
+        (
+            context_type.filter(|k| !k.is_empty()),
+            mount_label.filter(|v| !v.is_empty()),
+        )
+    } else {
+        (None, None)
+    };
     let fd = match libcrun_sys::fsopen_mount_with_data(
         fstype,
         Some(if source.is_empty() { fstype } else { source }),
@@ -787,12 +789,17 @@ pub fn apply_mount_with_opts(
         return mount_cgroup_systemd_v1(&target.to_string_lossy(), &options);
     }
 
-    // Attach mount label into data when context_type is set (classic mount(2) path).
-    if let (Some(ctype), Some(label)) = (opts.context_type, opts.mount_label)
-        && !ctype.is_empty()
-        && !label.is_empty()
-    {
-        options.data.push(format!("{ctype}=\"{label}\""));
+    // C `add_selinux_mount_label` for the classic mount(2) data string.
+    if let Some(ctype) = opts.context_type.filter(|c| !c.is_empty()) {
+        let joined = options.data.join(",");
+        let with_label =
+            crate::lsm::add_selinux_mount_label(Some(&joined), opts.mount_label, ctype);
+        if with_label != joined {
+            options.data.clear();
+            if !with_label.is_empty() {
+                options.data.push(with_label);
+            }
+        }
     }
 
     match fstype {

@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crun_oci_spec::Process;
 
@@ -20,6 +21,37 @@ impl std::fmt::Display for LsmError {
 }
 
 impl std::error::Error for LsmError {}
+
+/// C `libcrun_initialize_selinux` / `libcrun_is_selinux_enabled`: true when
+/// `/proc/self/mounts` mentions `selinux` (cached).
+pub fn is_selinux_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        fs::read_to_string("/proc/self/mounts")
+            .map(|s| s.contains("selinux"))
+            .unwrap_or(false)
+    })
+}
+
+/// C `add_selinux_mount_label`: append `context_type="label"` to mount data
+/// when SELinux is enabled and `label` is non-empty; otherwise return `data`.
+pub fn add_selinux_mount_label(
+    data: Option<&str>,
+    label: Option<&str>,
+    context_type: &str,
+) -> String {
+    let data = data.unwrap_or("");
+    let label = label.unwrap_or("");
+    if !label.is_empty() && is_selinux_enabled() {
+        if data.is_empty() {
+            format!("{context_type}=\"{label}\"")
+        } else {
+            format!("{data},{context_type}=\"{label}\"")
+        }
+    } else {
+        data.to_string()
+    }
+}
 
 fn write_attr(path: &Path, value: &str) -> Result<(), LsmError> {
     let mut f = fs::OpenOptions::new()
@@ -79,4 +111,34 @@ pub fn apply_process_lsm(process: &Process) -> Result<(), LsmError> {
     set_selinux_label(process, true)?;
     set_apparmor_profile(process)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_selinux_mount_label_shapes() {
+        if is_selinux_enabled() {
+            assert_eq!(
+                add_selinux_mount_label(None, Some("system_u:object_r:s0"), "context"),
+                "context=\"system_u:object_r:s0\""
+            );
+            assert_eq!(
+                add_selinux_mount_label(Some("size=64k"), Some("l"), "context"),
+                "size=64k,context=\"l\""
+            );
+        } else {
+            assert_eq!(
+                add_selinux_mount_label(Some("size=64k"), Some("l"), "context"),
+                "size=64k"
+            );
+            assert_eq!(add_selinux_mount_label(None, Some("l"), "context"), "");
+        }
+        // Empty label never appends.
+        assert_eq!(
+            add_selinux_mount_label(Some("mode=755"), Some(""), "context"),
+            "mode=755"
+        );
+    }
 }

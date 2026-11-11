@@ -448,6 +448,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.9** Remaining polish (arch / BPFProgram / terminal steward)
 - [x] **M3.8.10a** `linux.timeOffsets` → `/proc/self/timens_offsets`; cwd via exec; pidfd annotation
 - [x] **M3.8.10b** Annotations wired: systemd.subgroup, seccomp_fail_unknown, force_cgroup_v1, mount_context_type, delegate-cgroup; still open: `run.oci.handler` (M4)
+- [x] **M3.8.10b2** `add_selinux_mount_label` + `is_selinux_enabled` (gate classic mount data and fsopen context)
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join
