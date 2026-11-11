@@ -33,13 +33,30 @@ const SYSCTL_REQUIRING_IPC: &[&str] = &[
     "kernel/shm_rmid_forced",
 ];
 
-fn sysctl_to_rel_path(key: &str) -> Result<String, SysctlError> {
-    if key.contains("..") || key.starts_with('/') || key.contains('\\') {
-        return Err(SysctlError::Message(format!(
-            "the sysctl `{key}` contains an invalid path"
-        )));
+/// C `libcrun_sysctl_key_to_proc_path` (sysctl.d(5) separator rules).
+///
+/// If the first separator is `/`, the key is already a path form (dots kept).
+/// If the first separator is `.`, dots and slashes are interchanged.
+pub fn sysctl_key_to_proc_path(key: &str) -> String {
+    let Some(sep_idx) = key.find(['.', '/']) else {
+        return key.to_string();
+    };
+    if key.as_bytes()[sep_idx] == b'/' {
+        return key.to_string();
     }
-    Ok(key.replace('.', "/"))
+    let mut out = String::with_capacity(key.len());
+    for b in key.bytes() {
+        match b {
+            b'.' => out.push('/'),
+            b'/' => out.push('.'),
+            c => out.push(char::from(c)),
+        }
+    }
+    out
+}
+
+fn sysctl_to_rel_path(key: &str) -> Result<String, SysctlError> {
+    Ok(sysctl_key_to_proc_path(key))
 }
 
 fn validate_sysctl(
@@ -145,12 +162,45 @@ mod tests {
 
     #[test]
     fn path_conversion() {
-        assert_eq!(
-            sysctl_to_rel_path("net.ipv4.ip_forward").unwrap(),
-            "net/ipv4/ip_forward"
-        );
-        assert!(sysctl_to_rel_path("../escape").is_err());
-        assert!(validate_sysctl("kernel.msgmax", "8192", "kernel/msgmax", 0, None, None).is_err());
+        // Cases from `tests/tests_libcrun_linux.c` `test_sysctl_key_to_proc_path`.
+        let cases = [
+            ("kernel.shm_rmid_forced", "kernel/shm_rmid_forced"),
+            ("kernel/shm_rmid_forced", "kernel/shm_rmid_forced"),
+            ("net.ipv4.ip_forward", "net/ipv4/ip_forward"),
+            ("net/ipv4/ip_forward", "net/ipv4/ip_forward"),
+            (
+                "net.ipv4.conf.eno2/100.rp_filter",
+                "net/ipv4/conf/eno2.100/rp_filter",
+            ),
+            (
+                "net/ipv4/conf/eno2.100/rp_filter",
+                "net/ipv4/conf/eno2.100/rp_filter",
+            ),
+            (
+                "net.ipv6.conf.bond1/340.autoconf",
+                "net/ipv6/conf/bond1.340/autoconf",
+            ),
+            (
+                "net/ipv6/conf/bond1.340/autoconf",
+                "net/ipv6/conf/bond1.340/autoconf",
+            ),
+            ("somekey", "somekey"),
+            ("", ""),
+            ("/net/ipv4/ip_forward", "/net/ipv4/ip_forward"),
+            (".net.ipv4.ip_forward", "/net/ipv4/ip_forward"),
+        ];
+        for (key, path) in cases {
+            assert_eq!(sysctl_key_to_proc_path(key), path, "key={key}");
+        }
+        assert!(validate_sysctl(
+            "kernel.msgmax",
+            "8192",
+            "kernel/msgmax",
+            0,
+            None,
+            None
+        )
+        .is_err());
         assert!(
             validate_sysctl(
                 "kernel.msgmax",
@@ -162,5 +212,18 @@ mod tests {
             )
             .is_ok()
         );
+        // Leading path / `..` rejected by validate (C `test_sysctl_reject_invalid_path`).
+        for key in [
+            "net/../kernel/sysrq",
+            "net/..//kernel/sysrq",
+            "/net/ipv4/ip_forward",
+            ".net.ipv4.ip_forward",
+        ] {
+            let rel = sysctl_key_to_proc_path(key);
+            assert!(
+                validate_sysctl(key, "1", &rel, clone_flags::NEWNET, None, None).is_err(),
+                "expected reject for {key} → {rel}"
+            );
+        }
     }
 }
