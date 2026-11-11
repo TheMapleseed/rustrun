@@ -1136,6 +1136,7 @@ dependencies = [
 name = "crun-cgroup"
 version = "0.0.0"
 dependencies = [
+ "crun-linux",
  "crun-oci-spec",
  "crun-utils",
  "libcrun-sys",

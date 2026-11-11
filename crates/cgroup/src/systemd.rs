@@ -251,7 +251,7 @@ fn append_device_props(
     let device_rules: &[crun_oci_spec::LinuxDeviceCgroup] = res.devices.as_deref().unwrap_or(&[]);
 
     // Prefer BPFProgram when possible (C `add_bpf_program`).
-    if can_use_bpf_program()
+    if can_use_bpf_program()?
         && let Ok(pin_path) =
             crate::devices_ebpf::pin_devices_program_for_systemd(scope, device_rules)
     {
@@ -274,24 +274,22 @@ fn append_device_props(
     Ok(false)
 }
 
+/// C `add_bpf_program` gate: root + bpf fs + not in a user namespace.
 #[cfg(all(feature = "systemd", target_os = "linux"))]
-fn can_use_bpf_program() -> bool {
+fn can_use_bpf_program() -> Result<bool, CgroupError> {
     if !crate::devices_ebpf::has_bpf_fs() {
-        return false;
+        return Ok(false);
     }
     if libcrun_sys::rustix::process::getuid().as_raw() != 0 {
-        return false;
+        return Ok(false);
     }
-    if let Ok(map) = std::fs::read_to_string("/proc/self/uid_map") {
-        let parts: Vec<&str> = map.split_whitespace().collect();
-        if parts.is_empty() {
-            return false;
-        }
-        if parts.len() >= 2 && parts[1] != "0" {
-            return false;
-        }
+    // Only root in the initial user namespace can pin a bpf program.
+    if crun_linux::check_running_in_user_namespace()
+        .map_err(|e| CgroupError::Message(e.to_string()))?
+    {
+        return Ok(false);
     }
-    true
+    Ok(true)
 }
 
 #[cfg(all(feature = "systemd", target_os = "linux"))]

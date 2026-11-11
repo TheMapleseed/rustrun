@@ -314,6 +314,73 @@ pub fn set_id_init(_linux: Option<&Linux>, _process: Option<&Process>) -> Result
     Ok(())
 }
 
+/// Initial user-ns inode in the root namespace (C `PROC_USER_INIT_INO`).
+#[cfg(target_os = "linux")]
+const PROC_USER_INIT_INO: u64 = 0xEFFF_FFFD;
+
+/// OpenVZ host exposes `/proc/bc`; containers only get `/proc/vz` (systemd detection).
+#[cfg(target_os = "linux")]
+fn running_in_openvz() -> bool {
+    use std::path::Path;
+    if !Path::new("/proc/vz").exists() {
+        return false;
+    }
+    !Path::new("/proc/bc").exists()
+}
+
+/// uid_map fallback: initial ns lists full range `4294967295` (C).
+#[cfg(target_os = "linux")]
+fn check_running_in_user_namespace_uid_map() -> Result<bool, UsernsError> {
+    match fs::read_to_string("/proc/self/uid_map") {
+        Ok(buf) => Ok(!buf.contains("4294967295")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(UsernsError::Message(format!(
+            "reading file `/proc/self/uid_map`: {e}"
+        ))),
+    }
+}
+
+/// C `check_running_in_user_namespace` — cached, inode-first, OpenVZ-aware.
+#[cfg(target_os = "linux")]
+pub fn check_running_in_user_namespace() -> Result<bool, UsernsError> {
+    use std::sync::atomic::{AtomicI8, Ordering};
+
+    static CACHED: AtomicI8 = AtomicI8::new(-1);
+    let cached = CACHED.load(Ordering::Relaxed);
+    if cached >= 0 {
+        return Ok(cached != 0);
+    }
+
+    match fs::metadata("/proc/self/ns/user") {
+        Ok(st) => {
+            use std::os::unix::fs::MetadataExt;
+            if st.ino() == PROC_USER_INIT_INO {
+                CACHED.store(0, Ordering::Relaxed);
+                return Ok(false);
+            }
+            if !running_in_openvz() {
+                CACHED.store(1, Ordering::Relaxed);
+                return Ok(true);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(UsernsError::Message(format!(
+                "stat `/proc/self/ns/user`: {e}"
+            )));
+        }
+    }
+
+    let in_userns = check_running_in_user_namespace_uid_map()?;
+    CACHED.store(i8::from(in_userns), Ordering::Relaxed);
+    Ok(in_userns)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_running_in_user_namespace() -> Result<bool, UsernsError> {
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +399,11 @@ mod tests {
     fn splits_map_body_for_helper() {
         let args = map_body_to_args("0 1000 1\n1 1001 10\n");
         assert_eq!(args, vec!["0", "1000", "1", "1", "1001", "10"]);
+    }
+
+    #[test]
+    fn userns_detect_does_not_panic() {
+        let _ = check_running_in_user_namespace();
     }
 
     #[test]

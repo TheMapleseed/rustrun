@@ -161,14 +161,7 @@ pub fn is_cgroup_mount(m: &Mount) -> bool {
 /// True when this process is in a user namespace (C `check_running_in_user_namespace`).
 #[cfg(target_os = "linux")]
 fn in_user_namespace() -> bool {
-    let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
-        return false;
-    };
-    // Initial namespace: single line mapping 0 → 0 with size 4294967295.
-    // Anything else (including empty) indicates a user namespace.
-    let line = uid_map.lines().next().unwrap_or("").trim();
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    !(parts.len() == 3 && parts[0] == "0" && parts[1] == "0" && parts[2] == "4294967295")
+    crate::userns::check_running_in_user_namespace().unwrap_or(false)
 }
 
 /// Fstype of the topmost mount covering `path`, from `/proc/self/mountinfo`.

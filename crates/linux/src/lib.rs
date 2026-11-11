@@ -110,8 +110,8 @@ pub use terminal_proxy::{
 };
 pub use timens::{TimensError, apply_time_offsets};
 pub use userns::{
-    UsernsError, format_default_id_mapping, set_id_init, write_id_mappings,
-    write_id_mappings_with_host, write_id_mappings_with_ids,
+    UsernsError, check_running_in_user_namespace, format_default_id_mapping, set_id_init,
+    write_id_mappings, write_id_mappings_with_host, write_id_mappings_with_ids,
 };
 
 use crun_utils as _;

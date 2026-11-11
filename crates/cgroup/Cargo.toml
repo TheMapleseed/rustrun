@@ -16,6 +16,7 @@ default = []
 systemd = ["dep:zbus"]
 
 [dependencies]
+crun-linux = { path = "../linux" }
 crun-oci-spec = { path = "../oci-spec" }
 crun-utils = { path = "../utils" }
 libcrun-sys = { path = "../libcrun-sys" }
