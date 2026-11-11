@@ -1391,7 +1391,11 @@ fn create_linux(
                     {
                         let rel = cwd.trim_start_matches('/');
                         if !rel.is_empty() {
-                            let _ = fs::create_dir_all(rootfs_path.join(rel));
+                            let _ = crun_utils::safe_ensure_directory_under(
+                                &rootfs_path,
+                                rel,
+                                libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
+                            );
                         }
                     }
                     // Masked/readonly for non-proc paths before pivot; /proc/*
@@ -1502,7 +1506,11 @@ fn create_linux(
                     {
                         let rel = cwd.trim_start_matches('/');
                         if !rel.is_empty() {
-                            let _ = fs::create_dir_all(rootfs_path.join(rel));
+                            let _ = crun_utils::safe_ensure_directory_under(
+                                &rootfs_path,
+                                rel,
+                                libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
+                            );
                         }
                     }
                     // createContainer still runs before chroot when there are no
