@@ -365,15 +365,14 @@ pub fn safe_create_and_open_ref_at(
     as_dir: bool,
     mode: Mode,
 ) -> Result<OwnedFd, PathError> {
-    match safe_openat(
+    if let Ok(fd) = safe_openat(
         root_fd.as_fd(),
         Some(rootfs),
         path,
         path_open_flags() | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        Ok(fd) => return Ok(fd),
-        Err(_) => {}
+        return Ok(fd);
     }
     safe_ensure_at(
         true,
@@ -409,6 +408,7 @@ fn file_type_fd(fd: impl AsFd) -> Result<libcrun_sys::rustix::fs::FileType, Path
 }
 
 /// C `crun_safe_ensure_at`.
+#[allow(clippy::too_many_arguments)] // mirrors C `crun_safe_ensure_at` arity
 fn safe_ensure_at(
     do_open: bool,
     as_dir: bool,
@@ -492,9 +492,7 @@ fn safe_ensure_at(
                 Err(e) if e == Errno::LOOP => {
                     // Final component is a symlink — resolve inside the root.
                     let target = safe_readlinkat(parent, part)?;
-                    let new_path = if target.starts_with('/') {
-                        target
-                    } else if prefix.is_empty() {
+                    let new_path = if target.starts_with('/') || prefix.is_empty() {
                         target
                     } else {
                         format!("{prefix}/{target}")
