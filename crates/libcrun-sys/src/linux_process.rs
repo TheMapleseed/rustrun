@@ -170,3 +170,36 @@ pub fn waitpid_ignore_stopped(
         }
     }
 }
+
+/// C `get_process_exit_status`.
+pub fn get_process_exit_status(status: rustix::process::WaitStatus) -> i32 {
+    if let Some(code) = status.exit_status() {
+        return code as i32;
+    }
+    if let Some(sig) = status.terminating_signal() {
+        return 128 + sig as i32;
+    }
+    -1
+}
+
+/// C `reap_subprocesses`: drain exited children; record main exit.
+///
+/// Returns `Ok(true)` when no children remain (`ECHILD`).
+pub fn reap_subprocesses(main: &mut Option<Pid>, main_exit: &mut i32) -> Result<bool, Errno> {
+    use rustix::process::WaitOptions;
+    loop {
+        match waitpid_ignore_stopped(None, WaitOptions::NOHANG) {
+            Ok(None) => return Ok(false),
+            Ok(Some((pid, status))) => {
+                if main.is_some_and(|m| m == pid) {
+                    *main_exit = get_process_exit_status(status);
+                    // Once reaped, the pid can be reused by an unrelated process.
+                    *main = None;
+                }
+            }
+            Err(e) if e == Errno::INTR => continue,
+            Err(e) if e == Errno::CHILD => return Ok(true),
+            Err(e) => return Err(e),
+        }
+    }
+}

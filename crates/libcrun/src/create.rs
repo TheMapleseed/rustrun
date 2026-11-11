@@ -921,7 +921,7 @@ fn create_linux(
                             p,
                             libcrun_sys::rustix::process::Signal::KILL,
                         );
-                        let _ = libcrun_sys::rustix::process::waitpid(
+                        let _ = libcrun_sys::waitpid_ignore_stopped(
                             Some(p),
                             libcrun_sys::rustix::process::WaitOptions::empty(),
                         );
@@ -1054,7 +1054,7 @@ fn create_linux(
                         use libcrun_sys::rustix::net::{
                             AddressFamily, SocketFlags, SocketType, socketpair,
                         };
-                        use libcrun_sys::rustix::process::{WaitOptions, waitpid};
+                        use libcrun_sys::rustix::process::WaitOptions;
 
                         let (parent_sock, child_sock) = socketpair(
                             AddressFamily::UNIX,
@@ -1075,7 +1075,10 @@ fn create_linux(
                                         })?;
                                     preopened_proc.push(fd);
                                 }
-                                let _ = waitpid(Some(helper), WaitOptions::empty());
+                                let _ = libcrun_sys::waitpid_ignore_stopped(
+                                    Some(helper),
+                                    WaitOptions::empty(),
+                                );
                             }
                             ForkResult::Child => {
                                 drop(parent_sock);
@@ -1869,45 +1872,6 @@ fn wait_container_exit(pid: i64) -> Result<i32> {
     )
 }
 
-/// C `get_process_exit_status`.
-#[cfg(target_os = "linux")]
-fn get_process_exit_status(status: libcrun_sys::rustix::process::WaitStatus) -> i32 {
-    if let Some(code) = status.exit_status() {
-        return code as i32;
-    }
-    if let Some(sig) = status.terminating_signal() {
-        return 128 + sig as i32;
-    }
-    -1
-}
-
-/// C `reap_subprocesses`: drain all exited children (subreaper), record main exit.
-///
-/// Returns `true` when there are no remaining children (`ECHILD` / last process).
-#[cfg(target_os = "linux")]
-fn reap_subprocesses(
-    main: &mut Option<libcrun_sys::rustix::process::Pid>,
-    main_exit: &mut i32,
-) -> Result<bool> {
-    use libcrun_sys::rustix::process::WaitOptions;
-
-    loop {
-        match libcrun_sys::waitpid_ignore_stopped(None, WaitOptions::NOHANG) {
-            Ok(None) => return Ok(false),
-            Ok(Some((pid, status))) => {
-                if main.is_some_and(|m| m == pid) {
-                    *main_exit = get_process_exit_status(status);
-                    // Once reaped, the pid can be reused by an unrelated process.
-                    *main = None;
-                }
-            }
-            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
-            Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => return Ok(true),
-            Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
-        }
-    }
-}
-
 /// C `wait_for_process`: epoll over signalfd (+ optional notify / seccomp).
 #[cfg(target_os = "linux")]
 fn wait_for_process(
@@ -1986,8 +1950,11 @@ fn wait_for_process(
     }
 
     // C: initial reap before entering the epoll loop.
-    if reap_subprocesses(&mut main, &mut exit_code)? {
-        return Ok(exit_code);
+    match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
+        Ok(true) => return Ok(exit_code),
+        Ok(false) => {}
+        Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
+        Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
     }
 
     let mut event_list = Vec::with_capacity(4);
@@ -2003,8 +1970,11 @@ fn wait_for_process(
                         continue;
                     };
                     if sig == Signal::CHILD {
-                        if reap_subprocesses(&mut main, &mut exit_code)? {
-                            return Ok(exit_code);
+                        match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
+                            Ok(true) => return Ok(exit_code),
+                            Ok(false) => {}
+                            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
+                            Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
                         }
                     } else if sig == Signal::WINCH {
                         // Terminal resize handled when a pty is present.

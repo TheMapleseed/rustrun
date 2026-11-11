@@ -114,9 +114,14 @@ pub fn wait_with_terminal_proxy_full(
     let mut exit_code = 0i32;
 
     // C: initial reap before entering the poll loop.
-    if reap_subprocesses(&mut main, &mut exit_code)? {
-        flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
-        return Ok(exit_code);
+    match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
+        Ok(true) => {
+            flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
+            return Ok(exit_code);
+        }
+        Ok(false) => {}
+        Err(e) if e == Errno::INTR => {}
+        Err(e) => return Err(ProxyError::Message(format!("waitpid: {e}"))),
     }
 
     loop {
@@ -176,9 +181,16 @@ pub fn wait_with_terminal_proxy_full(
                 Ok(signo) => {
                     if let Some(sig) = Signal::from_named_raw(signo as i32) {
                         if sig == Signal::CHILD {
-                            if reap_subprocesses(&mut main, &mut exit_code)? {
-                                flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
-                                return Ok(exit_code);
+                            match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
+                                Ok(true) => {
+                                    flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
+                                    return Ok(exit_code);
+                                }
+                                Ok(false) => {}
+                                Err(e) if e == Errno::INTR => {}
+                                Err(e) => {
+                                    return Err(ProxyError::Message(format!("waitpid: {e}")));
+                                }
                             }
                         } else if sig == Signal::WINCH {
                             if let Ok(ws) = tcgetwinsize(stdin_fd) {
@@ -336,41 +348,4 @@ fn flush_channel(
             Err(_) => break,
         }
     }
-}
-
-/// C `reap_subprocesses`: drain all exited children; record main exit.
-///
-/// Returns `true` when no children remain (`ECHILD`).
-#[cfg(target_os = "linux")]
-fn reap_subprocesses(
-    main: &mut Option<libcrun_sys::rustix::process::Pid>,
-    main_exit: &mut i32,
-) -> Result<bool, ProxyError> {
-    use libcrun_sys::rustix::io::Errno;
-    use libcrun_sys::rustix::process::WaitOptions;
-    loop {
-        match libcrun_sys::waitpid_ignore_stopped(None, WaitOptions::NOHANG) {
-            Ok(None) => return Ok(false),
-            Ok(Some((pid, status))) => {
-                if main.is_some_and(|m| m == pid) {
-                    *main_exit = status_to_code(status);
-                    *main = None;
-                }
-            }
-            Err(e) if e == Errno::INTR => continue,
-            Err(e) if e == Errno::CHILD => return Ok(true),
-            Err(e) => return Err(ProxyError::Message(format!("waitpid: {e}"))),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn status_to_code(status: libcrun_sys::rustix::process::WaitStatus) -> i32 {
-    if let Some(code) = status.exit_status() {
-        return code;
-    }
-    if let Some(sig) = status.terminating_signal() {
-        return 128 + sig;
-    }
-    -1
 }

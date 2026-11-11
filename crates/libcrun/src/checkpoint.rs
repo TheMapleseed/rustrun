@@ -785,36 +785,23 @@ fn humantime_now() -> String {
 
 #[cfg(target_os = "linux")]
 fn wait_restored_exit(pid: i64) -> Result<i32> {
-    use libcrun_sys::rustix::process::{Pid, Signal, WaitOptions, kill_process};
+    use libcrun_sys::rustix::process::{Pid, Signal, kill_process};
 
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
+    let mut main = Some(child);
+    let mut exit_code = 0i32;
     // Same signalfd drain as create `wait_for_process` (C restore wait path).
     libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
     let sfd =
         libcrun_sys::create_signalfd().map_err(|e| Error::Message(format!("signalfd: {e}")))?;
 
-    let try_reap = || -> Result<Option<i32>> {
-        match libcrun_sys::waitpid_ignore_stopped(Some(child), WaitOptions::NOHANG) {
-            Ok(Some((_pid, status))) => {
-                if let Some(code) = status.exit_status() {
-                    return Ok(Some(code));
-                }
-                if let Some(sig) = status.terminating_signal() {
-                    return Ok(Some(128 + sig as i32));
-                }
-                Ok(Some(-1))
-            }
-            Ok(None) => Ok(None),
-            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => Ok(None),
-            Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => Ok(Some(-1)),
-            Err(e) => Err(Error::Message(format!("waitpid: {e}"))),
-        }
-    };
-
-    if let Some(code) = try_reap()? {
-        return Ok(code);
+    match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
+        Ok(true) => return Ok(exit_code),
+        Ok(false) => {}
+        Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
+        Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
     }
     loop {
         let signo = libcrun_sys::read_signalfd_signo(&sfd)
@@ -823,11 +810,16 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
             continue;
         };
         if sig == Signal::CHILD {
-            if let Some(code) = try_reap()? {
-                return Ok(code);
+            match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
+                Ok(true) => return Ok(exit_code),
+                Ok(false) => {}
+                Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
+                Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
             }
         } else if sig != Signal::WINCH {
-            let _ = kill_process(child, sig);
+            if let Some(target) = main {
+                let _ = kill_process(target, sig);
+            }
         }
     }
 }

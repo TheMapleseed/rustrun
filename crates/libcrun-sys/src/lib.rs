@@ -99,8 +99,8 @@ pub use linux_openat2::{
 pub use linux_pidfd::pidfd_open;
 #[cfg(target_os = "linux")]
 pub use linux_process::{
-    CLONE_INTO_CGROUP, Clone3Args, ForkResult, clone3, clone3_or_fork, fork, unshare,
-    waitpid_ignore_stopped,
+    CLONE_INTO_CGROUP, Clone3Args, ForkResult, clone3, clone3_or_fork, fork,
+    get_process_exit_status, reap_subprocesses, unshare, waitpid_ignore_stopped,
 };
 #[cfg(target_os = "linux")]
 pub use linux_resctrl::is_resctrl_mounted;
