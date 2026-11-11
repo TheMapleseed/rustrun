@@ -432,13 +432,16 @@ pub fn path_under_rootfs(rootfs: &std::path::Path, path: &str) -> bool {
 }
 
 /// C `prepare_and_send_mount_mounts` bind subset: `open_tree` host bind sources
-/// while still privileged (needed once the container runs as a mapped uid).
+/// (and idmapped clones) while still privileged / outside the container mntns.
 #[cfg(target_os = "linux")]
 pub fn prepare_userns_bind_mount_fds(
     rootfs: &std::path::Path,
     mounts: &[crun_oci_spec::Mount],
     rootfs_propagation: Option<&str>,
+    container_uid_maps: Option<&[crun_oci_spec::IdMapping]>,
+    container_gid_maps: Option<&[crun_oci_spec::IdMapping]>,
 ) -> Vec<Option<OwnedFd>> {
+    use crate::idmap::{IdmapMountMaps, find_idmap_option, prepare_idmapped_mount_fd};
     use crate::mount_flags::{ExtraMountFlags, is_bind_mount, ms, parse_mount_options};
 
     let mut prop = ms::PRIVATE;
@@ -457,27 +460,35 @@ pub fn prepare_userns_bind_mount_fds(
         let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
         let copy_symlink = opts.extra.contains(ExtraMountFlags::COPY_SYMLINK);
         let source = m.source.as_deref().unwrap_or("");
-        let has_maps = m.uid_mappings.as_ref().is_some_and(|v| !v.is_empty())
-            || m.gid_mappings.as_ref().is_some_and(|v| !v.is_empty())
-            || crate::idmap::find_idmap_option(m.options.as_deref()).is_some();
+        let idmap = find_idmap_option(m.options.as_deref());
+        let has_mount_maps = m.uid_mappings.as_ref().is_some_and(|v| !v.is_empty())
+            || m.gid_mappings.as_ref().is_some_and(|v| !v.is_empty());
+        let want_idmap = idmap.is_some() || has_mount_maps;
 
-        // Idmapped mounts are prepared separately (C `maybe_get_idmapped_mount`).
-        let fd = if bind
-            && !copy_symlink
-            && !has_maps
-            && !source.is_empty()
-            && !path_under_rootfs(rootfs, source)
-        {
-            let recursive = recursive || opts.flags & ms::REC != 0;
-            // C `prepare_and_send_mount_mounts`: always stamp rootfs_propagation
-            // (or PRIVATE) onto the open_tree clone. Do not clear it when the
-            // mount also requests slave/shared — that is applied after move;
-            // clearing here leaves a private clone that cannot become a slave
-            // of the source peer group (`master:` missing in mountinfo).
-            get_bind_mount(None, source, recursive, false, nofollow, prop).ok()
-        } else {
-            None
-        };
+        let fd =
+            if bind && !copy_symlink && !source.is_empty() && !path_under_rootfs(rootfs, source) {
+                let recursive = recursive || opts.flags & ms::REC != 0;
+                if want_idmap {
+                    // C `maybe_get_idmapped_mount` in the parent.
+                    let maps = IdmapMountMaps {
+                        mount_uid: m.uid_mappings.as_deref(),
+                        mount_gid: m.gid_mappings.as_deref(),
+                        container_uid: container_uid_maps,
+                        container_gid: container_gid_maps,
+                        option_rest: idmap.as_ref().and_then(|id| id.rest.as_deref()),
+                    };
+                    // setattr recursion follows ridmap; open_tree recursion follows rbind.
+                    let setattr_rec = idmap.as_ref().map(|id| id.recursive).unwrap_or(false);
+                    prepare_idmapped_mount_fd(source, recursive, setattr_rec, nofollow, &maps).ok()
+                } else {
+                    // C: stamp rootfs_propagation (or PRIVATE) onto the open_tree
+                    // clone. Do not clear it when the mount also requests
+                    // slave/shared — that is applied after move.
+                    get_bind_mount(None, source, recursive, false, nofollow, prop).ok()
+                }
+            } else {
+                None
+            };
         out.push(fd);
     }
     out
@@ -488,6 +499,8 @@ pub fn prepare_userns_bind_mount_fds(
     _rootfs: &std::path::Path,
     mounts: &[crun_oci_spec::Mount],
     _rootfs_propagation: Option<&str>,
+    _container_uid_maps: Option<&[crun_oci_spec::IdMapping]>,
+    _container_gid_maps: Option<&[crun_oci_spec::IdMapping]>,
 ) -> Vec<Option<OwnedFd>> {
     mounts.iter().map(|_| None).collect()
 }

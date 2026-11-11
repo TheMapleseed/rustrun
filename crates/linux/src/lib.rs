@@ -56,6 +56,8 @@ pub use idmap::{
     IdmapError, IdmapMountMaps, IdmapOption, apply_idmapped_bind, find_idmap_option,
     format_id_mappings, parse_idmapped_mount_option,
 };
+#[cfg(target_os = "linux")]
+pub use idmap::prepare_idmapped_mount_fd;
 pub use intelrdt::{
     IntelRdtActions, IntelRdtError, apply_intelrdt, clean_l3_cache_schema,
     compare_rdt_configurations, destroy_intelrdt, update_intel_rdt,

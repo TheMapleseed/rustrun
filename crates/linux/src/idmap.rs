@@ -205,7 +205,8 @@ pub fn format_id_mappings(maps: &[IdMapping]) -> Result<String, IdmapError> {
 pub fn idmap_bind_mount_fd(
     source: &str,
     userns_fd: impl std::os::fd::AsFd,
-    recursive: bool,
+    open_recursive: bool,
+    setattr_recursive: bool,
     nofollow: bool,
 ) -> Result<std::os::fd::OwnedFd, IdmapError> {
     use std::os::fd::{AsFd, AsRawFd};
@@ -216,7 +217,7 @@ pub fn idmap_bind_mount_fd(
     };
 
     let mut flags = OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_NO_AUTOMOUNT;
-    if recursive {
+    if open_recursive {
         flags |= AT_RECURSIVE;
     }
     if nofollow {
@@ -230,7 +231,7 @@ pub fn idmap_bind_mount_fd(
         propagation: 0,
         userns_fd: userns_fd.as_fd().as_raw_fd() as u64,
     };
-    mount_setattr(fd.as_fd(), recursive, &attr).map_err(|e| {
+    mount_setattr(fd.as_fd(), setattr_recursive, &attr).map_err(|e| {
         IdmapError::Message(format!(
             "mount_setattr idmap `{source}`: {e} (maybe the file system doesn't support idmap mounts?)"
         ))
@@ -373,23 +374,23 @@ fn parse_option_rest_maps(
     Ok((uid_body, gid_body))
 }
 
-/// Bind-mount `source` → `target` with idmap.
+/// Build an idmapped `open_tree` fd (C `maybe_get_idmapped_mount` without move).
 ///
 /// Uses a dedicated helper userns when mount-level mappings (or `idmap=uids=…`)
 /// differ from the container userns; otherwise `/proc/self/ns/user`.
 #[cfg(target_os = "linux")]
-pub fn apply_idmapped_bind(
+pub fn prepare_idmapped_mount_fd(
     source: &str,
-    target: &str,
-    recursive: bool,
+    open_recursive: bool,
+    setattr_recursive: bool,
     nofollow: bool,
     maps: &IdmapMountMaps<'_>,
-) -> Result<(), IdmapError> {
+) -> Result<std::os::fd::OwnedFd, IdmapError> {
     let mount_uid = maps.mount_uid.unwrap_or(&[]);
     let mount_gid = maps.mount_gid.unwrap_or(&[]);
     if mount_uid.is_empty() != mount_gid.is_empty() {
         return Err(IdmapError::Message(format!(
-            "invalid mappings specified for the mount on `{target}`"
+            "invalid mappings specified for the mount on `{source}`"
         )));
     }
 
@@ -417,15 +418,35 @@ pub fn apply_idmapped_bind(
             parse_option_rest_maps(rest, maps.container_uid, maps.container_gid)?
         };
         let helper = create_helper_userns(uid_body.as_deref(), gid_body.as_deref())?;
-        let tree = idmap_bind_mount_fd(source, &helper.userns, recursive, nofollow)?;
-        move_mount_fd_to_path(&tree, target)?;
+        let tree = idmap_bind_mount_fd(
+            source,
+            &helper.userns,
+            open_recursive,
+            setattr_recursive,
+            nofollow,
+        )?;
+        // Keep helper userns alive until setattr has completed (tree holds ref).
         drop(helper);
-        return Ok(());
+        return Ok(tree);
     }
 
     let userns = std::fs::File::open("/proc/self/ns/user")
         .map_err(|e| IdmapError::Message(format!("open /proc/self/ns/user: {e}")))?;
-    let tree = idmap_bind_mount_fd(source, &userns, recursive, nofollow)?;
+    idmap_bind_mount_fd(source, &userns, open_recursive, setattr_recursive, nofollow)
+}
+
+/// Bind-mount `source` → `target` with idmap.
+#[cfg(target_os = "linux")]
+pub fn apply_idmapped_bind(
+    source: &str,
+    target: &str,
+    open_recursive: bool,
+    setattr_recursive: bool,
+    nofollow: bool,
+    maps: &IdmapMountMaps<'_>,
+) -> Result<(), IdmapError> {
+    let tree =
+        prepare_idmapped_mount_fd(source, open_recursive, setattr_recursive, nofollow, maps)?;
     move_mount_fd_to_path(&tree, target)
 }
 
@@ -433,12 +454,14 @@ pub fn apply_idmapped_bind(
 pub fn apply_idmapped_bind(
     _source: &str,
     _target: &str,
-    _recursive: bool,
+    _open_recursive: bool,
+    _setattr_recursive: bool,
     _nofollow: bool,
     _maps: &IdmapMountMaps<'_>,
 ) -> Result<(), IdmapError> {
     Err(IdmapError::Message("idmap mounts require Linux".into()))
 }
+
 
 #[cfg(test)]
 mod tests {

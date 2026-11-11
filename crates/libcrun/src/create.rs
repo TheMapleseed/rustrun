@@ -483,7 +483,9 @@ fn create_linux(
     // then SCM_RIGHTS to the child (mapped root cannot traverse mode-000 dirs).
     // Handlers that set `supports_open_tree_namespace = false` skip this path
     // (C `no_open_tree_namespace`).
-    let mount_fd_pair = if need_userns && !no_open_tree {
+    // C always runs `prepare_and_send_mount_mounts` (plain binds + idmapped),
+    // including when the container has no user namespace.
+    let mount_fd_pair = if !no_open_tree {
         Some(
             socketpair(
                 AddressFamily::UNIX,
@@ -713,7 +715,14 @@ fn create_linux(
                         .linux
                         .as_ref()
                         .and_then(|l| l.rootfs_propagation.as_deref());
-                    let fds = crun_linux::prepare_userns_bind_mount_fds(&rootfs_abs, mounts, prop);
+                    let linux = prepared.container.spec.linux.as_ref();
+                    let fds = crun_linux::prepare_userns_bind_mount_fds(
+                        &rootfs_abs,
+                        mounts,
+                        prop,
+                        linux.and_then(|l| l.uid_mappings.as_deref()),
+                        linux.and_then(|l| l.gid_mappings.as_deref()),
+                    );
                     let how_many = fds.iter().filter(|f| f.is_some()).count() as u32;
                     libcrun_sys::rustix::io::write(parent_sock.as_fd(), &how_many.to_le_bytes())
                         .map_err(|e| Error::Message(format!("send mount fd count: {e}")))?;

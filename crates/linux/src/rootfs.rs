@@ -1075,9 +1075,17 @@ pub fn apply_mount_with_opts(
             )));
         }
         if idmap.is_some() || has_mount_maps {
-            let recursive = idmap.as_ref().map(|id| id.recursive).unwrap_or(false)
-                || recursive_bind
-                || options.flags & ms::REC != 0;
+            // Prefer parent-prepared idmap fd (C `maybe_get_idmapped_mount`).
+            if let Some(fd) = preopened_source {
+                let target_fd = move_bind_onto_dest(fd, &target, dest_nofollow)?;
+                #[cfg(target_os = "linux")]
+                after_bind_move(&target, &target_fd, &options, opts.remounts)?;
+                #[cfg(not(target_os = "linux"))]
+                let _ = (target_fd, &options);
+                return Ok(());
+            }
+            let open_rec = recursive_bind || options.flags & ms::REC != 0;
+            let setattr_rec = idmap.as_ref().map(|id| id.recursive).unwrap_or(false);
             let maps = IdmapMountMaps {
                 mount_uid: m.uid_mappings.as_deref(),
                 mount_gid: m.gid_mappings.as_deref(),
@@ -1088,7 +1096,8 @@ pub fn apply_mount_with_opts(
             crate::idmap::apply_idmapped_bind(
                 source,
                 &target.to_string_lossy(),
-                recursive,
+                open_rec,
+                setattr_rec,
                 src_nofollow,
                 &maps,
             )
