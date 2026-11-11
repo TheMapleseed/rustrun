@@ -69,10 +69,10 @@ pub use lsm::{
 };
 pub use mempolicy::{MempolicyError, set_mempolicy};
 pub use mount::{
-    MountError, do_bind_mount, get_bind_mount, get_old_root_fd, get_path_in_rootfs,
-    make_parent_mount_private, mount_bind, mount_bind_with_remounts, mount_fs, mount_id_of,
-    mount_remount, mount_set_propagation, path_under_rootfs, prepare_userns_bind_mount_fds,
-    remount_path_readonly, unmount_host_mntns_rootfs,
+    MountError, apply_propagation_flags, do_bind_mount, get_bind_mount, get_old_root_fd,
+    get_path_in_rootfs, make_parent_mount_private, mount_bind, mount_bind_with_remounts, mount_fs,
+    mount_id_of, mount_remount, mount_set_propagation, path_under_rootfs,
+    prepare_userns_bind_mount_fds, remount_path_readonly, unmount_host_mntns_rootfs,
 };
 pub use mount_flags::{
     ExtraMountFlags, ParsedMountOptions, cleared_mount_flags, get_bind_mount_locked_flags,

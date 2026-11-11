@@ -467,6 +467,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b18** `parse_cpu_max` / `complete_cpu_max`; systemd `append_cpu_quota`
 - [x] **M3.8.10b19** v1 `initialize_cpuset_subsystem` (+ resources) and `initialize_memory_subsystem` on create
 - [x] **M3.8.10b20** `check_memory_before_update` on cgroup resource updates
+- [x] **M3.8.10b21** `apply_propagation_flags` after `move_mount` (before remount; keeps rslave `master:`)
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

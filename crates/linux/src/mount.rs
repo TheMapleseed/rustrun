@@ -149,6 +149,43 @@ pub fn mount_set_propagation(target: &str, propagation: u64) -> Result<(), Mount
     Ok(())
 }
 
+/// C `apply_propagation_flags` — prefer `mount_setattr` on the mountpoint fd,
+/// then fall back to path-based `mount(2)` change.
+#[cfg(target_os = "linux")]
+pub fn apply_propagation_flags(
+    target: &str,
+    target_fd: Option<std::os::fd::BorrowedFd<'_>>,
+    mountflags: u64,
+) -> Result<(), MountError> {
+    use std::os::fd::AsFd;
+
+    use libcrun_sys::{MountAttr, mount_setattr};
+
+    if mountflags == 0 {
+        return Ok(());
+    }
+    let recursive = mountflags & ms::REC != 0;
+    if let Some(fd) = target_fd {
+        let mut attr = MountAttr::default();
+        attr.propagation = mountflags;
+        if mount_setattr(fd.as_fd(), recursive, &attr).is_ok() {
+            return Ok(());
+        }
+    }
+    mount_set_propagation(target, mountflags)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_propagation_flags(
+    _target: &str,
+    _target_fd: Option<std::os::fd::BorrowedFd<'_>>,
+    _mountflags: u64,
+) -> Result<(), MountError> {
+    Err(MountError::Message(
+        "apply_propagation_flags requires Linux".into(),
+    ))
+}
+
 /// C `make_parent_mount_private`: walk parents of `rootfs` until a mount can be
 /// made private (needed before binding a rootfs under a shared parent).
 #[cfg(target_os = "linux")]

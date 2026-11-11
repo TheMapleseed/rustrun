@@ -95,13 +95,14 @@ fn dest_under_root(rootfs: &Path, destination: &str) -> Result<PathBuf, RootfsEr
 }
 
 /// Move an `open_tree` bind onto `target`, optionally without following a
-/// final symlink (`dest-nofollow`).
+/// final symlink (`dest-nofollow`). Returns the mountpoint fd for post-move
+/// `apply_propagation_flags` (C keeps `targetfd` after `move_mount`).
 #[cfg(target_os = "linux")]
 fn move_bind_onto_dest(
     source_fd: &OwnedFd,
     target: &Path,
     dest_nofollow: bool,
-) -> Result<(), RootfsError> {
+) -> Result<OwnedFd, RootfsError> {
     use std::os::fd::AsFd;
 
     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
@@ -122,7 +123,7 @@ fn move_bind_onto_dest(
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
     )
     .map_err(|e| RootfsError::Message(format!("move_mount to `{}`: {e}", target.display())))?;
-    Ok(())
+    Ok(target_fd)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -130,8 +131,40 @@ fn move_bind_onto_dest(
     _source_fd: &OwnedFd,
     _target: &Path,
     _dest_nofollow: bool,
-) -> Result<(), RootfsError> {
+) -> Result<OwnedFd, RootfsError> {
     Err(RootfsError::Message("move_mount requires Linux".into()))
+}
+
+/// C `do_mount` order: apply propagation on the mountpoint, then remount flags.
+#[cfg(target_os = "linux")]
+fn after_bind_move(
+    target: &Path,
+    target_fd: &OwnedFd,
+    options: &crate::mount_flags::ParsedMountOptions,
+    remounts: Option<&RefCell<crate::remount::RemountQueue>>,
+) -> Result<(), RootfsError> {
+    use std::os::fd::AsFd;
+
+    let target_s = target.to_string_lossy();
+    if options.propagation != 0 {
+        crate::mount::apply_propagation_flags(
+            &target_s,
+            Some(target_fd.as_fd()),
+            options.propagation,
+        )
+        .map_err(|e| RootfsError::Message(e.to_string()))?;
+    }
+    let need_remount = options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
+    if need_remount {
+        let remount = crate::mount_flags::ParsedMountOptions {
+            flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
+            has_flag_options: true,
+            propagation: 0,
+            ..options.clone()
+        };
+        mount_bind_with_remounts(&target_s, &target_s, &remount, remounts)?;
+    }
+    Ok(())
 }
 
 /// Linux `SYSFS_MAGIC` / `DEVPTS_SUPER_MAGIC` (not all exported by rustix).
@@ -1071,21 +1104,11 @@ pub fn apply_mount_with_opts(
             return Ok(());
         }
         if let Some(fd) = preopened_source {
-            let target_s = target.to_string_lossy();
-            move_bind_onto_dest(fd, &target, dest_nofollow)?;
-            // Remount requested flags (C after move_mount from mount_fds).
-            let need_remount =
-                options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
-            if need_remount {
-                let remount = crate::mount_flags::ParsedMountOptions {
-                    flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
-                    has_flag_options: true,
-                    ..options.clone()
-                };
-                mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts)?;
-            } else if options.propagation != 0 {
-                crate::mount::mount_set_propagation(&target_s, options.propagation)?;
-            }
+            let target_fd = move_bind_onto_dest(fd, &target, dest_nofollow)?;
+            #[cfg(target_os = "linux")]
+            after_bind_move(&target, &target_fd, &options, opts.remounts)?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = (target_fd, &options);
             return Ok(());
         }
         // C `get_path_in_rootfs`: bind sources inside the container rootfs must
@@ -1118,7 +1141,8 @@ pub fn apply_mount_with_opts(
                     prop,
                 )
                 .map_err(|e| RootfsError::Message(format!("open mount source `{source}`: {e}")))?;
-                move_bind_onto_dest(&tree, &target, dest_nofollow)?;
+                let target_fd = move_bind_onto_dest(&tree, &target, dest_nofollow)?;
+                after_bind_move(&target, &target_fd, &options, opts.remounts)?;
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1129,19 +1153,6 @@ pub fn apply_mount_with_opts(
                     &options,
                     opts.remounts,
                 )?;
-            }
-            let target_s = target.to_string_lossy();
-            let need_remount =
-                options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
-            if need_remount {
-                let remount = crate::mount_flags::ParsedMountOptions {
-                    flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
-                    has_flag_options: true,
-                    ..options.clone()
-                };
-                mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts)?;
-            } else if options.propagation != 0 {
-                crate::mount::mount_set_propagation(&target_s, options.propagation)?;
             }
             return Ok(());
         }
@@ -1157,20 +1168,11 @@ pub fn apply_mount_with_opts(
                 src_nofollow,
                 ms::PRIVATE,
             )?;
-            move_bind_onto_dest(&tree, &target, dest_nofollow)?;
-            let target_s = target.to_string_lossy();
-            let need_remount =
-                options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
-            if need_remount {
-                let remount = crate::mount_flags::ParsedMountOptions {
-                    flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
-                    has_flag_options: true,
-                    ..options.clone()
-                };
-                mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts)?;
-            } else if options.propagation != 0 {
-                crate::mount::mount_set_propagation(&target_s, options.propagation)?;
-            }
+            let target_fd = move_bind_onto_dest(&tree, &target, dest_nofollow)?;
+            #[cfg(target_os = "linux")]
+            after_bind_move(&target, &target_fd, &options, opts.remounts)?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = target_fd;
             return Ok(());
         }
         mount_bind_with_remounts(source, &target.to_string_lossy(), &options, opts.remounts)?;
