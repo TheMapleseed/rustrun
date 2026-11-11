@@ -54,7 +54,15 @@ pub fn move_process_to_cgroup(
     }
     let mode = cgroup_mode()?;
     let path = procs_path(cgroup_path, subsystem, mode);
-    write_pid_to_procs(&path, pid).map_err(|e| io_to_cgroup_err(&path, e))
+    match write_pid_to_procs(&path, pid) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(95) /* EOPNOTSUPP */ && mode == CgroupMode::Unified => {
+            // C `move_process_to_cgroup`: convert to threaded and retry.
+            crate::enter::maybe_make_cgroup_threaded(cgroup_path)?;
+            write_pid_to_procs(&path, pid).map_err(|e| io_to_cgroup_err(&path, e))
+        }
+        Err(e) => Err(io_to_cgroup_err(&path, e)),
+    }
 }
 
 /// Join `pid` to `cgroup_path` for exec (C `libcrun_move_process_to_cgroup` /

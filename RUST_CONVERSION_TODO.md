@@ -273,7 +273,7 @@ On-disk format must remain compatible with existing state dirs.
 Files: `cgroup.c`, `cgroup-utils.c`, `cgroup-setup.c`, `cgroup-internal.h`.
 
 - [x] **M2.3.1** Model cgroup mode detection (v1/v2/hybrid) in Rust (`detect_cgroup_mode` / `cgroup_mode`)
-- [x] **M2.3.2** `move_process_to_cgroup` (enable controllers still TODO)
+- [x] **M2.3.2** `move_process_to_cgroup` + `enable_controllers` (EBUSY retries, EOPNOTSUPP→threaded, drop `+cpu` on EINVAL)
 - [ ] **M2.3.3** Port `tests/tests_libcrun_cgroup.c` scenarios
 - [ ] **M2.3.4** Keep `tests/test_cgroup_setup.py` green
 

@@ -18,7 +18,8 @@ pub use delegate::{apply_delegate_cgroup, path_has_dot_dot_component};
 pub use destroy::destroy_cgroup_path;
 pub use enter::{
     enable_controllers, enter_cgroup, enter_cgroup_ex, enter_cgroup_optional,
-    enter_cgroup_optional_ex, is_nested_cgroup, make_cgroup_path, precreate_cgroup,
+    enter_cgroup_optional_ex, is_nested_cgroup, make_cgroup_path, maybe_make_cgroup_threaded,
+    precreate_cgroup,
 };
 pub use freezer::{ensure_not_frozen, is_frozen, pause, pause_unpause, unpause};
 pub use mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode, detect_cgroup_mode};

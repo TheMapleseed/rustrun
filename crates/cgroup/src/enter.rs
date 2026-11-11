@@ -57,9 +57,10 @@ fn absolute_cgroup(rel: &str) -> PathBuf {
     Path::new(CGROUP_ROOT).join(rel.trim_start_matches('/'))
 }
 
-fn read_root_controllers() -> Result<Vec<String>, CgroupError> {
-    let raw = fs::read_to_string(Path::new(CGROUP_ROOT).join("cgroup.controllers"))
-        .map_err(|e| CgroupError::Message(format!("read cgroup.controllers: {e}")))?;
+fn read_controllers_at(rel: &str) -> Result<Vec<String>, CgroupError> {
+    let path = absolute_cgroup(rel).join("cgroup.controllers");
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| CgroupError::Message(format!("read `{}`: {e}", path.display())))?;
     Ok(raw
         .split_whitespace()
         .filter(|s| !s.is_empty())
@@ -76,35 +77,142 @@ fn write_cgroup_file(path: &Path, data: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// C `maybe_make_cgroup_threaded` — convert domain→threaded up the parents.
+pub fn maybe_make_cgroup_threaded(rel: &str) -> Result<(), CgroupError> {
+    let path = rel.trim_matches('/');
+    if path.is_empty() {
+        return Ok(());
+    }
+    let type_path = absolute_cgroup(path).join("cgroup.type");
+    let content = match fs::read_to_string(&type_path) {
+        Ok(c) => c.trim().to_string(),
+        Err(e) => {
+            return Err(CgroupError::Message(format!(
+                "read `{}`: {e}",
+                type_path.display()
+            )));
+        }
+    };
+    if content == "domain" || content == "domain threaded" {
+        return Ok(());
+    }
+    if let Some((parent, _)) = path.rsplit_once('/') {
+        if !parent.is_empty() {
+            maybe_make_cgroup_threaded(parent)?;
+        }
+    }
+    write_cgroup_file(&type_path, "threaded")
+        .map_err(|e| CgroupError::Message(format!("write `{}`: {e}", type_path.display())))?;
+    Ok(())
+}
+
+/// Linux errno constants used by cgroup writes (avoid hard `libc` dep).
+const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
+const EACCES: i32 = 13;
+const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
+const EOPNOTSUPP: i32 = 95;
+
 fn write_subtree_control(rel: &str, controllers: &[String]) -> Result<(), CgroupError> {
     if controllers.is_empty() {
         return Ok(());
     }
     let path = absolute_cgroup(rel).join("cgroup.subtree_control");
-    // Prefer one write; fall back to per-controller.
     let batch: String = controllers
         .iter()
         .map(|c| format!("+{c}"))
         .collect::<Vec<_>>()
         .join(" ");
-    if write_cgroup_file(&path, &batch).is_ok() {
-        return Ok(());
+
+    match write_cgroup_file(&path, &batch) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            let errno = e.raw_os_error();
+            // Unexpected errors propagate (C `write_controller_file`).
+            match errno {
+                Some(EPERM) | Some(EACCES) | Some(EBUSY) | Some(ENOENT) | Some(EOPNOTSUPP) => {}
+                Some(EINVAL) => {
+                    return Err(CgroupError::Message(format!(
+                        "enable controllers `{batch}`: {e}"
+                    )));
+                }
+                _ => {
+                    return Err(CgroupError::Message(format!(
+                        "enable controllers `{batch}`: {e}"
+                    )));
+                }
+            }
+            if errno == Some(ENOENT) && !path.exists() {
+                return Err(CgroupError::Message(format!(
+                    "enable controllers `{batch}`: {e}"
+                )));
+            }
+            if errno == Some(EOPNOTSUPP) {
+                maybe_make_cgroup_threaded(rel)
+                    .map_err(|err| CgroupError::Message(format!("make cgroup threaded: {err}")))?;
+            }
+        }
     }
-    for c in controllers {
-        let _ = write_cgroup_file(&path, &format!("+{c}"));
+
+    // Fallback: write each controller, retrying on EBUSY (C).
+    let tokens: Vec<String> = controllers.iter().map(|c| format!("+{c}")).collect();
+    let mut attempts_left = 1000i32;
+    while attempts_left >= 0 {
+        let mut repeat = false;
+        let mut written = 0usize;
+        for token in &tokens {
+            match write_cgroup_file(&path, token) {
+                Ok(()) => written += 1,
+                Err(e) if e.raw_os_error() == Some(EBUSY) => repeat = true,
+                Err(_) => {}
+            }
+        }
+        if !repeat {
+            break;
+        }
+        if written > 0 && attempts_left > 2 {
+            attempts_left = 1;
+            continue;
+        }
+        if attempts_left > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(1000));
+        }
+        attempts_left -= 1;
     }
     Ok(())
 }
 
+fn write_subtree_control_root(controllers: &mut Vec<String>) -> Result<(), CgroupError> {
+    let path = absolute_cgroup("").join("cgroup.subtree_control");
+    let batch: String = controllers
+        .iter()
+        .map(|c| format!("+{c}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match write_cgroup_file(&path, &batch) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(EINVAL) && controllers.iter().any(|c| c == "cpu") => {
+            // Enabling +cpu with realtime processes fails with EINVAL (C).
+            controllers.retain(|c| c != "cpu");
+            write_subtree_control("", controllers)
+        }
+        Err(_) => write_subtree_control("", controllers),
+    }
+}
+
 /// Ensure each path component exists and enable controllers on parents (v2).
+///
+/// C `enable_controllers`: root enable (drop `+cpu` on EINVAL), mkdir along
+/// `path`, and `cgroup.subtree_control` on each parent.
 pub fn enable_controllers(rel_path: &str) -> Result<(), CgroupError> {
     let mode = cgroup_mode()?;
     if mode != CgroupMode::Unified {
         // Legacy/hybrid: mkdir under common subsystems is handled by move.
         return Ok(());
     }
-    let controllers = read_root_controllers()?;
-    let _ = write_subtree_control("", &controllers);
+    let mut controllers = read_controllers_at("")?;
+    write_subtree_control_root(&mut controllers)?;
 
     let trimmed = rel_path.trim_matches('/');
     if trimmed.is_empty() {
