@@ -309,6 +309,14 @@ pub fn consume_trailing_slashes(path: &str) -> &str {
     if trimmed.is_empty() { "/" } else { trimmed }
 }
 
+/// Strip leading `/` characters (C `consume_slashes` macro).
+///
+/// Unlike [`consume_trailing_slashes`], an all-slashes input becomes `""`
+/// (C advances past every `/` to the terminating).
+pub fn consume_slashes(path: &str) -> &str {
+    path.trim_start_matches('/')
+}
+
 /// C `MAX_READLINKS`.
 const MAX_READLINKS: i32 = 32;
 
@@ -782,6 +790,11 @@ mod tests {
         assert_eq!(consume_trailing_slashes("///"), "/");
         assert_eq!(consume_trailing_slashes("/dev///"), "/dev");
         assert_eq!(consume_trailing_slashes("foo/bar/"), "foo/bar");
+        assert_eq!(consume_slashes(""), "");
+        assert_eq!(consume_slashes("/"), "");
+        assert_eq!(consume_slashes("///"), "");
+        assert_eq!(consume_slashes("/dev///"), "dev///");
+        assert_eq!(consume_slashes("foo/bar"), "foo/bar");
     }
 
     #[test]

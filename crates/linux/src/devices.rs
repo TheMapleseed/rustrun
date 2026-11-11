@@ -328,10 +328,15 @@ fn open_dev_dir(rootfs: &Path) -> Result<libcrun_sys::rustix::fd::OwnedFd, Devic
     .map_err(|e| DeviceError::Message(format!("open `dev`: {e}")))
 }
 
-/// C `symlinks[]` under `/dev`.
+/// C `symlinks[]` under `/dev` (including forced `ptmx` with EBUSY umount peel).
 #[cfg(target_os = "linux")]
 fn create_dev_symlinks(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError> {
-    use libcrun_sys::rustix::fs::{AtFlags, unlinkat};
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use libcrun_sys::rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+    use libcrun_sys::rustix::io::Errno;
+    use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
+
     const LINKS: &[(&str, &str, bool)] = &[
         ("/proc/self/fd", "fd", false),
         ("/proc/self/fd/0", "stdin", false),
@@ -340,19 +345,55 @@ fn create_dev_symlinks(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError>
         ("/proc/kcore", "core", false),
         ("pts/ptmx", "ptmx", true),
     ];
+
     for &(target, name, force) in LINKS {
-        match libcrun_sys::rustix::fs::symlinkat(target, &devfd, name) {
-            Ok(()) => {}
-            Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST && !force => {}
-            Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST && force => {
-                let _ = unlinkat(&devfd, name, AtFlags::empty());
-                libcrun_sys::rustix::fs::symlinkat(target, &devfd, name)
-                    .map_err(|e| DeviceError::Message(format!("symlinkat `/dev/{name}`: {e}")))?;
-            }
-            Err(e) => {
-                return Err(DeviceError::Message(format!(
-                    "symlinkat `/dev/{name}`: {e}"
-                )));
+        loop {
+            match libcrun_sys::rustix::fs::symlinkat(target, &devfd, name) {
+                Ok(()) => break,
+                Err(e) if e == Errno::EXIST && !force => break,
+                Err(e) if e == Errno::EXIST && force => {
+                    // C: unlink; on EISDIR use AT_REMOVEDIR; on EBUSY peel
+                    // a covering mount via `/proc/self/fd/<tfd>` then retry.
+                    match unlinkat(&devfd, name, AtFlags::empty()) {
+                        Ok(()) => continue,
+                        Err(ue) if ue == Errno::ISDIR => {
+                            match unlinkat(&devfd, name, AtFlags::REMOVEDIR) {
+                                Ok(()) => continue,
+                                Err(ue2) if ue2 == Errno::BUSY => {}
+                                Err(ue2) => {
+                                    return Err(DeviceError::Message(format!(
+                                        "symlinkat `/dev/{name}`: {e} (unlink: {ue2})"
+                                    )));
+                                }
+                            }
+                        }
+                        Err(ue) if ue == Errno::BUSY => {}
+                        Err(ue) => {
+                            return Err(DeviceError::Message(format!(
+                                "symlinkat `/dev/{name}`: {e} (unlink: {ue})"
+                            )));
+                        }
+                    }
+                    if let Ok(tfd) = openat(
+                        &devfd,
+                        name,
+                        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    ) {
+                        let procpath = format!("/proc/self/fd/{}", tfd.as_raw_fd());
+                        let _ = unmount(procpath.as_str(), UnmountFlags::DETACH);
+                        let _ = tfd.as_fd();
+                        continue;
+                    }
+                    return Err(DeviceError::Message(format!(
+                        "symlinkat `/dev/{name}`: {e}"
+                    )));
+                }
+                Err(e) => {
+                    return Err(DeviceError::Message(format!(
+                        "symlinkat `/dev/{name}`: {e}"
+                    )));
+                }
             }
         }
     }
@@ -512,7 +553,8 @@ pub fn create_oci_devices(
 ///
 /// Leading slashes are ignored; only trailing slashes may follow `dev`.
 pub fn path_is_slash_dev(destination: &str) -> bool {
-    let path = destination.trim_start_matches('/');
+    // C `path_is_slash_dev` via `consume_slashes`.
+    let path = crun_utils::consume_slashes(destination);
     let Some(rest) = path.strip_prefix("dev") else {
         return false;
     };
