@@ -596,10 +596,8 @@ fn create_linux(
 
     match fork_result {
         ForkResult::Parent(child) => {
-            // C keeps signals blocked and drains them via signalfd in
-            // `wait_for_process`. Until that path is ported, unblock so the
-            // sigaction forwarder can deliver SIGUSR1/SIGINT to the init.
-            let _ = libcrun_sys::unblock_all_signals();
+            // Keep signals blocked; `wait_container_exit*` drains via signalfd
+            // (C `wait_for_process`).
             drop(state_dir_fd);
             drop(rootfs_fd);
             drop(mount_fd_child);
@@ -1806,8 +1804,8 @@ fn humantime_now() -> String {
 
 /// Wait for container init `pid` and return its exit code (signal → 128+sig).
 ///
-/// While waiting, forward asynchronous signals to the container init (C
-/// signalfd loop in `libcrun_container_run_internal`).
+/// While waiting, forward asynchronous signals to the container init via
+/// signalfd (C `wait_for_process` in `container.c`).
 #[cfg(target_os = "linux")]
 fn wait_container_exit(pid: i64) -> Result<i32> {
     wait_container_exit_with_notify(pid, None, None, crun_seccomp::NotifyLoadConf::default())
@@ -1842,6 +1840,28 @@ fn spawn_seccomp_notify_thread(
     })
 }
 
+/// Non-blocking waitpid for `child`; `None` if still running.
+#[cfg(target_os = "linux")]
+fn try_reap_container(child: libcrun_sys::rustix::process::Pid) -> Result<Option<i32>> {
+    use libcrun_sys::rustix::process::{WaitOptions, waitpid};
+
+    match waitpid(Some(child), WaitOptions::NOHANG) {
+        Ok(Some((_pid, status))) => {
+            if let Some(code) = status.exit_status() {
+                return Ok(Some(code));
+            }
+            if let Some(sig) = status.terminating_signal() {
+                return Ok(Some(128 + sig as i32));
+            }
+            Ok(Some(0))
+        }
+        Ok(None) => Ok(None),
+        Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => Ok(None),
+        Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => Ok(Some(0)),
+        Err(e) => Err(Error::Message(format!("waitpid: {e}"))),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn wait_container_exit_with_notify(
     pid: i64,
@@ -1849,67 +1869,39 @@ fn wait_container_exit_with_notify(
     plugins: Option<String>,
     conf: crun_seccomp::NotifyLoadConf,
 ) -> Result<i32> {
-    use std::os::fd::AsFd;
-
-    use libcrun_sys::rustix::process::{Pid, WaitId, WaitIdOptions, WaitOptions, waitid, waitpid};
+    use libcrun_sys::rustix::process::{Pid, Signal, kill_process};
 
     let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
 
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
-    let _ = libcrun_sys::install_signal_forwarder(pid as i32);
 
-    let finish = |code: i32| -> i32 {
-        libcrun_sys::clear_signal_forwarder();
-        code
-    };
+    // C `wait_for_process`: block + signalfd; SIGCHLD reaps, other signals
+    // forward to init (SIGWINCH ignored without a terminal fd).
+    libcrun_sys::block_all_signals()
+        .map_err(|e| Error::Message(format!("block signals: {e}")))?;
+    let sfd = libcrun_sys::create_signalfd()
+        .map_err(|e| Error::Message(format!("signalfd: {e}")))?;
 
-    loop {
-        match waitpid(Some(child), WaitOptions::empty()) {
-            Ok(Some((_pid, status))) => {
-                if let Some(code) = status.exit_status() {
-                    return Ok(finish(code));
-                }
-                if let Some(sig) = status.terminating_signal() {
-                    return Ok(finish(128 + sig));
-                }
-                return Ok(finish(0));
-            }
-            Ok(None) => continue,
-            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
-            Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => break,
-            Err(e) => {
-                libcrun_sys::clear_signal_forwarder();
-                return Err(Error::Message(format!("waitpid: {e}")));
-            }
-        }
+    if let Some(code) = try_reap_container(child)? {
+        return Ok(code);
     }
 
-    let pidfd = match libcrun_sys::pidfd_open(pid as i32, 0) {
-        Ok(fd) => fd,
-        Err(e) => {
-            libcrun_sys::clear_signal_forwarder();
-            return Err(Error::Message(format!("pidfd_open({pid}): {e}")));
-        }
-    };
     loop {
-        match waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED) {
-            Ok(Some(status)) => {
-                if let Some(code) = status.exit_status() {
-                    return Ok(finish(code));
-                }
-                if let Some(sig) = status.terminating_signal() {
-                    return Ok(finish(128 + sig));
-                }
-                return Ok(finish(0));
+        let signo = libcrun_sys::read_signalfd_signo(&sfd)
+            .map_err(|e| Error::Message(format!("read signalfd: {e}")))?;
+        let Some(sig) = Signal::from_named_raw(signo as i32) else {
+            continue;
+        };
+        if sig == Signal::CHILD {
+            if let Some(code) = try_reap_container(child)? {
+                return Ok(code);
             }
-            Ok(None) => continue,
-            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
-            Err(e) => {
-                libcrun_sys::clear_signal_forwarder();
-                return Err(Error::Message(format!("waitid pidfd: {e}")));
-            }
+        } else if sig == Signal::WINCH {
+            // Terminal resize handled when a pty is present; skip here.
+        } else if pid > 0 {
+            let _ = kill_process(child, sig);
         }
     }
 }

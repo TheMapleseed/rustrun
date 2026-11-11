@@ -111,6 +111,49 @@ pub fn block_all_signals() -> Result<(), Errno> {
     Ok(())
 }
 
+/// `signalfd(-1, mask, SFD_CLOEXEC)` over a filled signal set (C `create_signalfd`).
+///
+/// Caller should already have blocked the same set via [`block_all_signals`].
+pub fn create_signalfd() -> Result<rustix::fd::OwnedFd, Errno> {
+    use std::os::fd::{FromRawFd, RawFd};
+    // SAFETY: fillset then signalfd; transfer ownership into rustix OwnedFd.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigfillset(mask.as_mut_ptr()) < 0 {
+            return Err(errno_last());
+        }
+        let fd = libc::signalfd(-1, mask.as_ptr(), libc::SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(errno_last());
+        }
+        Ok(rustix::fd::OwnedFd::from_raw_fd(fd as RawFd))
+    }
+}
+
+/// Read one `signalfd_siginfo` and return `ssi_signo`.
+pub fn read_signalfd_signo(fd: impl std::os::fd::AsFd) -> Result<u32, Errno> {
+    use std::os::fd::{AsFd, AsRawFd};
+    // SAFETY: read into a kernel-defined signalfd_siginfo on the stack.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut info: libc::signalfd_siginfo = std::mem::zeroed();
+        let nbytes = std::mem::size_of_val(&info);
+        let ret = libc::read(
+            fd.as_fd().as_raw_fd(),
+            (&raw mut info) as *mut libc::c_void,
+            nbytes,
+        );
+        if ret < 0 {
+            return Err(errno_last());
+        }
+        if ret as usize != nbytes {
+            return Err(Errno::INVAL);
+        }
+        Ok(info.ssi_signo)
+    }
+}
+
 /// Unblock all signals and reset handlers to `SIG_DFL` (C `unblock_signals`).
 pub fn unblock_all_signals() -> Result<(), Errno> {
     // SAFETY: fillset + sigprocmask + per-signal sigaction(SIG_DFL).

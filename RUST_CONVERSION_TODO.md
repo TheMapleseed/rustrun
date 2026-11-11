@@ -309,7 +309,7 @@ File: `cgroup-resources.c`.
 
 ### M2.8 Intel RDT / io_priority / scheduler / mempolicy
 
-- [x] **M2.8.1** Port `intelrdt.c` + apply/destroy/update under `/sys/fs/resctrl` (CLI `update --intel-rdt-*` wiring still open)
+- [x] **M2.8.1** Port `intelrdt.c` + apply/destroy/update under `/sys/fs/resctrl`; CLI `update --l3-cache-schema` / `--mem-bw-schema`
 - [x] **M2.8.2** Port `io_priority.c` (`ioprio_set` + OCI `process.ioPriority`); keep `tests/test_io_priority.py` green on Linux
 - [x] **M2.8.3a** CPU affinity (`cpuset_string_to_bitmask` / `execCpuAffinity` initial+final / reset mask)
 - [x] **M2.8.3** Port `scheduler.c` (`sched_setattr` policies + deadline diagnostics); keep `tests/test_scheduler.py` green on Linux
@@ -452,7 +452,8 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.9.2** `exec_with_options` parity (`merge_env`, process.json, LSM, cpu affinity final, detach+tty console-socket check)
 - [x] **M3.9.2b** Exec parent helper: `execCPUAffinity.initial` before cgroup join, then scheduler / final affinity / intelrdt MOVE / io_priority (C `join_process_parent_helper`; `resources-unified-exec-cgroup-with-initial-cpu-affinity`)
 - [x] **M3.9.2c** Exec pre-join: inherit empty `process.rlimits` from container config; `set_rlimits` + `set_mempolicy` before fork; `linux.personality` in grandchild (C `libcrun_container_exec`)
-- [x] **M3.9.2d** `block_signals` / `unblock_signals` + `PR_SET_DUMPABLE` on create/exec (child inherits blocked mask; parent unblocks after fork until signalfd `wait_for_process` is ported)
+- [x] **M3.9.2d** `block_signals` / `unblock_signals` + `PR_SET_DUMPABLE` on create/exec (child inherits blocked mask; parent keeps blocked and drains via signalfd)
+- [x] **M3.9.2e** Parent wait via signalfd (C `wait_for_process`): block + `signalfd`, SIGCHLD reap, forward other signals to init (`run-forward-signal`)
 - [x] **M3.9.3** Keep `tests/test_exec.py` green
 - [x] **M3.9.4a** `run.oci.pidfd_receiver` annotation → `pidfd_open` + SCM_RIGHTS (`test_annotations.py`)
 
