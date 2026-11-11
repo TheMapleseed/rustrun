@@ -10,6 +10,7 @@ mod fileio;
 mod fsutil;
 mod path;
 mod paths;
+mod process;
 mod ring_buffer;
 mod same_path;
 mod strings;
@@ -28,6 +29,7 @@ pub use path::{
     validate_relative_components,
 };
 pub use paths::{APPEND_PATHS_MAX_PARTS, append_paths};
+pub use process::detach_process;
 pub use ring_buffer::RingBuffer;
 pub use same_path::{is_duplicate_path, same_path};
 pub use strings::{has_prefix, has_suffix, is_empty_string, str_join_array};

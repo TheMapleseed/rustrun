@@ -296,8 +296,13 @@ fn run_with_prefork(ctx: &RuntimeContext, id: &str, bundle: &str) -> Result<i32>
         }
         ForkResult::Child => {
             drop(parent_r);
-            // Become session leader so the steward is not tied to the caller tty.
-            let _ = libcrun_sys::rustix::process::setsid();
+            // C `detach_process`: setsid + fork; intermediate exits so the
+            // steward is reparented and not tied to the caller tty/session.
+            if let Err(e) = crun_utils::detach_process() {
+                eprintln!("crun-rs prefork: detach process: {e}");
+                let _ = child_w.write_all(&(-1_i32).to_le_bytes());
+                std::process::exit(1);
+            }
             let code = match ctx.run_direct(id, bundle) {
                 Ok(c) => c,
                 Err(e) => {
