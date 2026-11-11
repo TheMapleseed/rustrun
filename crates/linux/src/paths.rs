@@ -193,13 +193,12 @@ pub fn apply_masked_and_readonly_paths(
     readonly: Option<&[String]>,
 ) -> Result<(), PathsError> {
     if let Some(paths) = masked {
-        let mut seen = Vec::new();
-        for p in paths {
-            if seen.iter().any(|s: &String| s == p) {
+        for (i, p) in paths.iter().enumerate() {
+            // C `is_duplicate_path` / `same_path` — skip slash/`.` equivalents.
+            if crun_utils::is_duplicate_path(paths, i) {
                 continue;
             }
             mask_path(rootfs, p)?;
-            seen.push(p.clone());
         }
     }
     if let Some(paths) = readonly {

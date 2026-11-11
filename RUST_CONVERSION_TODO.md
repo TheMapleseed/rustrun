@@ -367,7 +367,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.2.2** `is_bind_mount` / `get_bind_mount` (`open_tree` + `mount_setattr` via libcrun-sys)
 - [x] **M3.2.3a** `mount_bind` / `mount_fs` / `apply_mounts` (pivot/finalize still TODO)
 - [x] **M3.2.3** `libcrun_set_mounts` / finalize core (RO root, delayed cgroup ns, fsopen path, deferred proc; handler/notify finalize still M4)
-- [x] **M3.2.4** Masked / readonly paths (`apply_masked_and_readonly_paths`)
+- [x] **M3.2.4** Masked / readonly paths (`apply_masked_and_readonly_paths`; C `same_path` / `is_duplicate_path` for masked dedup)
 - [x] **M3.2.5** ID-mapped mounts (`parse_idmapped_mount_option` / `find_idmap_option` / `apply_idmapped_bind`; dedicated helper userns for mount-level / `idmap=uids=` maps)
 - [x] **M3.2.6** `do_bind_mount` under rootfs
 - [x] **M3.2.7** `make_runtime_mounts` / `destroy_runtime_mounts` / `restrict_mounts_in_container`
