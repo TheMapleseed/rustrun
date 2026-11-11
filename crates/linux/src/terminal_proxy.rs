@@ -43,7 +43,7 @@ pub fn wait_with_terminal_proxy_notify(
     notify: Option<std::os::unix::net::UnixDatagram>,
     detach: bool,
 ) -> Result<i32, ProxyError> {
-    wait_with_terminal_proxy_full(child, master, notify, detach, None, |_| Ok(()))
+    wait_with_terminal_proxy_full(child, master, notify, detach, None, || Ok(()))
 }
 
 /// Full C `wait_for_process` terminal path: notify + optional seccomp notify fd.

@@ -59,14 +59,12 @@ pub struct MaskDirState {
 /// C `is_empty_ro_tmpfs` — safe to show in place of any directory.
 #[cfg(target_os = "linux")]
 fn is_empty_ro_tmpfs(fd: impl std::os::fd::AsFd) -> bool {
-    use libcrun_sys::rustix::fs::{StatVfsMountFlags, fstatfs};
+    use libcrun_sys::rustix::fs::fstatfs;
     let Ok(sfs) = fstatfs(fd) else {
         return false;
     };
-    // TMPFS_MAGIC 0x01021994
-    sfs.f_type == 0x0102_1994
-        && sfs.f_flags.contains(StatVfsMountFlags::RDONLY)
-        && sfs.f_files == 1
+    // TMPFS_MAGIC 0x01021994; ST_RDONLY is 1 (same bit as MS_RDONLY).
+    sfs.f_type == 0x0102_1994 && (sfs.f_flags as u64) & 1 != 0 && sfs.f_files == 1
 }
 
 /// Mask a path inside the container rootfs (tmpfs for dirs, bind `/dev/null` for files).
