@@ -109,6 +109,92 @@ fn move_bind_onto_dest(
     Err(RootfsError::Message("move_mount requires Linux".into()))
 }
 
+/// Linux `SYSFS_MAGIC` / `DEVPTS_SUPER_MAGIC` (not all exported by rustix).
+#[cfg(target_os = "linux")]
+const SYSFS_MAGIC: u64 = 0x6265_6572;
+#[cfg(target_os = "linux")]
+const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+
+/// C `check_valid_no_follow_file_system` — reject overlaying proc/sysfs/devpts.
+#[cfg(target_os = "linux")]
+fn check_valid_no_follow_file_system(
+    fd: impl std::os::fd::AsFd,
+    destination: &str,
+) -> Result<(), RootfsError> {
+    use libcrun_sys::rustix::fs::{PROC_SUPER_MAGIC, fstatfs};
+
+    let sfs =
+        fstatfs(fd).map_err(|e| RootfsError::Message(format!("statfs `{destination}`: {e}")))?;
+    let f_type = sfs.f_type as u64;
+    if f_type == PROC_SUPER_MAGIC as u64 || f_type == SYSFS_MAGIC || f_type == DEVPTS_SUPER_MAGIC {
+        return Err(RootfsError::Message(format!(
+            "override of the mount destination `/{destination}` is not allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// C `prepare_sysfs_or_proc_mount` — only a single-component dir under rootfs.
+fn prepare_sysfs_or_proc_mount(rootfs: &Path, dest_rel: &str) -> Result<(), RootfsError> {
+    let rel = dest_rel.trim_start_matches('/');
+    if rel.is_empty() {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use libcrun_sys::rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+        use libcrun_sys::rustix::io::Errno;
+
+        let root_fd = open(
+            rootfs,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| RootfsError::Message(format!("open rootfs `{}`: {e}", rootfs.display())))?;
+
+        match openat(
+            &root_fd,
+            rel,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(_fd) => Ok(()),
+            Err(e) if e == Errno::NOENT => {
+                if rel.contains('/') {
+                    return Err(RootfsError::Message(format!(
+                        "invalid target `{rel}`: it must be mounted at the root"
+                    )));
+                }
+                mkdirat(&root_fd, rel, Mode::from_bits_truncate(0o755))
+                    .map_err(|e| RootfsError::Message(format!("mkdirat `{rel}`: {e}")))?;
+                openat(
+                    &root_fd,
+                    rel,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                )
+                .map_err(|e| RootfsError::Message(format!("open `{rel}`: {e}")))
+                .map(|_| ())
+            }
+            Err(e) if e == Errno::NOTDIR => Err(RootfsError::Message(format!(
+                "the target `/{rel}` is invalid"
+            ))),
+            Err(e) => Err(RootfsError::Message(format!("open `{rel}`: {e}"))),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        if rel.contains('/') {
+            return Err(RootfsError::Message(format!(
+                "invalid target `{rel}`: it must be mounted at the root"
+            )));
+        }
+        ensure_dest(rootfs, &rootfs.join(rel), false)
+    }
+}
+
 /// Ensure mount destination exists (directory for most mounts).
 ///
 /// Matches C `crun_safe_create_and_open_ref_at`: dangling symlinks on the way
@@ -656,9 +742,32 @@ pub fn apply_mount_with_opts(
             false
         }
     };
-    // C `OPTION_DEST_NOFOLLOW`: destination must already exist; do not follow
-    // or recreate through a dangling symlink.
-    if dest_nofollow {
+    // C `prepare_sysfs_or_proc_mount` before generic ensure for proc/sysfs.
+    let is_sysfs_or_proc = matches!(fstype, "proc" | "sysfs") && !bind;
+    if is_sysfs_or_proc {
+        prepare_sysfs_or_proc_mount(rootfs, dest_s)?;
+    } else if dest_nofollow {
+        // C `OPTION_DEST_NOFOLLOW`: destination must already exist; do not
+        // follow or recreate through a dangling symlink. Also reject overlays
+        // of proc/sysfs/devpts (`check_valid_no_follow_file_system`).
+        #[cfg(target_os = "linux")]
+        {
+            use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+            let fd = open(
+                &target,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                RootfsError::Message(format!(
+                    "dest-nofollow: cannot open `{}`: {e}",
+                    target.display()
+                ))
+            })?;
+            let dest_check = dest_s.trim_start_matches('/');
+            check_valid_no_follow_file_system(&fd, dest_check)?;
+        }
+        #[cfg(not(target_os = "linux"))]
         if fs::symlink_metadata(&target).is_err() {
             return Err(RootfsError::Message(format!(
                 "dest-nofollow: `{}` does not exist",
@@ -919,6 +1028,40 @@ pub fn apply_mount_with_opts(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_sysfs_rejects_nested_path() {
+        let tmp = std::env::temp_dir().join(format!("crun-prep-sysfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let err = prepare_sysfs_or_proc_mount(&tmp, "/nested/proc").unwrap_err();
+        assert!(
+            err.to_string().contains("must be mounted at the root"),
+            "unexpected: {err}"
+        );
+        prepare_sysfs_or_proc_mount(&tmp, "/proc").unwrap();
+        assert!(tmp.join("proc").is_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_nofollow_rejects_proc() {
+        use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let err = check_valid_no_follow_file_system(&fd, "proc").unwrap_err();
+        assert!(err.to_string().contains("not allowed"), "unexpected: {err}");
+    }
 }
 
 /// Apply all OCI mounts under `rootfs` (best-effort order as given).
