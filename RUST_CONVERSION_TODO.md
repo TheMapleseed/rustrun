@@ -454,6 +454,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.9.2c** Exec pre-join: inherit empty `process.rlimits` from container config; `set_rlimits` + `set_mempolicy` before fork; `linux.personality` in grandchild (C `libcrun_container_exec`)
 - [x] **M3.9.2d** `block_signals` / `unblock_signals` + `PR_SET_DUMPABLE` on create/exec (child inherits blocked mask; parent keeps blocked and drains via signalfd)
 - [x] **M3.9.2e** Parent wait via signalfd (C `wait_for_process`): block + `signalfd`, SIGCHLD reap, forward other signals to init (`run-forward-signal`)
+- [x] **M3.9.2f** `wait_for_process` epoll: signalfd + notify READY (`send_sd_notify`) + seccomp notify in one loop; detach returns on READY
 - [x] **M3.9.3** Keep `tests/test_exec.py` green
 - [x] **M3.9.4a** `run.oci.pidfd_receiver` annotation → `pidfd_open` + SCM_RIGHTS (`test_annotations.py`)
 

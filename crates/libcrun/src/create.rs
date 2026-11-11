@@ -145,36 +145,43 @@ impl RuntimeContext {
             None
         };
         self.start(id)?;
-        // C: with `--detach`, wait for READY=1 then return. Without detach the
-        // wait loop reaps the init (READY is optional / concurrent).
-        if self.detach {
-            if let Some(ref sock) = notify_sock {
-                #[cfg(target_os = "linux")]
-                {
-                    crun_linux::wait_ready(sock, std::time::Duration::from_secs(30))
-                        .map_err(|e| Error::Message(e.to_string()))?;
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let _ = sock;
-                }
+        // C `wait_for_process`: with `--detach`, return after READY=1 (or
+        // immediately when no notify socket). Without detach, reap init while
+        // concurrently draining notify / seccomp / signals.
+        #[cfg(target_os = "linux")]
+        {
+            if self.detach && notify_sock.is_none() {
+                return Ok(0);
             }
-            return Ok(0);
+            let status = self.store().read_status(id)?;
+            let notify_conf = notify_load_conf(self, id, bundle);
+            let code = wait_container_exit_maybe_tty(
+                status.pid,
+                self.detach,
+                notify_sock,
+                created.terminal_master,
+                created.seccomp_notify,
+                created.seccomp_notify_plugins,
+                notify_conf,
+            )?;
+            if !self.detach && !self.keep {
+                let _ = self.delete(id, true);
+            }
+            return Ok(code);
         }
-        let _ = notify_sock;
-        let status = self.store().read_status(id)?;
-        let notify_conf = notify_load_conf(self, id, bundle);
-        let code = wait_container_exit_maybe_tty(
-            status.pid,
-            created.terminal_master,
-            created.seccomp_notify,
-            created.seccomp_notify_plugins,
-            notify_conf,
-        )?;
-        if !self.keep {
-            let _ = self.delete(id, true);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = notify_sock;
+            if self.detach {
+                return Ok(0);
+            }
+            let status = self.store().read_status(id)?;
+            let code = wait_container_exit(status.pid)?;
+            if !self.keep {
+                let _ = self.delete(id, true);
+            }
+            Ok(code)
         }
-        Ok(code)
     }
 
     /// Write `pid` to `pid_file` when configured.
@@ -1808,7 +1815,14 @@ fn humantime_now() -> String {
 /// signalfd (C `wait_for_process` in `container.c`).
 #[cfg(target_os = "linux")]
 fn wait_container_exit(pid: i64) -> Result<i32> {
-    wait_container_exit_with_notify(pid, None, None, crun_seccomp::NotifyLoadConf::default())
+    wait_for_process(
+        pid,
+        false,
+        None,
+        None,
+        None,
+        crun_seccomp::NotifyLoadConf::default(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1862,46 +1876,143 @@ fn try_reap_container(child: libcrun_sys::rustix::process::Pid) -> Result<Option
     }
 }
 
+/// C `wait_for_process`: epoll over signalfd (+ optional notify / seccomp).
 #[cfg(target_os = "linux")]
-fn wait_container_exit_with_notify(
+fn wait_for_process(
     pid: i64,
+    detach: bool,
+    notify_sock: Option<std::os::unix::net::UnixDatagram>,
     seccomp_notify: Option<OwnedFd>,
     plugins: Option<String>,
     conf: crun_seccomp::NotifyLoadConf,
 ) -> Result<i32> {
+    use std::os::fd::AsRawFd;
+
+    use libcrun_sys::rustix::buffer::spare_capacity;
+    use libcrun_sys::rustix::event::epoll::{
+        self, CreateFlags, EventData, EventFlags, wait as epoll_wait,
+    };
     use libcrun_sys::rustix::process::{Pid, Signal, kill_process};
 
-    let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
+    const EV_SIGNAL: u64 = 1;
+    const EV_NOTIFY: u64 = 2;
+    const EV_SECCOMP: u64 = 3;
+
+    if detach && notify_sock.is_none() {
+        return Ok(0);
+    }
 
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
 
-    // C `wait_for_process`: block + signalfd; SIGCHLD reaps, other signals
-    // forward to init (SIGWINCH ignored without a terminal fd).
     libcrun_sys::block_all_signals()
         .map_err(|e| Error::Message(format!("block signals: {e}")))?;
     let sfd = libcrun_sys::create_signalfd()
         .map_err(|e| Error::Message(format!("signalfd: {e}")))?;
 
-    if let Some(code) = try_reap_container(child)? {
+    let mut seccomp_ctx = match plugins.as_deref() {
+        Some(spec) if !spec.is_empty() && seccomp_notify.is_some() => {
+            Some(
+                crun_seccomp::load_notify_plugins(spec, &conf)
+                    .map_err(|e| Error::Message(format!("load seccomp notify plugins: {e}")))?,
+            )
+        }
+        _ => None,
+    };
+
+    if let Some(ref sock) = notify_sock {
+        sock.set_nonblocking(true)
+            .map_err(|e| Error::Message(format!("notify socket nonblocking: {e}")))?;
+    }
+
+    let epoll_fd = epoll::create(CreateFlags::CLOEXEC)
+        .map_err(|e| Error::Message(format!("epoll_create1: {e}")))?;
+    epoll::add(
+        &epoll_fd,
+        &sfd,
+        EventData::new_u64(EV_SIGNAL),
+        EventFlags::IN,
+    )
+    .map_err(|e| Error::Message(format!("epoll_ctl signalfd: {e}")))?;
+    if let Some(ref sock) = notify_sock {
+        epoll::add(
+            &epoll_fd,
+            sock,
+            EventData::new_u64(EV_NOTIFY),
+            EventFlags::IN,
+        )
+        .map_err(|e| Error::Message(format!("epoll_ctl notify: {e}")))?;
+    }
+    if let Some(ref fd) = seccomp_notify {
+        epoll::add(
+            &epoll_fd,
+            fd,
+            EventData::new_u64(EV_SECCOMP),
+            EventFlags::IN,
+        )
+        .map_err(|e| Error::Message(format!("epoll_ctl seccomp: {e}")))?;
+    }
+
+    if !detach
+        && let Some(code) = try_reap_container(child)?
+    {
         return Ok(code);
     }
 
+    let mut event_list = Vec::with_capacity(4);
     loop {
-        let signo = libcrun_sys::read_signalfd_signo(&sfd)
-            .map_err(|e| Error::Message(format!("read signalfd: {e}")))?;
-        let Some(sig) = Signal::from_named_raw(signo as i32) else {
-            continue;
-        };
-        if sig == Signal::CHILD {
-            if let Some(code) = try_reap_container(child)? {
-                return Ok(code);
+        epoll_wait(&epoll_fd, spare_capacity(&mut event_list), None)
+            .map_err(|e| Error::Message(format!("epoll_wait: {e}")))?;
+        for event in event_list.drain(..) {
+            match event.data.u64() {
+                EV_SIGNAL => {
+                    let signo = libcrun_sys::read_signalfd_signo(&sfd)
+                        .map_err(|e| Error::Message(format!("read signalfd: {e}")))?;
+                    let Some(sig) = Signal::from_named_raw(signo as i32) else {
+                        continue;
+                    };
+                    if sig == Signal::CHILD {
+                        if !detach
+                            && let Some(code) = try_reap_container(child)?
+                        {
+                            return Ok(code);
+                        }
+                    } else if sig == Signal::WINCH {
+                        // Terminal resize handled when a pty is present.
+                    } else if pid > 0 {
+                        let _ = kill_process(child, sig);
+                    }
+                }
+                EV_NOTIFY => {
+                    if let Some(ref sock) = notify_sock {
+                        match crun_linux::recv_ready(sock) {
+                            Ok(true) => {
+                                crun_linux::send_sd_notify("READY=1");
+                                if detach {
+                                    return Ok(0);
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) if detach => {
+                                return Err(Error::Message(e.to_string()));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                EV_SECCOMP => {
+                    if let Some(ref fd) = seccomp_notify {
+                        let raw = fd.as_raw_fd();
+                        if let Err(e) =
+                            crun_seccomp::handle_notify(seccomp_ctx.as_mut(), raw)
+                        {
+                            return Err(Error::Message(format!("seccomp notify: {e}")));
+                        }
+                    }
+                }
+                _ => {}
             }
-        } else if sig == Signal::WINCH {
-            // Terminal resize handled when a pty is present; skip here.
-        } else if pid > 0 {
-            let _ = kill_process(child, sig);
         }
     }
 }
@@ -1914,38 +2025,35 @@ fn wait_container_exit(_pid: i64) -> Result<i32> {
 #[cfg(target_os = "linux")]
 fn wait_container_exit_maybe_tty(
     pid: i64,
+    detach: bool,
+    notify_sock: Option<std::os::unix::net::UnixDatagram>,
     master: Option<OwnedFd>,
     seccomp_notify: Option<OwnedFd>,
     plugins: Option<String>,
     conf: crun_seccomp::NotifyLoadConf,
 ) -> Result<i32> {
     use libcrun_sys::rustix::process::Pid;
-    let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
     let Some(master) = master else {
-        return wait_container_exit_with_notify(
-            pid,
-            None,
-            None,
-            crun_seccomp::NotifyLoadConf::default(),
-        );
+        return wait_for_process(pid, detach, notify_sock, seccomp_notify, plugins, conf);
     };
+    // Terminal proxy path: keep seccomp in a helper thread; notify READY is
+    // polled best-effort before/while waiting (full epoll merge still open).
+    let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
+    if detach {
+        if let Some(ref sock) = notify_sock {
+            crun_linux::wait_ready(sock, std::time::Duration::from_secs(30))
+                .map_err(|e| Error::Message(e.to_string()))?;
+        }
+        return Ok(0);
+    }
+    let _ = notify_sock;
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
     crun_linux::wait_with_terminal_proxy(child, master).map_err(|e| Error::Message(e.to_string()))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn wait_container_exit_maybe_tty(
-    pid: i64,
-    _master: Option<OwnedFd>,
-    _seccomp_notify: Option<OwnedFd>,
-    _plugins: Option<String>,
-    _conf: crun_seccomp::NotifyLoadConf,
-) -> Result<i32> {
-    wait_container_exit(pid)
-}
-
+#[cfg(target_os = "linux")]
 fn notify_load_conf(ctx: &RuntimeContext, id: &str, bundle: &str) -> crun_seccomp::NotifyLoadConf {
     let state_dir = ctx.store().state_dir(id).ok();
     let oci_config_path = state_dir

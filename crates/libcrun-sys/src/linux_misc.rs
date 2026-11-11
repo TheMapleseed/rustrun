@@ -133,7 +133,7 @@ pub fn create_signalfd() -> Result<rustix::fd::OwnedFd, Errno> {
 
 /// Read one `signalfd_siginfo` and return `ssi_signo`.
 pub fn read_signalfd_signo(fd: impl std::os::fd::AsFd) -> Result<u32, Errno> {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsRawFd;
     // SAFETY: read into a kernel-defined signalfd_siginfo on the stack.
     #[allow(unsafe_code)]
     unsafe {

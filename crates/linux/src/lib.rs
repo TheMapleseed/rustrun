@@ -75,7 +75,9 @@ pub use namespace::{
     plan_namespaces, should_delay_pidns, unshare_namespaces,
 };
 pub use network::{NetworkError, configure_network, move_network_devices};
-pub use notify::{NotifyError, NotifySocket, create_notify_socket, recv_ready, wait_ready};
+pub use notify::{
+    NotifyError, NotifySocket, create_notify_socket, recv_ready, send_sd_notify, wait_ready,
+};
 pub use paths::{PathsError, apply_masked_and_readonly_paths, mask_path, readonly_path};
 pub use personality::{PersonalityError, set_personality};
 pub use pidfd::{PidfdError, handle_pidfd_receiver};

@@ -53,13 +53,33 @@ pub fn create_notify_socket(state_dir: &Path) -> Result<(NotifySocket, UnixDatag
 }
 
 /// Read one datagram and return true if it contains `READY=1`.
+///
+/// Non-blocking sockets return `Ok(false)` on `WouldBlock`.
 pub fn recv_ready(sock: &UnixDatagram) -> Result<bool, NotifyError> {
     let mut buf = [0_u8; 4096];
-    let n = sock
-        .recv(&mut buf)
-        .map_err(|e| NotifyError::Message(format!("recv notify: {e}")))?;
+    let n = match sock.recv(&mut buf) {
+        Ok(n) => n,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(false),
+        Err(e) => return Err(NotifyError::Message(format!("recv notify: {e}"))),
+    };
     let msg = std::str::from_utf8(&buf[..n]).unwrap_or("");
     Ok(msg.lines().any(|l| l == "READY=1"))
+}
+
+/// Best-effort forward of a notify payload to the host `$NOTIFY_SOCKET`
+/// (C `send_sd_notify` without linking libsystemd).
+pub fn send_sd_notify(msg: &str) {
+    let Ok(path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if path.is_empty() || path.starts_with('@') {
+        return;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return;
+    };
+    let _ = sock.send_to(msg.as_bytes(), path.as_str());
 }
 
 /// Wait up to `timeout` for a `READY=1` datagram (polls every 50ms).
