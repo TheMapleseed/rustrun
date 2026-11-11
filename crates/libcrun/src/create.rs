@@ -1412,13 +1412,17 @@ fn create_linux(
                         (notify_host_dir.as_ref(), notify_mount_dest.as_ref())
                     {
                         let rel = dest.trim_start_matches('/');
+                        if !rel.is_empty() {
+                            crun_utils::safe_ensure_directory_under(
+                                &rootfs_path,
+                                rel,
+                                libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
+                            )
+                            .map_err(|e| {
+                                Error::Message(format!("mkdir notify mount `{rel}`: {e}"))
+                            })?;
+                        }
                         let target = rootfs_path.join(rel);
-                        fs::create_dir_all(&target).map_err(|e| {
-                            Error::Message(format!(
-                                "mkdir notify mount `{}`: {e}",
-                                target.display()
-                            ))
-                        })?;
                         let host_s = host.to_string_lossy();
                         let target_s = target.to_string_lossy();
                         let bind = crun_linux::ParsedMountOptions {

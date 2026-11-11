@@ -304,7 +304,7 @@ File: `cgroup-resources.c`.
 ### M2.7 Delete (non-reap / status cleanup portions)
 
 - [x] **M2.7.1** Split delete into: force SIGKILL (+ cgroup.procs) vs `StatusStore::delete_status` (reap/hooks later)
-- [x] **M2.7.2** Status cleanup + force kill in Rust; poststop hooks / full cgroup destroy still TODO
+- [x] **M2.7.2** Status cleanup + force kill in Rust; poststop hooks + `destroy_cgroup_path` EBUSY retries wired
 - [ ] **M2.7.3** Keep `tests/test_delete.py` green
 - [x] **M2.7.4** CLI `crun-rs delete` (`-f` / `--force`)
 
@@ -352,8 +352,8 @@ Source: `utils.c`, `chroot_realpath.c`, parts of `linux.c`.
 - [x] **M3.1.3** `openat_beneath` / `validate_relative_components` / `join_under` in `crun-utils`
 - [x] **M3.1.4** `libcrun_safe_chdir` (reject unreachable cwd / CVE-2024-21626 class)
 - [x] **M3.1.5** Port `chroot_realpath` behavior (`crun_utils::chroot_realpath` + unit tests; C suite port still optional)
-- [x] **M3.1.6** Port key `tests/tests_libcrun_utils.c` cases (`cpuset_string_to_bitmask`, `has_prefix`/`has_suffix`/`str_join_array`, `append_paths`, `base64_decode`, `path_is_slash_dev`, `get_current_timestamp`, `consume_trailing_slashes` / `safe_ensure_directory`; remaining fd/safe_openat/channel hangup cases still C-only)
-- [x] **M3.1.11** `safe_ensure_directory_at` / `safe_ensure_file_at` under rootfsfd (`O_NOFOLLOW` walk; cwd create)
+- [x] **M3.1.6** Port key `tests/tests_libcrun_utils.c` cases (`cpuset_string_to_bitmask`, `has_prefix`/`has_suffix`/`str_join_array`, `append_paths`, `base64_decode`, `path_is_slash_dev`, `get_current_timestamp`, `consume_trailing_slashes` / `safe_ensure_directory`, `path_exists` / `dir_p`; remaining fd/safe_openat/channel hangup cases still C-only)
+- [x] **M3.1.11** `safe_ensure_directory_at` / `safe_ensure_file_at` under rootfsfd (`O_NOFOLLOW` walk; cwd create; notify/bind/rootfs mount dest + device parents)
 - [x] **M3.1.7** Adversarial unit tests for `..` / absolute; Linux TOCTOU/symlink scenarios still listed in `tests/rust/adversarial/README.md`
 - [x] **M3.1.8** `cloned_binary.c` — C-only for `DYNLOAD_LIBCRUN` re-exec; not required on the pure-Rust binary path (no dynload of `libcrun.so`)
 - [x] **M3.1.9** Ring buffer port (`crun_utils::RingBuffer`) + unit tests; wired into terminal proxy

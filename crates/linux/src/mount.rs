@@ -408,17 +408,24 @@ pub fn do_bind_mount(
         join_under(rootfs, rel).map_err(|e| MountError::Message(e.to_string()))?
     };
 
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| MountError::Message(format!("mkdir `{}`: {e}", parent.display())))?;
-    }
+    // C `crun_safe_ensure_{directory,file}_at` under rootfs (O_NOFOLLOW walk).
+    let mode = libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755);
     let src_is_file = Path::new(source).is_file();
-    if !target.exists() {
+    if !dest.is_empty() {
         if src_is_file {
-            let _ = std::fs::File::create(&target);
+            let root_fd = libcrun_sys::rustix::fs::open(
+                rootfs,
+                libcrun_sys::rustix::fs::OFlags::RDONLY
+                    | libcrun_sys::rustix::fs::OFlags::DIRECTORY
+                    | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
+                libcrun_sys::rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| MountError::Message(format!("open rootfs: {e}")))?;
+            crun_utils::safe_ensure_file_at(&root_fd, dest, mode)
+                .map_err(|e| MountError::Message(e.to_string()))?;
         } else {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| MountError::Message(format!("mkdir `{}`: {e}", target.display())))?;
+            crun_utils::safe_ensure_directory_under(rootfs, dest, mode)
+                .map_err(|e| MountError::Message(e.to_string()))?;
         }
     }
 

@@ -174,6 +174,30 @@ fn ensure_dest_inner(
             )));
         }
     }
+    // Prefer C `crun_safe_ensure_*_at` under rootfs when `path` is inside it.
+    let mode = libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755);
+    if let Ok(rel) = path.strip_prefix(rootfs) {
+        let rel_s = rel.to_string_lossy();
+        if rel_s.is_empty() {
+            return Ok(());
+        }
+        if is_file_like {
+            let root_fd = libcrun_sys::rustix::fs::open(
+                rootfs,
+                libcrun_sys::rustix::fs::OFlags::RDONLY
+                    | libcrun_sys::rustix::fs::OFlags::DIRECTORY
+                    | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
+                libcrun_sys::rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| RootfsError::Message(format!("open rootfs: {e}")))?;
+            crun_utils::safe_ensure_file_at(&root_fd, &rel_s, mode)
+                .map_err(|e| RootfsError::Message(e.to_string()))?;
+        } else {
+            crun_utils::safe_ensure_directory_under(rootfs, &rel_s, mode)
+                .map_err(|e| RootfsError::Message(e.to_string()))?;
+        }
+        return Ok(());
+    }
     if is_file_like {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)

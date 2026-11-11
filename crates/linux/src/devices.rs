@@ -104,15 +104,6 @@ struct DeviceSpec<'a> {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_parent(path: &Path) -> Result<(), DeviceError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| DeviceError::Message(format!("mkdir `{}`: {e}", parent.display())))?;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 fn file_type_for(kind: DevKind) -> libcrun_sys::rustix::fs::FileType {
     use libcrun_sys::rustix::fs::FileType;
     match kind {
@@ -176,17 +167,30 @@ fn create_one(rootfs: &Path, spec: &DeviceSpec<'_>) -> Result<(), DeviceError> {
     };
     use std::os::unix::fs::PermissionsExt;
 
-    let target = rootfs.join(spec.rel_path.trim_start_matches('/'));
-    ensure_parent(&target)?;
+    let rel = spec.rel_path.trim_start_matches('/');
+    let target = rootfs.join(rel);
+    let mode0755 = Mode::from_bits_truncate(0o755);
+    if let Some(parent) = Path::new(rel).parent() {
+        let p = parent.to_string_lossy();
+        if !p.is_empty() {
+            crun_utils::safe_ensure_directory_under(rootfs, &p, mode0755)
+                .map_err(|e| DeviceError::Message(e.to_string()))?;
+        }
+    }
 
     // C `precreate_device` + bind: in a userns, mknod inside the container
     // rootfs fails with EPERM, so create the node on the host and bind it in.
     if spec.prefer_bind {
         if Path::new(spec.host_path).exists() {
             if !target.exists() {
-                fs::File::create(&target).map_err(|e| {
-                    DeviceError::Message(format!("create `{}`: {e}", target.display()))
-                })?;
+                let root_fd = rfs::open(
+                    rootfs,
+                    rfs::OFlags::RDONLY | rfs::OFlags::DIRECTORY | rfs::OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| DeviceError::Message(format!("open rootfs: {e}")))?;
+                crun_utils::safe_ensure_file_at(&root_fd, rel, mode0755)
+                    .map_err(|e| DeviceError::Message(e.to_string()))?;
             }
             let opts = ParsedMountOptions {
                 flags: ms::BIND | ms::PRIVATE | ms::NOSUID | ms::NOEXEC,
@@ -207,7 +211,13 @@ fn create_one(rootfs: &Path, spec: &DeviceSpec<'_>) -> Result<(), DeviceError> {
                         0,
                     );
                 } else {
-                    let _ = fs::File::create(&target);
+                    let root_fd = rfs::open(
+                        rootfs,
+                        rfs::OFlags::RDONLY | rfs::OFlags::DIRECTORY | rfs::OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| DeviceError::Message(format!("open rootfs: {e}")))?;
+                    let _ = crun_utils::safe_ensure_file_at(&root_fd, rel, mode0755);
                 }
             }
             let opts = ParsedMountOptions {
