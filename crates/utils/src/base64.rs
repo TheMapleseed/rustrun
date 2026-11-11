@@ -16,6 +16,7 @@ fn b64_input(c: u8) -> Option<u8> {
 /// Returns `(bytes_consumed, bytes_written)`. Non-alphabet bytes other than
 /// `=` are skipped (whitespace). Incomplete trailing blocks return early with
 /// `consumed` rewound by the partial quartet (C behavior).
+#[allow(clippy::result_unit_err)] // C returns int 0/-1; keep unit Err for faithful API
 pub fn base64_decode(iptr: &[u8], optr: &mut [u8]) -> Result<(usize, usize), ()> {
     let mut i = 0usize;
     let mut pad = 0usize;
@@ -64,6 +65,7 @@ pub fn base64_decode(iptr: &[u8], optr: &mut [u8]) -> Result<(usize, usize), ()>
 ///
 /// Requires the decoder to consume the entire input in one shot with no
 /// leftover alphabet after a padded block (rejects `Zg==Zm9v`).
+#[allow(clippy::result_unit_err)] // matches C test helper success/failure
 pub fn decode_b64(input: &str) -> Result<Vec<u8>, ()> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
