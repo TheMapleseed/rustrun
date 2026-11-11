@@ -212,9 +212,11 @@ impl RuntimeContext {
 
     /// Update cgroup resources from an OCI `linux.resources` JSON object.
     pub fn update_from_json(&self, id: &str, resources_json: &str) -> Result<()> {
-        let resources = crun_oci_spec::LinuxResources::from_json(resources_json)
+        let mut resources = crun_oci_spec::LinuxResources::from_json(resources_json)
             .map_err(|e| Error::Message(format!("cannot parse resources: {e}")))?;
         let status = self.store().read_status(id)?;
+        // C `complete_cpu_max` before manager/cgroupfs write.
+        crun_cgroup::complete_cpu_max(&status.cgroup_path, &mut resources)?;
         if status.systemd_cgroup && !status.scope.is_empty() {
             // C `libcrun_update_resources_systemd` → SetUnitProperties.
             crun_cgroup::update_systemd_resources(

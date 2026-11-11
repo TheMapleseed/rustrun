@@ -8,6 +8,88 @@ use crun_oci_spec::{LinuxCpu, LinuxMemory, LinuxPids, LinuxResources};
 
 use crate::mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode};
 
+/// C `parse_cpu_max` — `"QUOTA [PERIOD]"` where QUOTA is a positive number or `max` (−1).
+pub fn parse_cpu_max(value: &str) -> Result<(i64, Option<u64>), CgroupError> {
+    let mut it = value.trim_start_matches([' ', '\t']);
+    let (quota, rest) = if let Some(rest) = it.strip_prefix("max") {
+        (-1_i64, rest)
+    } else {
+        let end = it.find(|c: char| !c.is_ascii_digit()).unwrap_or(it.len());
+        if end == 0 {
+            return Err(CgroupError::Message(format!(
+                "invalid value for `cpu.max`: `{value}`"
+            )));
+        }
+        let n: i64 = it[..end]
+            .parse()
+            .map_err(|_| CgroupError::Message(format!("invalid value for `cpu.max`: `{value}`")))?;
+        if n <= 0 {
+            return Err(CgroupError::Message(format!(
+                "invalid value for `cpu.max`: `{value}`"
+            )));
+        }
+        (n, &it[end..])
+    };
+    it = rest.trim_start_matches([' ', '\t']);
+    if it.is_empty() || it.starts_with('\n') {
+        return Ok((quota, None));
+    }
+    let end = it.find(|c: char| !c.is_ascii_digit()).unwrap_or(it.len());
+    if end == 0 {
+        return Err(CgroupError::Message(format!(
+            "invalid value for `cpu.max`: `{value}`"
+        )));
+    }
+    let period: u64 = it[..end]
+        .parse()
+        .map_err(|_| CgroupError::Message(format!("invalid value for `cpu.max`: `{value}`")))?;
+    let tail = &it[end..];
+    if !tail.is_empty() && !tail.starts_with('\n') {
+        return Err(CgroupError::Message(format!(
+            "invalid value for `cpu.max`: `{value}`"
+        )));
+    }
+    Ok((quota, Some(period)))
+}
+
+/// C `complete_cpu_max` — on unified, fill the missing half of `cpu.max` from the live file.
+pub fn complete_cpu_max(
+    cgroup_path: &str,
+    resources: &mut LinuxResources,
+) -> Result<(), CgroupError> {
+    let Some(cpu) = resources.cpu.as_mut() else {
+        return Ok(());
+    };
+    let has_quota = cpu.quota.is_some();
+    let has_period = cpu.period.is_some();
+    if has_quota == has_period {
+        return Ok(());
+    }
+    if !matches!(cgroup_mode().ok(), Some(CgroupMode::Unified)) {
+        return Ok(());
+    }
+    if cgroup_path.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(CGROUP_ROOT)
+        .join(cgroup_path.trim_start_matches('/'))
+        .join("cpu.max");
+    let content = match fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => {
+            // cpu controller might not be enabled.
+            return Ok(());
+        }
+    };
+    let (quota, period) = parse_cpu_max(&content)?;
+    if !has_quota {
+        cpu.quota = Some(quota);
+    } else if let Some(period) = period {
+        cpu.period = Some(period);
+    }
+    Ok(())
+}
+
 /// OCI cpu.shares → cgroup v2 `cpu.weight` (C `convert_shares_to_weight`).
 pub fn convert_shares_to_weight(shares: u64) -> u64 {
     if shares == 0 {
@@ -403,13 +485,16 @@ pub fn update_cgroup_resources(
         return Ok(());
     }
 
+    let mut resources = resources.clone();
+    complete_cpu_max(cgroup_path, &mut resources)?;
+
     let mode = cgroup_mode()?;
     match mode {
         CgroupMode::Unified => {
             let dir = cgroup_dir(cgroup_path, mode);
-            apply_v2(&dir, resources)
+            apply_v2(&dir, &resources)
         }
-        CgroupMode::Legacy | CgroupMode::Hybrid => apply_v1(cgroup_path, resources),
+        CgroupMode::Legacy | CgroupMode::Hybrid => apply_v1(cgroup_path, &resources),
     }
 }
 
@@ -424,6 +509,43 @@ mod tests {
         assert_eq!(convert_shares_to_weight(262_144), 10_000);
         // Default OCI shares 1024 → weight 100.
         assert_eq!(convert_shares_to_weight(1024), 100);
+    }
+
+    #[test]
+    fn parse_cpu_max_cases() {
+        assert_eq!(parse_cpu_max("max").unwrap(), (-1, None));
+        assert_eq!(parse_cpu_max("max 200000").unwrap(), (-1, Some(200_000)));
+        assert_eq!(
+            parse_cpu_max("50000 100000").unwrap(),
+            (50_000, Some(100_000))
+        );
+        assert_eq!(parse_cpu_max("  50000\n").unwrap(), (50_000, None));
+        assert!(parse_cpu_max("0").is_err());
+        assert!(parse_cpu_max("max 100000x").is_err());
+        assert!(parse_cpu_max("abc").is_err());
+    }
+
+    #[test]
+    fn complete_cpu_max_noop_when_both_or_neither() {
+        let mut both = LinuxResources {
+            cpu: Some(LinuxCpu {
+                quota: Some(50_000),
+                period: Some(100_000),
+                ..LinuxCpu::default()
+            }),
+            ..LinuxResources::default()
+        };
+        complete_cpu_max("/nope", &mut both).unwrap();
+        assert_eq!(both.cpu.as_ref().unwrap().quota, Some(50_000));
+        assert_eq!(both.cpu.as_ref().unwrap().period, Some(100_000));
+
+        let mut neither = LinuxResources {
+            cpu: Some(LinuxCpu::default()),
+            ..LinuxResources::default()
+        };
+        complete_cpu_max("/nope", &mut neither).unwrap();
+        assert!(neither.cpu.as_ref().unwrap().quota.is_none());
+        assert!(neither.cpu.as_ref().unwrap().period.is_none());
     }
 
     #[test]

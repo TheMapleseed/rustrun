@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::mode::CgroupError;
 #[cfg(feature = "systemd")]
-use crate::resources::{convert_shares_to_weight, update_cgroup_resources};
+use crate::resources::{convert_shares_to_weight, parse_cpu_max, update_cgroup_resources};
 use crun_oci_spec::LinuxResources;
 
 /// C `SYSTEMD_MISSING_PROPERTIES_DIR` under the runtime run directory
@@ -428,6 +428,60 @@ fn first_non_default_device_rule(devices: &[crun_oci_spec::LinuxDeviceCgroup]) -
     i
 }
 
+/// C `DEFAULT_CPU_QUOTA_PERIOD` (100ms).
+#[cfg(feature = "systemd")]
+const DEFAULT_CPU_QUOTA_PERIOD: u64 = 100_000;
+
+/// C `append_cpu_quota` — `CPUQuotaPeriodUSec` / `CPUQuotaPerSecUSec`.
+#[cfg(feature = "systemd")]
+fn append_cpu_quota(
+    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    missing: &[String],
+    resources: &LinuxResources,
+) -> Result<(), CgroupError> {
+    use zbus::zvariant::{OwnedValue, Value};
+
+    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
+        OwnedValue::try_from(v.into())
+            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+    }
+
+    let mut period = resources.cpu.as_ref().and_then(|c| c.period).unwrap_or(0);
+    let mut quota = resources.cpu.as_ref().and_then(|c| c.quota).unwrap_or(0);
+
+    if let Some(cpu_max) = resources.unified.as_ref().and_then(|u| u.get("cpu.max")) {
+        let (q, p) = parse_cpu_max(cpu_max)?;
+        quota = q;
+        if let Some(p) = p {
+            period = p;
+        }
+    }
+
+    if period != 0 && !property_missing_p(missing, "CPUQuotaPeriodUSec") {
+        props.push(("CPUQuotaPeriodUSec".into(), ov(period)?));
+    }
+
+    if (quota != 0 || period != 0) && !property_missing_p(missing, "CPUQuotaPerSecUSec") {
+        // USEC_INFINITY in systemd.
+        let mut quota_per_sec = u64::MAX;
+        if quota > 0 {
+            let denom = if period != 0 {
+                period
+            } else {
+                DEFAULT_CPU_QUOTA_PERIOD
+            };
+            quota_per_sec = ((quota as u64) * 1_000_000) / denom;
+            // Round up to next 10ms so the container is not under-provisioned.
+            if quota_per_sec % 10_000 != 0 {
+                quota_per_sec = ((quota_per_sec / 10_000) + 1) * 10_000;
+            }
+        }
+        props.push(("CPUQuotaPerSecUSec".into(), ov(quota_per_sec)?));
+    }
+
+    Ok(())
+}
+
 #[cfg(feature = "systemd")]
 fn append_resource_props(
     props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
@@ -525,6 +579,8 @@ fn append_resource_props(
     if let Some(weight) = cpu_weight(resources)? {
         push_u64(props, missing, "CPUWeight", weight)?;
     }
+
+    append_cpu_quota(props, missing, resources)?;
 
     let cpus = resources
         .cpu

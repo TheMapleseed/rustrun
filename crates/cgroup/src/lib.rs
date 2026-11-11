@@ -33,7 +33,9 @@ pub use move_pid::{join_process_to_cgroup, move_process_to_cgroup};
 pub use oom::{MEMORY_LIMIT_TOO_LOW, cgroup_has_oom, is_memory_limit_too_low, oom_cleanup_message};
 pub use pids::{read_pids_from_path, read_pids_from_path_ex};
 pub use process::get_cgroup_process;
-pub use resources::{convert_shares_to_weight, update_cgroup_resources};
+pub use resources::{
+    complete_cpu_max, convert_shares_to_weight, parse_cpu_max, update_cgroup_resources,
+};
 pub use systemd::{
     SystemdCgroupStatus, destroy_systemd_scope, enter_systemd, get_cgroup_scope_path,
     parse_sd_array, scope_and_slice, update_systemd_resources,
