@@ -1,4 +1,4 @@
-//! Container delete / kill / pause / resume (pure Rust; hooks/cgroup destroy still incomplete).
+//! Container delete / kill / pause / resume (pure Rust).
 
 use crun_cgroup::{self, CgroupError};
 use crun_linux::{kill_cgroup_procs, kill_pid, parse_signal};
@@ -22,8 +22,6 @@ impl From<CgroupError> for Error {
 
 impl RuntimeContext {
     /// Delete container state. With `force`, SIGKILL first when still alive.
-    ///
-    /// Not yet: full cgroup destroy retries on busy controllers.
     pub fn delete(&self, id: &str, force: bool) -> Result<()> {
         let store = self.store();
         let status = match store.read_status(id) {

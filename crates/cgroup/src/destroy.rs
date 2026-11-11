@@ -77,7 +77,8 @@ pub fn destroy_cgroup_path(cgroup_path: &str) -> Result<(), CgroupError> {
         Err(_) => return Ok(()),
     };
 
-    let max_attempts = 50;
+    // C `destroy_cgroup_path` uses 500 attempts with 10ms sleeps + SIGKILL.
+    let max_attempts = 500;
     for attempt in 0..max_attempts {
         let busy = match mode {
             CgroupMode::Unified => {
