@@ -1849,12 +1849,8 @@ fn create_linux(
 
 #[cfg(target_os = "linux")]
 fn humantime_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
+    // C `get_current_timestamp`: `YYYY-MM-DDTHH:MM:SS.uuuuuuZ`.
+    crun_utils::get_current_timestamp()
 }
 
 /// Wait for container init `pid` and return its exit code (signal → 128+sig).

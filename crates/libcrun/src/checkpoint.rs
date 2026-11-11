@@ -6,7 +6,6 @@ use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crun_cgroup::CgroupMode;
 use crun_criu::{
@@ -584,7 +583,7 @@ fn collect_dump_externals(container: &Container) -> Result<Vec<String>> {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (path, prefix, key);
+            let _ = (path, prefix, key, &mut out);
         }
     }
     Ok(out)
@@ -780,11 +779,8 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn humantime_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
+    // C `get_current_timestamp`: `YYYY-MM-DDTHH:MM:SS.uuuuuuZ`.
+    crun_utils::get_current_timestamp()
 }
 
 #[cfg(target_os = "linux")]
@@ -795,10 +791,9 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
     // Same signalfd drain as create `wait_for_process` (C restore wait path).
-    libcrun_sys::block_all_signals()
-        .map_err(|e| Error::Message(format!("block signals: {e}")))?;
-    let sfd = libcrun_sys::create_signalfd()
-        .map_err(|e| Error::Message(format!("signalfd: {e}")))?;
+    libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
+    let sfd =
+        libcrun_sys::create_signalfd().map_err(|e| Error::Message(format!("signalfd: {e}")))?;
 
     let try_reap = || -> Result<Option<i32>> {
         match waitpid(Some(child), WaitOptions::NOHANG) {

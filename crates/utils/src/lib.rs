@@ -10,6 +10,7 @@ mod path;
 mod paths;
 mod ring_buffer;
 mod strings;
+mod time;
 
 pub use base64::{base64_decode, decode_b64};
 pub use chroot_realpath::chroot_realpath;
@@ -17,5 +18,6 @@ pub use path::{PathError, join_under, open_cwd, openat_beneath, validate_relativ
 pub use paths::{APPEND_PATHS_MAX_PARTS, append_paths};
 pub use ring_buffer::RingBuffer;
 pub use strings::{has_prefix, has_suffix, str_join_array};
+pub use time::{format_timestamp_parts, get_current_timestamp};
 
 use libcrun_sys as _;
