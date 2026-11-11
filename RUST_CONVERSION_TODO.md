@@ -351,7 +351,7 @@ Source: `utils.c`, `chroot_realpath.c`, parts of `linux.c`.
 - [x] **M3.1.3** `openat_beneath` / `validate_relative_components` / `join_under` in `crun-utils`
 - [x] **M3.1.4** `libcrun_safe_chdir` (reject unreachable cwd / CVE-2024-21626 class)
 - [x] **M3.1.5** Port `chroot_realpath` behavior (`crun_utils::chroot_realpath` + unit tests; C suite port still optional)
-- [ ] **M3.1.6** Port `tests/tests_libcrun_utils.c` cases
+- [x] **M3.1.6** Port key `tests/tests_libcrun_utils.c` cases (`cpuset_string_to_bitmask`, `has_prefix`/`has_suffix`/`str_join_array`; remaining fd/safe_openat/channel hangup cases still C-only)
 - [x] **M3.1.7** Adversarial unit tests for `..` / absolute; Linux TOCTOU/symlink scenarios still listed in `tests/rust/adversarial/README.md`
 - [x] **M3.1.8** `cloned_binary.c` — C-only for `DYNLOAD_LIBCRUN` re-exec; not required on the pure-Rust binary path (no dynload of `libcrun.so`)
 - [x] **M3.1.9** Ring buffer port (`crun_utils::RingBuffer`) + unit tests; wired into terminal proxy

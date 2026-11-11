@@ -313,6 +313,13 @@ mod tests {
 
     #[test]
     fn parses_ranges() {
+        // Mirrors `tests/tests_libcrun_utils.c` `test_cpuset_string_to_bitmask`.
+        assert_eq!(cpuset_string_to_bitmask("0").unwrap(), vec![0x01]);
+        assert_eq!(cpuset_string_to_bitmask("0-1").unwrap(), vec![0x03]);
+        assert_eq!(cpuset_string_to_bitmask("0,2").unwrap(), vec![0x05]);
+        assert_eq!(cpuset_string_to_bitmask("0-2").unwrap(), vec![0x07]);
+        assert_eq!(cpuset_string_to_bitmask("0,8").unwrap(), vec![0x01, 0x01]);
+        assert_eq!(cpuset_string_to_bitmask("0-2,4-6").unwrap(), vec![0x77]);
         let m = cpuset_string_to_bitmask("0-3,8").unwrap();
         assert_eq!(m[0] & 0x0f, 0x0f);
         assert_eq!(m[1] & 0x01, 0x01);
@@ -322,6 +329,8 @@ mod tests {
     fn rejects_bad() {
         assert!(cpuset_string_to_bitmask("a").is_err());
         assert!(cpuset_string_to_bitmask("3-1").is_err());
+        assert!(cpuset_string_to_bitmask("-1").is_err());
+        assert!(cpuset_string_to_bitmask("0-").is_err());
     }
 
     #[cfg(target_os = "linux")]
