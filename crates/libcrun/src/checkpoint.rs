@@ -785,7 +785,7 @@ fn humantime_now() -> String {
 
 #[cfg(target_os = "linux")]
 fn wait_restored_exit(pid: i64) -> Result<i32> {
-    use libcrun_sys::rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+    use libcrun_sys::rustix::process::{Pid, Signal, WaitOptions, kill_process};
 
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
@@ -796,7 +796,7 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
         libcrun_sys::create_signalfd().map_err(|e| Error::Message(format!("signalfd: {e}")))?;
 
     let try_reap = || -> Result<Option<i32>> {
-        match waitpid(Some(child), WaitOptions::NOHANG) {
+        match libcrun_sys::waitpid_ignore_stopped(Some(child), WaitOptions::NOHANG) {
             Ok(Some((_pid, status))) => {
                 if let Some(code) = status.exit_status() {
                     return Ok(Some(code));

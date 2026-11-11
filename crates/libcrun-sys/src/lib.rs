@@ -100,6 +100,7 @@ pub use linux_pidfd::pidfd_open;
 #[cfg(target_os = "linux")]
 pub use linux_process::{
     CLONE_INTO_CGROUP, Clone3Args, ForkResult, clone3, clone3_or_fork, fork, unshare,
+    waitpid_ignore_stopped,
 };
 #[cfg(target_os = "linux")]
 pub use linux_resctrl::is_resctrl_mounted;

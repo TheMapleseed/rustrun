@@ -337,8 +337,8 @@ fn flush_channel(
 #[cfg(target_os = "linux")]
 fn try_reap(child: libcrun_sys::rustix::process::Pid) -> Result<Option<i32>, ProxyError> {
     use libcrun_sys::rustix::io::Errno;
-    use libcrun_sys::rustix::process::{WaitOptions, waitpid};
-    match waitpid(Some(child), WaitOptions::NOHANG) {
+    use libcrun_sys::rustix::process::WaitOptions;
+    match libcrun_sys::waitpid_ignore_stopped(Some(child), WaitOptions::NOHANG) {
         Ok(Some((_pid, status))) => Ok(Some(status_to_code(status))),
         Ok(None) => Ok(None),
         Err(e) if e == Errno::INTR => Ok(None),

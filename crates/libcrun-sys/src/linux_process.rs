@@ -153,3 +153,20 @@ pub fn unshare(flags: UnshareFlags) -> Result<(), Errno> {
         rustix::thread::unshare_unsafe(flags)
     }
 }
+
+/// `waitpid` that ignores stopped/continued statuses (C `waitpid_ignore_stopped`).
+///
+/// Without this, a traced/job-control stop can be misread as exit code 0 and
+/// `WNOHANG` can busy-loop on a stale stop report.
+pub fn waitpid_ignore_stopped(
+    pid: Option<Pid>,
+    options: rustix::process::WaitOptions,
+) -> Result<Option<(Pid, rustix::process::WaitStatus)>, Errno> {
+    use rustix::process::waitpid;
+    loop {
+        match waitpid(pid, options)? {
+            Some((p, status)) if status.stopped() || status.continued() => continue,
+            other => return Ok(other),
+        }
+    }
+}

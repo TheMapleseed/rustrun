@@ -1872,9 +1872,9 @@ fn wait_container_exit(pid: i64) -> Result<i32> {
 /// Non-blocking waitpid for `child`; `None` if still running.
 #[cfg(target_os = "linux")]
 fn try_reap_container(child: libcrun_sys::rustix::process::Pid) -> Result<Option<i32>> {
-    use libcrun_sys::rustix::process::{WaitOptions, waitpid};
+    use libcrun_sys::rustix::process::WaitOptions;
 
-    match waitpid(Some(child), WaitOptions::NOHANG) {
+    match libcrun_sys::waitpid_ignore_stopped(Some(child), WaitOptions::NOHANG) {
         Ok(Some((_pid, status))) => {
             if let Some(code) = status.exit_status() {
                 return Ok(Some(code));
