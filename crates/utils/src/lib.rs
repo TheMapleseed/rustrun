@@ -4,13 +4,17 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod base64;
 mod chroot_realpath;
 mod path;
+mod paths;
 mod ring_buffer;
 mod strings;
 
+pub use base64::{base64_decode, decode_b64};
 pub use chroot_realpath::chroot_realpath;
 pub use path::{PathError, join_under, open_cwd, openat_beneath, validate_relative_components};
+pub use paths::{APPEND_PATHS_MAX_PARTS, append_paths};
 pub use ring_buffer::RingBuffer;
 pub use strings::{has_prefix, has_suffix, str_join_array};
 
