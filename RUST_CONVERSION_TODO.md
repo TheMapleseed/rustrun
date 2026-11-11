@@ -314,7 +314,7 @@ File: `cgroup-resources.c`.
 - [x] **M2.8.3a** CPU affinity (`cpuset_string_to_bitmask` / `execCpuAffinity` initial+final / reset mask)
 - [x] **M2.8.3** Port `scheduler.c` (`sched_setattr` policies + deadline diagnostics); keep `tests/test_scheduler.py` green on Linux
 - [x] **M2.8.4** Port `mempolicy.c` (`linux.memoryPolicy` / `set_mempolicy`); keep `tests/test_mempolicy.py` green on Linux
-- [ ] **M2.8.5** Rust unit ports of `tests/tests_libcrun_intelrdt.c`
+- [x] **M2.8.5** Rust unit ports of `tests/tests_libcrun_intelrdt.c` (`compare_rdt_configurations` / clean / format) + validate existing clos on create
 
 ### M2.9 Milestone 2 verification
 

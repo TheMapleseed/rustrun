@@ -80,6 +80,49 @@ pub fn clean_l3_cache_schema(l3: &str) -> String {
     out
 }
 
+/// Compare two RDT schemata lines ignoring key order (C `compare_rdt_configurations`).
+///
+/// Returns `true` when the configurations match.
+pub fn compare_rdt_configurations(a: &str, b: &str) -> bool {
+    fn strip_prefix(s: &str) -> &str {
+        s.split_once(':').map(|(_, rest)| rest).unwrap_or(s)
+    }
+    fn parse_parts(s: &str) -> Option<Vec<(i64, i64)>> {
+        let mut out = Vec::new();
+        for part in s.split(';') {
+            if part.is_empty() {
+                continue;
+            }
+            let (k, v) = part.split_once('=')?;
+            let key = k.trim().parse::<i64>().ok()?;
+            let value = i64::from_str_radix(v.trim(), 16).ok()?;
+            out.push((key, value));
+        }
+        Some(out)
+    }
+
+    let a_parts = match parse_parts(strip_prefix(a)) {
+        Some(p) => p,
+        None => return false,
+    };
+    let b_parts = match parse_parts(strip_prefix(b)) {
+        Some(p) => p,
+        None => return false,
+    };
+    if a_parts.len() != b_parts.len() {
+        return false;
+    }
+    let mut sorted = a_parts;
+    sorted.sort_by_key(|(k, _)| *k);
+    for (key, value) in b_parts {
+        match sorted.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) if sorted[idx].1 == value => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn format_rdt_value(l3: Option<&str>, mb: Option<&str>, schemata: Option<&[String]>) -> String {
     let mut parts = Vec::new();
@@ -148,6 +191,12 @@ fn resctl_create(name: &str, explicit: bool, rdt: &LinuxIntelRdt) -> Result<bool
         )));
     }
 
+    // C: if the clos exists and schemas are set, they must match.
+    if exist && (l3.is_some() || mb.is_some()) {
+        validate_rdt_configuration(name, l3, mb)?;
+        return Ok(false);
+    }
+
     if is_default_clos(name) {
         return Ok(false);
     }
@@ -158,6 +207,37 @@ fn resctl_create(name: &str, explicit: bool, rdt: &LinuxIntelRdt) -> Result<bool
         .map_err(|e| IntelRdtError::Message(format!("mkdir `{}`: {e}", path.display())))?;
     let _ = (l3, mb);
     Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_rdt_configuration(
+    name: &str,
+    l3_cache_schema: Option<&str>,
+    mem_bw_schema: Option<&str>,
+) -> Result<(), IntelRdtError> {
+    let path = resctrl_path(name, Some("schemata"));
+    let existing = fs::read_to_string(&path).map_err(|e| {
+        IntelRdtError::Message(format!("read `{}`: {e}", path.display()))
+    })?;
+    for line in existing.lines() {
+        if let Some(mb) = mem_bw_schema
+            && line.starts_with("MB:")
+            && !compare_rdt_configurations(line, mb)
+        {
+            return Err(IntelRdtError::Message(format!(
+                "the resctl group `{name}` has a different configuration"
+            )));
+        }
+        if let Some(l3) = l3_cache_schema
+            && line.starts_with("L3:")
+            && !compare_rdt_configurations(line, l3)
+        {
+            return Err(IntelRdtError::Message(format!(
+                "the resctl group `{name}` has a different configuration"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -393,6 +473,23 @@ mod tests {
 
     #[test]
     fn cleans_mb_from_l3() {
+        // Mirrors `tests/tests_libcrun_intelrdt.c` clean_l3 cases.
+        assert_eq!(
+            clean_l3_cache_schema("L3:2=2e;1=8e1;"),
+            "L3:2=2e;1=8e1;"
+        );
+        assert_eq!(
+            clean_l3_cache_schema("L3:2=2e;1=8e1;\nMB:13"),
+            "L3:2=2e;1=8e1;\n"
+        );
+        assert_eq!(
+            clean_l3_cache_schema("MB:13\nL3:2=2e;1=8e1"),
+            "L3:2=2e;1=8e1"
+        );
+        assert_eq!(
+            clean_l3_cache_schema("L3:2=2e;1=8e1\nMB:foo1=bar1\n"),
+            "L3:2=2e;1=8e1\n"
+        );
         let cleaned = clean_l3_cache_schema("L3:0=ffff\nMB:0=50\nL3:1=ffff");
         assert!(!cleaned.contains("MB:"));
         assert!(cleaned.contains("L3:0=ffff"));
@@ -400,7 +497,44 @@ mod tests {
 
     #[test]
     fn formats_schemata() {
+        assert_eq!(format_rdt_value(None, None, None), "\n");
+        assert_eq!(format_rdt_value(Some("L3=foo"), None, None), "L3=foo\n");
+        assert_eq!(format_rdt_value(None, Some("MB=bar"), None), "MB=bar\n");
+        assert_eq!(
+            format_rdt_value(Some("L3=foo"), Some("MB=bar"), None),
+            "L3=foo\nMB=bar\n"
+        );
+        let schemata = ["S1".into(), "S2".into()];
+        assert_eq!(
+            format_rdt_value(None, None, Some(&schemata)),
+            "S1\nS2\n"
+        );
+        assert_eq!(
+            format_rdt_value(Some("L3=foo"), Some("MB=bar"), Some(&schemata)),
+            "L3=foo\nMB=bar\nS1\nS2\n"
+        );
         let v = format_rdt_value(Some("L3:0=f"), Some("MB:0=50"), Some(&["SMBA:0=1".into()]));
         assert_eq!(v, "L3:0=f\nMB:0=50\nSMBA:0=1\n");
+    }
+
+    #[test]
+    fn compares_rdt_configurations() {
+        assert!(compare_rdt_configurations(
+            "L3:1=1f;0=7f0;",
+            "L3:0=7f0;1=01f;"
+        ));
+        assert!(compare_rdt_configurations(
+            "L3:1=1f;0=7f0;",
+            "L3:0=7f0;1=01f"
+        ));
+        assert!(compare_rdt_configurations("MB:0=20;1=70", "MB:0=20;1=70"));
+        assert!(compare_rdt_configurations(
+            "MB:0=20;1=70;",
+            "0= 20;1= 70"
+        ));
+        assert!(!compare_rdt_configurations(
+            "L3:1=1f;0=7f0;",
+            "L3:0=7f0;1=02f"
+        ));
     }
 }

@@ -54,8 +54,8 @@ pub use idmap::{
     format_id_mappings, parse_idmapped_mount_option,
 };
 pub use intelrdt::{
-    IntelRdtActions, IntelRdtError, apply_intelrdt, clean_l3_cache_schema, destroy_intelrdt,
-    update_intel_rdt,
+    IntelRdtActions, IntelRdtError, apply_intelrdt, clean_l3_cache_schema,
+    compare_rdt_configurations, destroy_intelrdt, update_intel_rdt,
 };
 pub use io_priority::{IoPriorityError, set_io_priority};
 pub use keyring::{KeyringError, create_keyring};
