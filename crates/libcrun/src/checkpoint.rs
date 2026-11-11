@@ -255,7 +255,9 @@ impl RuntimeContext {
             systemd_cgroup: self.systemd_cgroup,
             bundle: bundle.to_string_lossy().into_owned(),
             created: humantime_now(),
-            owner: None,
+            owner: Some(crun_utils::get_user_name(
+                libcrun_sys::rustix::process::geteuid().as_raw(),
+            )),
             detached: detach,
             no_new_keyring: self.no_new_keyring,
             external_descriptors,

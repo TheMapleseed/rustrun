@@ -24,28 +24,6 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
-fn home_for_uid(uid: u32) -> Option<String> {
-    // C `set_home_env`: scan `/etc/passwd` for `uid` (container view after join).
-    let Ok(data) = std::fs::read_to_string("/etc/passwd") else {
-        return None;
-    };
-    for line in data.lines() {
-        let mut parts = line.split(':');
-        let _name = parts.next()?;
-        let _pw = parts.next()?;
-        let Ok(id) = parts.next()?.parse::<u32>() else {
-            continue;
-        };
-        if id != uid {
-            continue;
-        }
-        let _gid = parts.next()?;
-        let _gecos = parts.next()?;
-        return parts.next().map(str::to_string);
-    }
-    None
-}
-
 fn env_map(process: &Process) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(ref env) = process.env {
@@ -58,7 +36,7 @@ fn env_map(process: &Process) -> HashMap<String, String> {
     // C `setup_environment` / `set_home_env`: HOME from passwd, else `/`.
     if map.get("HOME").map(|h| h.is_empty()).unwrap_or(true) {
         let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
-        let home = home_for_uid(uid).unwrap_or_else(|| "/".into());
+        let home = crun_utils::home_for_uid(uid).unwrap_or_else(|| "/".into());
         map.insert("HOME".into(), home);
     }
     map
