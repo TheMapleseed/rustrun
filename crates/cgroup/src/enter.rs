@@ -96,10 +96,10 @@ pub fn maybe_make_cgroup_threaded(rel: &str) -> Result<(), CgroupError> {
     if content == "domain" || content == "domain threaded" {
         return Ok(());
     }
-    if let Some((parent, _)) = path.rsplit_once('/') {
-        if !parent.is_empty() {
-            maybe_make_cgroup_threaded(parent)?;
-        }
+    if let Some((parent, _)) = path.rsplit_once('/')
+        && !parent.is_empty()
+    {
+        maybe_make_cgroup_threaded(parent)?;
     }
     write_cgroup_file(&type_path, "threaded")
         .map_err(|e| CgroupError::Message(format!("write `{}`: {e}", type_path.display())))?;
