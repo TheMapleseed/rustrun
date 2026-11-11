@@ -492,7 +492,7 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                 std::mem::forget(master);
                             }
                         }
-                        crun_linux::apply_process_lsm(&process)
+                        crun_linux::apply_process_lsm(&process, false)
                             .map_err(|e| Error::Message(e.to_string()))?;
                         // C `libcrun_set_personality` from container linux.personality.
                         if let Some(ref persona) = personality {

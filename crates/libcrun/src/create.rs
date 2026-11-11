@@ -1787,7 +1787,8 @@ fn create_linux(
                 crun_seccomp::apply_seccomp(seccomp, fail_unknown, listener)
                     .map_err(|e| Error::Message(e.to_string()))?;
 
-                crun_linux::apply_process_lsm(&process)
+                // C entrypoint: LSM with now=false (next exec) for all paths.
+                crun_linux::apply_process_lsm(&process, false)
                     .map_err(|e| Error::Message(e.to_string()))?;
 
                 crun_linux::apply_exec_cpu_affinity_initial(&process)
@@ -1821,6 +1822,9 @@ fn create_linux(
                     std::mem::forget(sock);
                 }
                 if let Some(ref handler) = custom_handler {
+                    // C handler path: re-apply LSM with now=true before run_func.
+                    crun_linux::apply_process_lsm(&process, true)
+                        .map_err(|e| Error::Message(e.to_string()))?;
                     let closed = handler
                         .close_fds(preserve_fds)
                         .map_err(|e| Error::Message(e.to_string()))?;
