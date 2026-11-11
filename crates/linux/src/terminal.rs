@@ -62,9 +62,9 @@ pub fn send_master_to_console_socket(
     console_socket: &str,
 ) -> Result<(), TerminalError> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
 
-    let stream = UnixStream::connect(console_socket).map_err(|e| {
+    // C `open_unix_domain_client_socket` (long paths via `/proc/self/fd`).
+    let stream = libcrun_sys::connect_unix_stream(console_socket).map_err(|e| {
         TerminalError::Message(format!("connect console socket `{console_socket}`: {e}"))
     })?;
     libcrun_sys::send_fd_as(&stream, master.as_raw_fd(), &[])

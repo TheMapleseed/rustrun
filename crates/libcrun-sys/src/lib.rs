@@ -57,7 +57,8 @@ pub use linux_bpf::{
 };
 #[cfg(target_os = "linux")]
 pub use linux_fdpass::{
-    connect_unix_stream, recv_fd, recv_fd_as, recv_fd_payload, send_fd, send_fd_as, send_fd_raw,
+    bind_unix_socket, connect_unix_socket, connect_unix_stream, recv_fd, recv_fd_as,
+    recv_fd_payload, send_fd, send_fd_as, send_fd_raw,
 };
 #[cfg(target_os = "linux")]
 pub use linux_fsopen::{

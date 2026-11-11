@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 
 use libcrun_sys::rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -80,6 +80,22 @@ pub fn read_all_file(path: impl AsRef<Path>) -> Result<Vec<u8>, FileIoError> {
         .map_err(|e| FileIoError::Message(format!("open `{}`: {e}", path.display())))?;
     let known = f.metadata().ok().map(|m| m.len());
     read_all_fd_internal(&mut f, &path.display().to_string(), known, None)
+}
+
+/// C `read_all_file_at` — open `path` under `dirfd` and read fully.
+pub fn read_all_file_at(dirfd: impl AsFd, path: &str) -> Result<Vec<u8>, FileIoError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, openat};
+
+    let fd: OwnedFd = openat(
+        dirfd.as_fd(),
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| FileIoError::Message(format!("open `{path}`: {e}")))?;
+    let mut f = File::from(fd);
+    let known = f.metadata().ok().map(|m| m.len());
+    read_all_fd_internal(&mut f, path, known, None)
 }
 
 /// C `read_all_fd_with_max_size`.

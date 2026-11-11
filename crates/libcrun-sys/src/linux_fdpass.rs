@@ -76,15 +76,106 @@ pub fn recv_fd_as(socket: impl AsFd) -> Result<OwnedFd, Errno> {
     recv_fd(socket.as_fd())
 }
 
-/// Connect a `SOCK_STREAM` Unix client socket to `path` (`CLOEXEC`).
-pub fn connect_unix_stream(path: &str) -> Result<OwnedFd, Errno> {
+/// Linux `sockaddr_un.sun_path` capacity (C `sizeof(addr.sun_path)`).
+const UNIX_PATH_MAX: usize = 108;
+
+/// Connect a Unix client socket to `path` (`CLOEXEC`).
+///
+/// When `path` is longer than `sun_path`, open it with `O_PATH` and connect via
+/// `/proc/self/fd/N` (C `open_unix_domain_client_socket`).
+pub fn connect_unix_socket(path: &str, dgram: bool) -> Result<OwnedFd, Errno> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::AsRawFd;
+
+    let sock_type = if dgram {
+        SocketType::DGRAM
+    } else {
+        SocketType::STREAM
+    };
     let sock = socket_with(
         AddressFamily::UNIX,
-        SocketType::STREAM,
+        sock_type,
         SocketFlags::CLOEXEC,
         None,
     )?;
+
+    let connect_path;
+    let _opath;
+    let path = if path.len() >= UNIX_PATH_MAX {
+        let fd = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+        connect_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        if connect_path.len() >= UNIX_PATH_MAX {
+            return Err(Errno::NAMETOOLONG);
+        }
+        _opath = fd;
+        connect_path.as_str()
+    } else {
+        path
+    };
+
     let addr = SocketAddrUnix::new(path)?;
     connect(&sock, &addr)?;
+    Ok(sock)
+}
+
+/// Connect a `SOCK_STREAM` Unix client socket to `path` (`CLOEXEC`).
+pub fn connect_unix_stream(path: &str) -> Result<OwnedFd, Errno> {
+    connect_unix_socket(path, false)
+}
+
+/// Bind a Unix socket at `path` (`CLOEXEC`); listen when not `dgram`.
+///
+/// Long paths bind via `/proc/self/fd/<dirfd>/<base>` (C `open_unix_domain_socket`).
+pub fn bind_unix_socket(path: &str, dgram: bool) -> Result<OwnedFd, Errno> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::net::{bind, listen};
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+
+    let sock_type = if dgram {
+        SocketType::DGRAM
+    } else {
+        SocketType::STREAM
+    };
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        sock_type,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+
+    let addr = if path.len() >= UNIX_PATH_MAX {
+        let p = Path::new(path);
+        let parent = p.parent().ok_or(Errno::INVAL)?;
+        let base = p.file_name().ok_or(Errno::INVAL)?;
+        let dirfd = open(
+            parent,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let via = format!(
+            "/proc/self/fd/{}/{}",
+            dirfd.as_raw_fd(),
+            base.to_string_lossy()
+        );
+        if via.len() >= UNIX_PATH_MAX {
+            return Err(Errno::NAMETOOLONG);
+        }
+        // Keep dirfd alive through bind.
+        let addr = SocketAddrUnix::new(via.as_str())?;
+        bind(&sock, &addr)?;
+        let _ = dirfd;
+        if !dgram {
+            listen(&sock, 1)?;
+        }
+        return Ok(sock);
+    } else {
+        SocketAddrUnix::new(path)?
+    };
+
+    bind(&sock, &addr)?;
+    if !dgram {
+        listen(&sock, 1)?;
+    }
     Ok(sock)
 }
