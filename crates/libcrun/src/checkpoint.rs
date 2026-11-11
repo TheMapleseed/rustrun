@@ -340,6 +340,7 @@ fn restore_with_systemd_proxy(
         false,
         subgroup,
         annotations,
+        Some(ctx.store().run_dir.as_path()),
     )
     .map_err(|e| Error::Message(e.to_string()))?;
 

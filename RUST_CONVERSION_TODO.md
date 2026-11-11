@@ -442,6 +442,8 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.9e** systemd `StartTransientUnit` resource props (`MemoryMax`/`Low`/`SwapMax`/`Min`/`High`, `TasksMax`, `CPUWeight`, `AllowedCPUs`/`AllowedMemoryNodes`) + `org.systemd.property.*` annotations + Description
 - [x] **M3.8.9f** systemd `BPFProgram` pin (`/sys/fs/bpf/crun/<scope>`) + `DeviceAllow`/`DevicePolicy` fallback on `StartTransientUnit`; skip cgroupfs device re-apply when BPFProgram used; unlink pin on `destroy_systemd_scope`; restore proxy passes annotations
 - [x] **M3.8.9f2** systemd live update via `SetUnitProperties` (`update_systemd_resources`) wired from `lifecycle::update_from_json` when status has a scope
+- [x] **M3.8.9f3** systemd missing-properties cache under run-root `.cache/systemd-missing-properties` (skip/register on StartTransientUnit / SetUnitProperties)
+- [x] **M3.8.9g** `add_selinux_mount_label` + `is_selinux_enabled` (gate mount data / fsopen context)
 - [x] **M3.8.9g** Arch `syscall_clone` arg-order quirks (`__s390__`/`__CRIS__`) — N/A on Rust path (`clone3` + rustix/`fork`; no raw `__NR_clone`)
 - [x] **M3.8.9h** Terminal socketpair steward: `SOCK_SEQPACKET` pair when tty && !detach && no `--console-socket`; parent `recv_fd` + `wait_with_terminal_proxy`; `--console-socket` SCM path; `test_tty`/`test_terminal` env-limited without host TTY
 - [x] **M3.8.9** Remaining polish (arch / BPFProgram / terminal steward)

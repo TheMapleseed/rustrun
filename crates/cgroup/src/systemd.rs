@@ -3,11 +3,17 @@
 //! Enabled with the `systemd` feature (zbus). Without it, callers get a clear error.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::mode::CgroupError;
 #[cfg(feature = "systemd")]
 use crate::resources::{convert_shares_to_weight, update_cgroup_resources};
 use crun_oci_spec::LinuxResources;
+
+/// C `SYSTEMD_MISSING_PROPERTIES_DIR` under the runtime run directory
+/// (`libcrun_get_state_directory(state_root, NULL)` → run root).
+#[cfg(feature = "systemd")]
+const SYSTEMD_MISSING_PROPERTIES_DIR: &str = ".cache/systemd-missing-properties";
 
 /// Resolve systemd scope and slice names from OCI `cgroupsPath` / id.
 pub fn scope_and_slice(id: &str, cgroups_path: Option<&str>, user_slice: bool) -> (String, String) {
@@ -141,6 +147,7 @@ pub fn get_cgroup_scope_path(cgroup_path: &str, scope: &str) -> Option<String> {
 /// Resource limits are passed as systemd properties on create (C `append_resources`);
 /// cgroupfs files are still updated afterwards for fields systemd may not map.
 #[cfg(feature = "systemd")]
+#[allow(clippy::too_many_arguments)]
 pub fn enter_systemd(
     id: &str,
     cgroups_path: Option<&str>,
@@ -149,11 +156,13 @@ pub fn enter_systemd(
     user: bool,
     subgroup: Option<&str>,
     annotations: Option<&HashMap<String, Option<String>>>,
+    state_dir: Option<&Path>,
 ) -> Result<SystemdCgroupStatus, CgroupError> {
     use zbus::blocking::Connection;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     let (scope, slice) = scope_and_slice(id, cgroups_path, user);
+    let missing = load_missing_properties(state_dir);
     let conn = if user {
         Connection::session()
     } else {
@@ -186,8 +195,8 @@ pub fn enter_systemd(
         ("PIDs".into(), ov(vec![pid as u32])?),
     ];
 
-    append_resource_props(&mut owned_props, resources)?;
-    let devices_via_bpf = append_device_props(&mut owned_props, &scope, resources)?;
+    append_resource_props(&mut owned_props, resources, &missing)?;
+    let devices_via_bpf = append_device_props(&mut owned_props, &scope, resources, &missing)?;
     append_annotation_props(&mut owned_props, annotations)?;
 
     // Keep OwnedValues alive for the duration of the call.
@@ -203,7 +212,11 @@ pub fn enter_systemd(
 
     let _job: OwnedObjectPath = proxy
         .call("StartTransientUnit", &(scope.as_str(), "fail", props, aux))
-        .map_err(|e| CgroupError::Message(format!("StartTransientUnit `{scope}`: {e}")))?;
+        .map_err(|e| {
+            let msg = format!("StartTransientUnit `{scope}`: {e}");
+            maybe_register_missing_property(state_dir, &msg);
+            CgroupError::Message(msg)
+        })?;
 
     let mut path = read_unified_cgroup_for_pid(pid).unwrap_or_else(|| format!("/{scope}"));
     if let Some(sub) = subgroup.filter(|s| !s.is_empty() && *s != ".") {
@@ -237,6 +250,7 @@ fn append_device_props(
     props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
     scope: &str,
     resources: Option<&LinuxResources>,
+    missing: &[String],
 ) -> Result<bool, CgroupError> {
     use zbus::zvariant::{OwnedValue, Value};
 
@@ -251,7 +265,7 @@ fn append_device_props(
     let device_rules: &[crun_oci_spec::LinuxDeviceCgroup] = res.devices.as_deref().unwrap_or(&[]);
 
     // Prefer BPFProgram when possible (C `add_bpf_program`).
-    if can_use_bpf_program()?
+    if can_use_bpf_program(missing)?
         && let Ok(pin_path) =
             crate::devices_ebpf::pin_devices_program_for_systemd(scope, device_rules)
     {
@@ -270,13 +284,17 @@ fn append_device_props(
     _props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
     _scope: &str,
     _resources: Option<&LinuxResources>,
+    _missing: &[String],
 ) -> Result<bool, CgroupError> {
     Ok(false)
 }
 
-/// C `add_bpf_program` gate: root + bpf fs + not in a user namespace.
+/// C `add_bpf_program` gate: root + bpf fs + not in a user namespace + property known.
 #[cfg(all(feature = "systemd", target_os = "linux"))]
-fn can_use_bpf_program() -> Result<bool, CgroupError> {
+fn can_use_bpf_program(missing: &[String]) -> Result<bool, CgroupError> {
+    if property_missing_p(missing, "BPFProgram") {
+        return Ok(false);
+    }
     if !crate::devices_ebpf::has_bpf_fs() {
         return Ok(false);
     }
@@ -414,12 +432,26 @@ fn first_non_default_device_rule(devices: &[crun_oci_spec::LinuxDeviceCgroup]) -
 fn append_resource_props(
     props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
     resources: Option<&LinuxResources>,
+    missing: &[String],
 ) -> Result<(), CgroupError> {
     use zbus::zvariant::{OwnedValue, Value};
 
     fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
         OwnedValue::try_from(v.into())
             .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+    }
+
+    fn push_u64(
+        props: &mut Vec<(String, OwnedValue)>,
+        missing: &[String],
+        name: &str,
+        value: u64,
+    ) -> Result<(), CgroupError> {
+        if property_missing_p(missing, name) {
+            return Ok(());
+        }
+        props.push((name.into(), ov(value)?));
+        Ok(())
     }
 
     let Some(resources) = resources else {
@@ -429,69 +461,69 @@ fn append_resource_props(
     if let Some(mem) = resources.memory.as_ref() {
         if let Some(limit) = mem.limit {
             let v = if limit < 0 { u64::MAX } else { limit as u64 };
-            props.push(("MemoryMax".into(), ov(v)?));
+            push_u64(props, missing, "MemoryMax", v)?;
         }
         if let Some(res) = mem.reservation
             && res >= 0
         {
-            props.push(("MemoryLow".into(), ov(res as u64)?));
+            push_u64(props, missing, "MemoryLow", res as u64)?;
         }
         if let Some(swap) = mem.swap
             && let Some(v) = memory_swap_max(mem.limit, swap)?
         {
-            props.push(("MemorySwapMax".into(), ov(v)?));
+            push_u64(props, missing, "MemorySwapMax", v)?;
         }
         if let Some(unified) = resources.unified.as_ref() {
             if mem.limit.is_none()
                 && let Some(v) = parse_unified_u64(unified.get("memory.max"))
             {
-                props.push(("MemoryMax".into(), ov(v)?));
+                push_u64(props, missing, "MemoryMax", v)?;
             }
             if mem.reservation.is_none()
                 && let Some(v) = parse_unified_u64(unified.get("memory.low"))
             {
-                props.push(("MemoryLow".into(), ov(v)?));
+                push_u64(props, missing, "MemoryLow", v)?;
             }
             if let Some(v) = parse_unified_u64(unified.get("memory.min")) {
-                props.push(("MemoryMin".into(), ov(v)?));
+                push_u64(props, missing, "MemoryMin", v)?;
             }
             if let Some(v) = parse_unified_u64(unified.get("memory.high")) {
-                props.push(("MemoryHigh".into(), ov(v)?));
+                push_u64(props, missing, "MemoryHigh", v)?;
             }
         }
     } else if let Some(unified) = resources.unified.as_ref() {
         if let Some(v) = parse_unified_u64(unified.get("memory.max")) {
-            props.push(("MemoryMax".into(), ov(v)?));
+            push_u64(props, missing, "MemoryMax", v)?;
         }
         if let Some(v) = parse_unified_u64(unified.get("memory.low")) {
-            props.push(("MemoryLow".into(), ov(v)?));
+            push_u64(props, missing, "MemoryLow", v)?;
         }
         if let Some(v) = parse_unified_u64(unified.get("memory.min")) {
-            props.push(("MemoryMin".into(), ov(v)?));
+            push_u64(props, missing, "MemoryMin", v)?;
         }
         if let Some(v) = parse_unified_u64(unified.get("memory.high")) {
-            props.push(("MemoryHigh".into(), ov(v)?));
+            push_u64(props, missing, "MemoryHigh", v)?;
         }
         if let Some(v) = parse_unified_u64(unified.get("memory.swap.max")) {
-            props.push(("MemorySwapMax".into(), ov(v)?));
+            push_u64(props, missing, "MemorySwapMax", v)?;
         }
     }
 
     if let Some(pids) = resources.pids.as_ref() {
         if let Some(limit) = pids.limit {
             let v = if limit < 0 { u64::MAX } else { limit as u64 };
-            props.push(("TasksMax".into(), ov(v)?));
+            push_u64(props, missing, "TasksMax", v)?;
         }
     } else if let Some(v) = resources
         .unified
         .as_ref()
         .and_then(|u| parse_unified_u64(u.get("pids.max")))
     {
-        props.push(("TasksMax".into(), ov(v)?));
+        push_u64(props, missing, "TasksMax", v)?;
     }
 
     if let Some(weight) = cpu_weight(resources)? {
-        props.push(("CPUWeight".into(), ov(weight)?));
+        push_u64(props, missing, "CPUWeight", weight)?;
     }
 
     let cpus = resources
@@ -504,7 +536,9 @@ fn append_resource_props(
                 .as_ref()
                 .and_then(|u| u.get("cpuset.cpus").map(String::as_str))
         });
-    if let Some(cpus) = cpus {
+    if let Some(cpus) = cpus
+        && !property_missing_p(missing, "AllowedCPUs")
+    {
         let mask = cpuset_string_to_bitmask(cpus)?;
         props.push(("AllowedCPUs".into(), ov(mask)?));
     }
@@ -518,12 +552,60 @@ fn append_resource_props(
                 .as_ref()
                 .and_then(|u| u.get("cpuset.mems").map(String::as_str))
         });
-    if let Some(mems) = mems {
+    if let Some(mems) = mems
+        && !property_missing_p(missing, "AllowedMemoryNodes")
+    {
         let mask = cpuset_string_to_bitmask(mems)?;
         props.push(("AllowedMemoryNodes".into(), ov(mask)?));
     }
 
     Ok(())
+}
+
+/// C `property_missing_p`.
+#[cfg(feature = "systemd")]
+fn property_missing_p(missing: &[String], property: &str) -> bool {
+    missing.iter().any(|m| m == property)
+}
+
+/// C: load names under `state_dir/.cache/systemd-missing-properties`.
+#[cfg(feature = "systemd")]
+fn load_missing_properties(state_dir: Option<&Path>) -> Vec<String> {
+    let Some(state_dir) = state_dir else {
+        return Vec::new();
+    };
+    let dir = state_dir.join(SYSTEMD_MISSING_PROPERTIES_DIR);
+    crun_utils::read_dir_entries(&dir.to_string_lossy()).unwrap_or_default()
+}
+
+/// C `register_missing_property_from_message`: on
+/// `Cannot set property X,`, touch a marker under the cache dir.
+#[cfg(feature = "systemd")]
+fn maybe_register_missing_property(state_dir: Option<&Path>, message: &str) {
+    let Some(state_dir) = state_dir else {
+        return;
+    };
+    // C matches only a leading prefix; zbus wraps the sd-bus text, so search.
+    let Some(idx) = message.find("Cannot set property ") else {
+        return;
+    };
+    let rest = &message[idx + "Cannot set property ".len()..];
+    // C requires a comma after the property name.
+    let Some((property, _)) = rest.split_once(',') else {
+        return;
+    };
+    let property = property.trim();
+    if property.is_empty() {
+        return;
+    }
+    let dir = state_dir.join(SYSTEMD_MISSING_PROPERTIES_DIR);
+    let _ = crun_utils::ensure_directory(
+        &dir.to_string_lossy(),
+        libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
+        true,
+    );
+    let file = dir.join(property);
+    let _ = crun_utils::write_file(&file, b"");
 }
 
 /// C `cpuset_string_to_bitmask` (local copy; avoids a `crun-linux` dependency).
@@ -811,6 +893,7 @@ fn read_unified_cgroup_for_pid(pid: i32) -> Option<String> {
 }
 
 #[cfg(not(feature = "systemd"))]
+#[allow(clippy::too_many_arguments)]
 pub fn enter_systemd(
     _id: &str,
     _cgroups_path: Option<&str>,
@@ -819,7 +902,21 @@ pub fn enter_systemd(
     _user: bool,
     _subgroup: Option<&str>,
     _annotations: Option<&HashMap<String, Option<String>>>,
+    _state_dir: Option<&Path>,
 ) -> Result<SystemdCgroupStatus, CgroupError> {
+    Err(CgroupError::Message(
+        "systemd cgroup support not built (enable crun-cgroup feature `systemd`)".into(),
+    ))
+}
+
+#[cfg(not(feature = "systemd"))]
+pub fn update_systemd_resources(
+    _scope: &str,
+    _cgroup_path: &str,
+    _resources: &LinuxResources,
+    _user: bool,
+    _state_dir: Option<&Path>,
+) -> Result<(), CgroupError> {
     Err(CgroupError::Message(
         "systemd cgroup support not built (enable crun-cgroup feature `systemd`)".into(),
     ))
@@ -835,6 +932,7 @@ pub fn update_systemd_resources(
     cgroup_path: &str,
     resources: &LinuxResources,
     user: bool,
+    state_dir: Option<&Path>,
 ) -> Result<(), CgroupError> {
     use zbus::blocking::Connection;
     use zbus::zvariant::{OwnedValue, Value};
@@ -845,6 +943,7 @@ pub fn update_systemd_resources(
         ));
     }
 
+    let missing = load_missing_properties(state_dir);
     let conn = if user {
         Connection::session()
     } else {
@@ -861,8 +960,8 @@ pub fn update_systemd_resources(
     .map_err(|e| CgroupError::Message(format!("systemd proxy: {e}")))?;
 
     let mut owned_props: Vec<(String, OwnedValue)> = Vec::new();
-    append_resource_props(&mut owned_props, Some(resources))?;
-    let devices_via_bpf = append_device_props(&mut owned_props, scope, Some(resources))?;
+    append_resource_props(&mut owned_props, Some(resources), &missing)?;
+    let devices_via_bpf = append_device_props(&mut owned_props, scope, Some(resources), &missing)?;
 
     // Runtime=true: apply immediately (C `sb` append with 1).
     let props: Vec<(&str, Value<'_>)> = owned_props
@@ -876,7 +975,11 @@ pub fn update_systemd_resources(
 
     let _: () = proxy
         .call("SetUnitProperties", &(scope, true, props))
-        .map_err(|e| CgroupError::Message(format!("SetUnitProperties `{scope}`: {e}")))?;
+        .map_err(|e| {
+            let msg = format!("SetUnitProperties `{scope}`: {e}");
+            maybe_register_missing_property(state_dir, &msg);
+            CgroupError::Message(msg)
+        })?;
 
     if !cgroup_path.is_empty() {
         if devices_via_bpf {
@@ -888,18 +991,6 @@ pub fn update_systemd_resources(
         }
     }
     Ok(())
-}
-
-#[cfg(not(feature = "systemd"))]
-pub fn update_systemd_resources(
-    _scope: &str,
-    _cgroup_path: &str,
-    _resources: &LinuxResources,
-    _user: bool,
-) -> Result<(), CgroupError> {
-    Err(CgroupError::Message(
-        "systemd cgroup support not built (enable crun-cgroup feature `systemd`)".into(),
-    ))
 }
 
 /// Stop a transient scope (best-effort).
@@ -1035,5 +1126,36 @@ mod tests {
         assert_eq!(m[0] & 0x0f, 0x0f);
         assert_eq!(m[1] & 0x01, 0x01);
         assert!(cpuset_string_to_bitmask("3-1").is_err());
+    }
+
+    #[cfg(feature = "systemd")]
+    #[test]
+    fn missing_properties_register_and_skip() {
+        let dir = tempfile_dir();
+        maybe_register_missing_property(
+            Some(&dir),
+            "StartTransientUnit `x`: Cannot set property MemoryHigh, unknown",
+        );
+        // No comma → ignored (C parity).
+        maybe_register_missing_property(Some(&dir), "Cannot set property MemoryMin without comma");
+        let missing = load_missing_properties(Some(&dir));
+        assert!(property_missing_p(&missing, "MemoryHigh"));
+        assert!(!property_missing_p(&missing, "MemoryMin"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "systemd")]
+    fn tempfile_dir() -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "crun-cgroup-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&p);
+        p
     }
 }

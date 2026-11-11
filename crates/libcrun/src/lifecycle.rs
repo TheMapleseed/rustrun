@@ -220,6 +220,7 @@ impl RuntimeContext {
                 &status.cgroup_path,
                 &resources,
                 false,
+                Some(self.store().run_dir.as_path()),
             )?;
         } else {
             crun_cgroup::update_cgroup_resources(&status.cgroup_path, &resources)?;

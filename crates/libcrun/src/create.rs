@@ -775,6 +775,7 @@ fn create_linux(
                         false,
                         subgroup,
                         prepared.container.spec.annotations.as_ref(),
+                        Some(ctx.store().run_dir.as_path()),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                     (st.path, st.scope)
