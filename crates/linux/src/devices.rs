@@ -524,8 +524,14 @@ pub fn create_oci_devices(
 }
 
 /// True when `destination` is `/dev` (C `path_is_slash_dev`).
+///
+/// Leading slashes are ignored; only trailing slashes may follow `dev`.
 pub fn path_is_slash_dev(destination: &str) -> bool {
-    destination.trim_end_matches('/') == "/dev"
+    let path = destination.trim_start_matches('/');
+    let Some(rest) = path.strip_prefix("dev") else {
+        return false;
+    };
+    rest.bytes().all(|b| b == b'/')
 }
 
 /// Default + OCI devices + `/dev` symlinks (and optional `console` placeholder).
@@ -562,4 +568,26 @@ pub fn setup_devices(
         let _ = wants_terminal;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_is_slash_dev_cases() {
+        // Mirrors `tests/tests_libcrun_utils.c` test_path_is_slash_dev.
+        assert!(path_is_slash_dev("/dev"));
+        assert!(path_is_slash_dev("/dev//"));
+        assert!(path_is_slash_dev("///dev///"));
+        assert!(path_is_slash_dev("/dev/"));
+        assert!(path_is_slash_dev("dev"));
+        assert!(path_is_slash_dev("dev////"));
+        assert!(!path_is_slash_dev("dev////foo"));
+        assert!(!path_is_slash_dev("/dev/foo"));
+        assert!(!path_is_slash_dev("/dev/foo/"));
+        assert!(!path_is_slash_dev("/dev/foo/bar"));
+        assert!(!path_is_slash_dev("///dev/foo//bar"));
+        assert!(!path_is_slash_dev("///dev/foo/////"));
+    }
 }
