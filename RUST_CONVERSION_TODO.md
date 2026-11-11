@@ -352,7 +352,7 @@ Source: `utils.c`, `chroot_realpath.c`, parts of `linux.c`.
 - [x] **M3.1.3** `openat_beneath` / `validate_relative_components` / `join_under` in `crun-utils`
 - [x] **M3.1.4** `libcrun_safe_chdir` (reject unreachable cwd / CVE-2024-21626 class)
 - [x] **M3.1.5** Port `chroot_realpath` behavior (`crun_utils::chroot_realpath` + unit tests; C suite port still optional)
-- [x] **M3.1.6** Port key `tests/tests_libcrun_utils.c` cases (`cpuset_string_to_bitmask`, `has_prefix`/`has_suffix`/`str_join_array`, `append_paths`, `base64_decode`, `path_is_slash_dev`, `get_current_timestamp`, `consume_trailing_slashes` / `safe_ensure_directory`, `path_exists` / `dir_p`, `write_file` / `read_all_fd_with_max_size` / `set_blocking_fd`, `safe_openat`, `safe_create_and_open_ref_at` / dangling-symlink + FIFO, `channel_fd_pair` EAGAIN epoll toggle; terminal-proxy still on `poll` pending full epoll wiring)
+- [x] **M3.1.6** Port key `tests/tests_libcrun_utils.c` cases (`cpuset_string_to_bitmask`, `has_prefix`/`has_suffix`/`str_join_array`, `append_paths`, `base64_decode`, `path_is_slash_dev`, `get_current_timestamp`, `consume_trailing_slashes` / `safe_ensure_directory`, `path_exists` / `dir_p`, `write_file` / `read_all_fd_with_max_size` / `set_blocking_fd`, `safe_openat`, `safe_create_and_open_ref_at` / dangling-symlink + FIFO, `channel_fd_pair` + terminal proxy on epoll)
 - [x] **M3.1.11** `safe_ensure_*` / `safe_create_and_open_ref_at` under rootfsfd (`O_PATH` walk, follow dangling for mounts; cwd does not; notify/bind/rootfs mount dest + device parents)
 - [x] **M3.1.7** Adversarial unit tests for `..` / absolute; Linux TOCTOU/symlink scenarios still listed in `tests/rust/adversarial/README.md`
 - [x] **M3.1.8** `cloned_binary.c` — C-only for `DYNLOAD_LIBCRUN` re-exec; not required on the pure-Rust binary path (no dynload of `libcrun.so`)
@@ -458,8 +458,9 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.9.2e** Parent wait via signalfd (C `wait_for_process`): block + `signalfd`, SIGCHLD reap, forward other signals to init (`run-forward-signal`)
 - [x] **M3.9.2f** `wait_for_process` epoll: signalfd + notify READY (`send_sd_notify`) + seccomp notify in one loop; detach returns on READY
 - [x] **M3.9.2g** Terminal proxy drains signalfd (SIGCHLD / SIGWINCH→pty winsize / forward other signals) while pumping stdio
-- [x] **M3.9.2h** Terminal wait also drains notify READY (+ detach-on-READY) in the same poll loop
-- [x] **M3.9.2i** Terminal wait drains seccomp notify in the same poll loop (no helper thread)
+- [x] **M3.9.2h** Terminal wait also drains notify READY (+ detach-on-READY) in the same epoll loop
+- [x] **M3.9.2i** Terminal wait drains seccomp notify in the same epoll loop (no helper thread)
+- [x] **M3.9.2l** Terminal proxy uses epoll + `ChannelFdPair` (dup master, `is_fd_pollable`, EAGAIN/EIO interest toggles)
 - [x] **M3.9.2j** `waitpid_ignore_stopped` on create/exec/restore/terminal reaps (ignore stop/continue; avoid exit-0 misread)
 - [x] **M3.9.2k** `reap_subprocesses` (wait any child as subreaper; return on last child; `get_process_exit_status`)
 - [x] **M3.3.1c** `format_default_id_mapping` via `/etc/subuid`/`subgid` when OCI omits maps (fallback `0 host host+1`)

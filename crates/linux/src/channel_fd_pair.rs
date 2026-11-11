@@ -54,6 +54,18 @@ impl ChannelFdPair {
         self.out_fd.as_fd()
     }
 
+    /// Raw fd for epoll `EventData` matching (C `events[i].data.fd`).
+    pub fn in_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.in_fd.as_raw_fd()
+    }
+
+    /// Raw fd for epoll `EventData` matching.
+    pub fn out_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.out_fd.as_raw_fd()
+    }
+
     /// C `channel_fd_pair_process`.
     #[cfg(target_os = "linux")]
     pub fn process(&mut self, epoll_fd: Option<&OwnedFd>) -> Result<(), ChannelError> {
