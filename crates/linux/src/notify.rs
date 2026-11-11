@@ -69,11 +69,31 @@ pub fn recv_ready(sock: &UnixDatagram) -> Result<bool, NotifyError> {
 
 /// Best-effort forward of a notify payload to the host `$NOTIFY_SOCKET`
 /// (C `send_sd_notify` without linking libsystemd).
+///
+/// Supports filesystem paths and, on Linux, abstract sockets (`@name`).
 pub fn send_sd_notify(msg: &str) {
     let Ok(path) = std::env::var("NOTIFY_SOCKET") else {
         return;
     };
-    if path.is_empty() || path.starts_with('@') {
+    if path.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(name) = path.strip_prefix('@') {
+        use libcrun_sys::rustix::net::{
+            AddressFamily, SendFlags, SocketAddrUnix, SocketType, sendto, socket,
+        };
+        let Ok(sock) = socket(AddressFamily::UNIX, SocketType::DGRAM, None) else {
+            return;
+        };
+        let Ok(addr) = SocketAddrUnix::new_abstract_name(name.as_bytes()) else {
+            return;
+        };
+        let _ = sendto(&sock, msg.as_bytes(), SendFlags::empty(), &addr);
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if path.starts_with('@') {
         return;
     }
     let Ok(sock) = UnixDatagram::unbound() else {

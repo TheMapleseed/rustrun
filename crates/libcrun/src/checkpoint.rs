@@ -424,21 +424,7 @@ fn terminate_proxy_best_effort(proxy_pid: i32, proxy_cgroup: &str) {
 /// Best-effort `sd_notify`-style datagram to `$NOTIFY_SOCKET`.
 #[cfg(target_os = "linux")]
 fn send_sd_notify(msg: &str) {
-    let Ok(path) = std::env::var("NOTIFY_SOCKET") else {
-        return;
-    };
-    if path.is_empty() {
-        return;
-    }
-    use std::os::unix::net::UnixDatagram;
-    let Ok(sock) = UnixDatagram::unbound() else {
-        return;
-    };
-    if path.starts_with('@') {
-        // Abstract namespace needs a nul-prefixed sockaddr; skip without unsafe.
-        return;
-    }
-    let _ = sock.send_to(msg.as_bytes(), path.as_str());
+    crun_linux::send_sd_notify(msg);
 }
 
 fn write_restore_seccomp_bpf(container: &Container, state_dir: &Path) -> Result<()> {
@@ -803,30 +789,50 @@ fn humantime_now() -> String {
 
 #[cfg(target_os = "linux")]
 fn wait_restored_exit(pid: i64) -> Result<i32> {
-    use libcrun_sys::rustix::process::{Pid, WaitOptions, waitpid};
+    use libcrun_sys::rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
-    let _ = libcrun_sys::install_signal_forwarder(pid as i32);
-    loop {
-        match waitpid(Some(child), WaitOptions::empty()) {
-            Ok(None) => continue,
+    // Same signalfd drain as create `wait_for_process` (C restore wait path).
+    libcrun_sys::block_all_signals()
+        .map_err(|e| Error::Message(format!("block signals: {e}")))?;
+    let sfd = libcrun_sys::create_signalfd()
+        .map_err(|e| Error::Message(format!("signalfd: {e}")))?;
+
+    let try_reap = || -> Result<Option<i32>> {
+        match waitpid(Some(child), WaitOptions::NOHANG) {
             Ok(Some((_pid, status))) => {
-                libcrun_sys::clear_signal_forwarder();
                 if let Some(code) = status.exit_status() {
-                    return Ok(code);
+                    return Ok(Some(code));
                 }
                 if let Some(sig) = status.terminating_signal() {
-                    return Ok(128 + sig);
+                    return Ok(Some(128 + sig as i32));
                 }
-                return Ok(-1);
+                Ok(Some(-1))
             }
-            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
-            Err(e) => {
-                libcrun_sys::clear_signal_forwarder();
-                return Err(Error::Message(format!("waitpid: {e}")));
+            Ok(None) => Ok(None),
+            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => Ok(None),
+            Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => Ok(Some(-1)),
+            Err(e) => Err(Error::Message(format!("waitpid: {e}"))),
+        }
+    };
+
+    if let Some(code) = try_reap()? {
+        return Ok(code);
+    }
+    loop {
+        let signo = libcrun_sys::read_signalfd_signo(&sfd)
+            .map_err(|e| Error::Message(format!("read signalfd: {e}")))?;
+        let Some(sig) = Signal::from_named_raw(signo as i32) else {
+            continue;
+        };
+        if sig == Signal::CHILD {
+            if let Some(code) = try_reap()? {
+                return Ok(code);
             }
+        } else if sig != Signal::WINCH {
+            let _ = kill_process(child, sig);
         }
     }
 }
