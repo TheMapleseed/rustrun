@@ -22,7 +22,7 @@ pub use fileio::{
 pub use fsutil::{dir_p, path_exists};
 pub use path::{
     PathError, consume_trailing_slashes, join_under, open_cwd, openat_beneath,
-    safe_ensure_directory_at, safe_ensure_directory_under, safe_ensure_file_at,
+    safe_ensure_directory_at, safe_ensure_directory_under, safe_ensure_file_at, safe_openat,
     validate_relative_components,
 };
 pub use paths::{APPEND_PATHS_MAX_PARTS, append_paths};

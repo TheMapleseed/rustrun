@@ -295,10 +295,8 @@ fn create_one(rootfs: &Path, spec: &DeviceSpec<'_>) -> Result<(), DeviceError> {
 /// usual tmpfs mount on `/dev`, but rejects absolute symlinks leaving rootfs.
 #[cfg(target_os = "linux")]
 fn open_dev_dir(rootfs: &Path) -> Result<libcrun_sys::rustix::fd::OwnedFd, DeviceError> {
-    use libcrun_sys::rustix::fs::{Mode, OFlags, open, openat};
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
     use libcrun_sys::rustix::io::Errno;
-    use libcrun_sys::{RESOLVE_IN_ROOT, openat2};
-    use std::os::fd::AsFd;
 
     let root_fd = open(
         rootfs,
@@ -316,26 +314,15 @@ fn open_dev_dir(rootfs: &Path) -> Result<libcrun_sys::rustix::fd::OwnedFd, Devic
         }
     }
 
-    let oflags =
-        u64::from((OFlags::RDONLY | OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC).bits());
-    match openat2(Some(root_fd.as_fd()), "dev", oflags, 0, RESOLVE_IN_ROOT) {
-        Ok(fd) => Ok(fd),
-        Err(e) if e == Errno::NOSYS || e == Errno::INVAL || e == Errno::OPNOTSUPP => {
-            // Fallback: O_NOFOLLOW so a symlink `dev` is not followed out.
-            openat(
-                &root_fd,
-                "dev",
-                OFlags::RDONLY
-                    | OFlags::DIRECTORY
-                    | OFlags::PATH
-                    | OFlags::CLOEXEC
-                    | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )
-            .map_err(|e| DeviceError::Message(format!("open `dev`: {e}")))
-        }
-        Err(e) => Err(DeviceError::Message(format!("open `dev`: {e}"))),
-    }
+    let root_s = rootfs.to_string_lossy();
+    crun_utils::safe_openat(
+        &root_fd,
+        Some(root_s.as_ref()),
+        "dev",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| DeviceError::Message(format!("open `dev`: {e}")))
 }
 
 /// C `symlinks[]` under `/dev`.

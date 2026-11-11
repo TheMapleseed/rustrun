@@ -165,6 +165,124 @@ fn try_openat2_beneath(
     }
 }
 
+/// C `safe_openat` — open `path` under `dirfd` / `rootfs`.
+///
+/// Prefers `openat2(RESOLVE_IN_ROOT)` with EAGAIN retries; falls back to
+/// `chroot_realpath` + `openat` when the kernel rejects `openat2`.
+///
+/// Empty `path` opens `rootfs` (or `"/"` when `rootfs` is empty/`None`).
+pub fn safe_openat(
+    dirfd: impl AsFd,
+    rootfs: Option<&str>,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> Result<OwnedFd, PathError> {
+    if path.is_empty() {
+        let root = match rootfs {
+            Some(s) if !s.is_empty() => s,
+            _ => "/",
+        };
+        return fs::open(root, flags, mode)
+            .map_err(|e| PathError::Message(format!("open `{root}`: {e}")));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use libcrun_sys::rustix::io::Errno;
+        use libcrun_sys::{RESOLVE_IN_ROOT, openat2};
+
+        // C `MAX_OPENAT2_EAGAIN_RETRIES`.
+        const MAX_OPENAT2_EAGAIN_RETRIES: i32 = 128;
+
+        let oflags = u64::from((flags | OFlags::CLOEXEC).bits());
+        let mode_bits = u64::from(mode.as_raw_mode());
+        let mut retries = MAX_OPENAT2_EAGAIN_RETRIES;
+        loop {
+            match openat2(
+                Some(dirfd.as_fd()),
+                path,
+                oflags,
+                mode_bits,
+                RESOLVE_IN_ROOT,
+            ) {
+                Ok(fd) => return Ok(fd),
+                Err(e) if e == Errno::INTR => continue,
+                Err(e) if e == Errno::AGAIN && retries > 0 => {
+                    retries -= 1;
+                    continue;
+                }
+                Err(e) if e == Errno::NOSYS || e == Errno::INVAL || e == Errno::PERM => break,
+                Err(e) => {
+                    return Err(PathError::Message(format!("openat2 `{path}`: {e}")));
+                }
+            }
+        }
+    }
+
+    safe_openat_fallback(dirfd.as_fd(), rootfs.unwrap_or("/"), path, flags, mode)
+}
+
+fn safe_openat_fallback(
+    dirfd: std::os::fd::BorrowedFd<'_>,
+    rootfs: &str,
+    path: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> Result<OwnedFd, PathError> {
+    use crate::chroot_realpath::chroot_realpath;
+
+    let rootfs = if rootfs.is_empty() { "/" } else { rootfs };
+    let mut resolve_path = path.to_string();
+    let mut last_component: Option<String> = None;
+
+    // With O_NOFOLLOW, resolve only the parent so the final open does not
+    // follow a trailing symlink (C `safe_openat_fallback`).
+    if flags.contains(OFlags::NOFOLLOW) {
+        if let Some((parent, name)) = path.rsplit_once('/') {
+            if !name.is_empty() {
+                resolve_path = parent.to_string();
+                last_component = Some(name.to_string());
+            }
+        } else {
+            resolve_path.clear();
+            last_component = Some(path.to_string());
+        }
+    }
+
+    let host = chroot_realpath(rootfs, &resolve_path)
+        .map_err(|e| PathError::Message(format!("cannot resolve `{path}` under rootfs: {e}")))?;
+    let host_s = host.to_string_lossy();
+    let mut under = host_s.as_ref();
+    if rootfs != "/" && under.starts_with(rootfs) {
+        under = &under[rootfs.len()..];
+    }
+    under = under.trim_start_matches('/');
+
+    let path_in_chroot = if let Some(name) = last_component {
+        if under.is_empty() {
+            name
+        } else {
+            format!("{under}/{name}")
+        }
+    } else {
+        under.to_string()
+    };
+
+    if path_in_chroot.is_empty() {
+        return libcrun_sys::rustix::io::dup(dirfd)
+            .map_err(|e| PathError::Message(format!("dup `{rootfs}`: {e}")));
+    }
+
+    fs::openat(
+        dirfd,
+        path_in_chroot.as_str(),
+        flags | OFlags::CLOEXEC,
+        mode,
+    )
+    .map_err(|e| PathError::Message(format!("open `{path}`: {e}")))
+}
+
 /// Open a path relative to the process cwd (trusted paths only).
 pub fn open_cwd(path: impl AsRef<Path>, flags: OFlags, mode: Mode) -> Result<OwnedFd, PathError> {
     fs::openat(CWD, path.as_ref(), flags | OFlags::CLOEXEC, mode).map_err(Into::into)
@@ -350,6 +468,30 @@ mod tests {
         assert_eq!(consume_trailing_slashes("///"), "/");
         assert_eq!(consume_trailing_slashes("/dev///"), "/dev");
         assert_eq!(consume_trailing_slashes("foo/bar/"), "foo/bar");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn safe_openat_root_and_null_rootfs() {
+        let root_fd = fs::open("/", path_open_flags() | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        let fd = safe_openat(
+            &root_fd,
+            Some("/"),
+            "proc/self/status",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        drop(fd);
+        let fd = safe_openat(
+            &root_fd,
+            None,
+            "proc/self/status",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        drop(fd);
     }
 
     #[test]
