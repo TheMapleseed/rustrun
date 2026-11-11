@@ -163,6 +163,156 @@ pub fn set_blocking_fd(fd: impl AsFd, blocking: bool) -> Result<(), FileIoError>
     Ok(())
 }
 
+/// C `safe_write` — retry on `EINTR`/`EAGAIN` until `buf` is fully written.
+pub fn safe_write(fd: impl AsFd, fname: &str, buf: &[u8]) -> Result<(), FileIoError> {
+    use libcrun_sys::rustix::io::write;
+    let mut written = 0usize;
+    while written < buf.len() {
+        match write(&fd, &buf[written..]) {
+            Ok(0) => {
+                return Err(FileIoError::Message(format!(
+                    "write to `{fname}`: short write"
+                )));
+            }
+            Ok(n) => written += n,
+            Err(e) if e == Errno::INTR || e == Errno::AGAIN => continue,
+            Err(e) => {
+                return Err(FileIoError::Message(format!("write to `{fname}`: {e}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// C `write_file_at_with_flags` — `openat` + [`safe_write`].
+pub fn write_file_at_with_flags(
+    dirfd: impl AsFd,
+    flags: OFlags,
+    mode: libcrun_sys::rustix::fs::Mode,
+    name: &str,
+    data: &[u8],
+) -> Result<usize, FileIoError> {
+    use libcrun_sys::rustix::fs::openat;
+    let fd = openat(
+        dirfd.as_fd(),
+        name,
+        OFlags::CLOEXEC | OFlags::WRONLY | flags,
+        mode,
+    )
+    .map_err(|e| FileIoError::Message(format!("open `{name}` for writing: {e}")))?;
+    safe_write(&fd, name, data)?;
+    Ok(data.len())
+}
+
+/// C `copy_from_fd_to_fd`.
+///
+/// When `consume` is true, keep copying until EOF (or `EAGAIN`/`EIO` on
+/// non-blocking/hung-up inputs). Prefer `copy_file_range` on Linux, falling
+/// back to read/write when unsupported.
+pub fn copy_from_fd_to_fd(
+    src: impl AsFd,
+    dst: impl AsFd,
+    consume: bool,
+) -> Result<(), FileIoError> {
+    use libcrun_sys::rustix::io::{Errno, read, write};
+
+    let pagesize = libcrun_sys::rustix::param::page_size().max(4096);
+
+    #[cfg(target_os = "linux")]
+    {
+        use libcrun_sys::rustix::fs::copy_file_range;
+        let mut can_copy_file_range = true;
+        loop {
+            if can_copy_file_range {
+                match copy_file_range(&src, None, &dst, None, pagesize) {
+                    Ok(0) => {
+                        if consume {
+                            // EOF.
+                            return Ok(());
+                        }
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        if !consume {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    Err(e) if e == Errno::INVAL || e == Errno::XDEV => {
+                        can_copy_file_range = false;
+                    }
+                    Err(e) if consume && e == Errno::AGAIN => return Ok(()),
+                    Err(e) if e == Errno::IO => return Ok(()),
+                    Err(e) => {
+                        return Err(FileIoError::Message(format!("copy_file_range: {e}")));
+                    }
+                }
+            }
+
+            let mut buffer = vec![0u8; pagesize];
+            let nread = match read(&src, &mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(e) if consume && e == Errno::AGAIN => return Ok(()),
+                Err(e) if e == Errno::IO => return Ok(()),
+                Err(e) if e == Errno::INTR => continue,
+                Err(e) => return Err(FileIoError::Message(format!("read: {e}"))),
+            };
+            let mut remaining = nread;
+            let mut offset = 0usize;
+            while remaining > 0 {
+                match write(&dst, &buffer[offset..offset + remaining]) {
+                    Ok(0) => {
+                        return Err(FileIoError::Message("write: short write".into()));
+                    }
+                    Ok(n) => {
+                        remaining -= n;
+                        offset += n;
+                    }
+                    Err(e) if e == Errno::INTR || e == Errno::AGAIN => continue,
+                    Err(e) => return Err(FileIoError::Message(format!("write: {e}"))),
+                }
+            }
+            if !consume {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        loop {
+            let mut buffer = vec![0u8; pagesize];
+            let nread = match read(&src, &mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(e) if consume && e == Errno::AGAIN => return Ok(()),
+                Err(e) if e == Errno::IO => return Ok(()),
+                Err(e) if e == Errno::INTR => continue,
+                Err(e) => return Err(FileIoError::Message(format!("read: {e}"))),
+            };
+            let mut remaining = nread;
+            let mut offset = 0usize;
+            while remaining > 0 {
+                match write(&dst, &buffer[offset..offset + remaining]) {
+                    Ok(0) => {
+                        return Err(FileIoError::Message("write: short write".into()));
+                    }
+                    Ok(n) => {
+                        remaining -= n;
+                        offset += n;
+                    }
+                    Err(e) if e == Errno::INTR || e == Errno::AGAIN => continue,
+                    Err(e) => return Err(FileIoError::Message(format!("write: {e}"))),
+                }
+            }
+            if !consume {
+                return Ok(());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,5 +385,51 @@ mod tests {
         set_blocking_fd(&a, true).unwrap();
         let flags = fcntl_getfl(&a).unwrap();
         assert!(!flags.contains(OFlags::NONBLOCK));
+    }
+
+    #[test]
+    fn safe_write_and_copy_consume() {
+        let (mut r, w) = io::pipe().expect("pipe");
+        let data = b"hello-copy-from-fd";
+        safe_write(&w, "pipe", data).unwrap();
+        drop(w);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, data);
+
+        let (r2, w2) = io::pipe().expect("pipe");
+        safe_write(&w2, "pipe", data).unwrap();
+        drop(w2);
+        let (mut out_r, out_w) = io::pipe().expect("pipe");
+        copy_from_fd_to_fd(&r2, &out_w, true).unwrap();
+        drop(out_w);
+        let mut got = Vec::new();
+        out_r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn write_file_at_with_flags_creates() {
+        use libcrun_sys::rustix::fs::Mode;
+        let dir = std::env::temp_dir().join(format!("crun-fileio-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("at-file");
+        let dirfd = libcrun_sys::rustix::fs::open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        write_file_at_with_flags(
+            &dirfd,
+            OFlags::CREATE | OFlags::TRUNC,
+            Mode::from_bits_truncate(0o600),
+            "at-file",
+            b"xyz",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"xyz");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

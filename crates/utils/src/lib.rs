@@ -19,7 +19,8 @@ mod time;
 pub use base64::{base64_decode, decode_b64};
 pub use chroot_realpath::chroot_realpath;
 pub use fileio::{
-    FileIoError, read_all_fd_with_max_size, read_all_file, set_blocking_fd, write_file,
+    FileIoError, copy_from_fd_to_fd, read_all_fd_with_max_size, read_all_file, safe_write,
+    set_blocking_fd, write_file, write_file_at_with_flags,
 };
 pub use fsutil::{create_file_if_missing_at, dir_p, get_file_type_at, path_exists};
 pub use path::{
