@@ -144,7 +144,8 @@ impl RuntimeContext {
         } else {
             None
         };
-        self.start(id)?;
+        // `run` already owns the notify socket; do not rebind in start.
+        self.start_with_notify_wait(id, false)?;
         // C `wait_for_process`: with `--detach`, return after READY=1 (or
         // immediately when no notify socket). Without detach, reap init while
         // concurrently draining notify / seccomp / signals.
@@ -1499,40 +1500,13 @@ fn create_linux(
                         linux.and_then(|l| l.readonly_paths.as_deref()),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
-                    // C `do_finalize_notify_socket`: bind-mount state_dir/notify
-                    // onto rootfs/$NOTIFY_SOCKET before pivot.
+                    // C `do_finalize_notify_socket`: open_tree host notify dir,
+                    // move_mount onto rootfs/$NOTIFY_SOCKET, then MS_REC|PRIVATE
+                    // so the clone is not still a shared peer of the host.
                     if let (Some(host), Some(dest)) =
                         (notify_host_dir.as_ref(), notify_mount_dest.as_ref())
                     {
-                        let rel = dest.trim_start_matches('/');
-                        if !rel.is_empty() {
-                            crun_utils::safe_ensure_directory_under(
-                                &rootfs_path,
-                                rel,
-                                libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
-                            )
-                            .map_err(|e| {
-                                Error::Message(format!("mkdir notify mount `{rel}`: {e}"))
-                            })?;
-                        }
-                        let target = rootfs_path.join(rel);
-                        let host_s = host.to_string_lossy();
-                        let target_s = target.to_string_lossy();
-                        let bind = crun_linux::ParsedMountOptions {
-                            flags: crun_linux::ms::BIND | crun_linux::ms::REC,
-                            ..crun_linux::ParsedMountOptions::default()
-                        };
-                        crun_linux::mount_bind(host_s.as_ref(), target_s.as_ref(), &bind)
-                            .map_err(|e| Error::Message(format!("bind notify socket dir: {e}")))?;
-                        let priv_opts = crun_linux::ParsedMountOptions {
-                            flags: crun_linux::ms::REC | crun_linux::ms::PRIVATE,
-                            ..crun_linux::ParsedMountOptions::default()
-                        };
-                        let _ = crun_linux::mount_bind(
-                            target_s.as_ref(),
-                            target_s.as_ref(),
-                            &priv_opts,
-                        );
+                        finalize_notify_socket_mount(&rootfs_path, host, dest)?;
                     }
                     notify_handler(crate::ConfigurePhase::Mounts, &rootfs_path)?;
                     // C queues a readonly remount of the rootfs path. On
@@ -2243,6 +2217,78 @@ fn open_seccomp_notify_fds(
     let fd = libcrun_sys::connect_unix_stream(&path)
         .map_err(|e| Error::Message(format!("open seccomp receiver `{path}`: {e}")))?;
     Ok((Some(fd), None, None))
+}
+
+/// C `do_finalize_notify_socket` — move a cloned notify dir into the rootfs and
+/// detach it from the host peer group (`MS_REC|MS_PRIVATE`).
+#[cfg(target_os = "linux")]
+fn finalize_notify_socket_mount(
+    rootfs: &Path,
+    host_notify_dir: &Path,
+    container_notify_socket: &str,
+) -> Result<()> {
+    let rel = container_notify_socket.trim_start_matches('/');
+    if !rel.is_empty() {
+        crun_utils::safe_ensure_directory_under(
+            rootfs,
+            rel,
+            libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
+        )
+        .map_err(|e| Error::Message(format!("mkdir notify mount `{rel}`: {e}")))?;
+    }
+    let target = rootfs.join(rel);
+    let target_s = target.to_string_lossy();
+    let host_s = host_notify_dir.to_string_lossy();
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        // Prefer open_tree + move_mount (C), then force private propagation.
+        match crun_linux::get_bind_mount(None, host_s.as_ref(), true, false, false, 0) {
+            Ok(tree) => {
+                use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+                use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
+                let target_fd = open(
+                    &target,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    Error::Message(format!("open notify target `{}`: {e}", target.display()))
+                })?;
+                move_mount(
+                    tree.as_fd(),
+                    "",
+                    target_fd.as_fd(),
+                    "",
+                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH
+                        | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+                )
+                .map_err(|e| {
+                    Error::Message(format!("move_mount notify to `{}`: {e}", target.display()))
+                })?;
+                crun_linux::apply_propagation_flags(
+                    target_s.as_ref(),
+                    Some(target_fd.as_fd()),
+                    crun_linux::ms::REC | crun_linux::ms::PRIVATE,
+                )
+                .map_err(|e| Error::Message(format!("set notify mount private: {e}")))?;
+                return Ok(());
+            }
+            Err(_) => {
+                // ENOSYS/EPERM → classic bind + private (C fallback).
+            }
+        }
+    }
+
+    let bind = crun_linux::ParsedMountOptions {
+        flags: crun_linux::ms::BIND | crun_linux::ms::REC,
+        propagation: crun_linux::ms::REC | crun_linux::ms::PRIVATE,
+        ..crun_linux::ParsedMountOptions::default()
+    };
+    crun_linux::mount_bind(host_s.as_ref(), target_s.as_ref(), &bind)
+        .map_err(|e| Error::Message(format!("bind notify socket dir: {e}")))?;
+    Ok(())
 }
 
 fn bind_notify_socket_at(path: &Path) -> Result<Option<std::os::unix::net::UnixDatagram>> {

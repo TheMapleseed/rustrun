@@ -469,6 +469,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b20** `check_memory_before_update` on cgroup resource updates
 - [x] **M3.8.10b21** `apply_propagation_flags` after `move_mount` (before remount; keeps rslave `master:`)
 - [x] **M3.8.10b22** Parent-prepare idmapped binds without container userns; split open_tree vs setattr recursion
+- [x] **M3.8.10b23** `do_finalize_notify_socket` via open_tree/move_mount + MS_PRIVATE; `start` waits for READY before poststart
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

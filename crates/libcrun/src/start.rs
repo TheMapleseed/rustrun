@@ -2,6 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeContext;
@@ -9,7 +10,18 @@ use crate::status::{ContainerState, exec_fifo_path, resolve_state};
 
 impl RuntimeContext {
     /// OCI `start`: wake the created container by writing to `exec.fifo`.
+    ///
+    /// When `--notify-socket` / `$NOTIFY_SOCKET` is set, waits for `READY=1`
+    /// before poststart (C `libcrun_container_start`).
     pub fn start(&self, id: &str) -> Result<()> {
+        self.start_with_notify_wait(id, true)
+    }
+
+    /// Like [`start`], but `wait_notify` controls the READY wait.
+    ///
+    /// `run` binds its own notify socket and waits in `wait_for_process`, so it
+    /// calls this with `wait_notify = false` to avoid stealing the socket.
+    pub(crate) fn start_with_notify_wait(&self, id: &str, wait_notify: bool) -> Result<()> {
         let store = self.store();
         let status = store.read_status(id)?;
         let state = resolve_state(&store, id, &status);
@@ -19,6 +31,15 @@ impl RuntimeContext {
                 state.as_str()
             )));
         }
+
+        // C `get_notify_fd` before writing exec.fifo when notify is configured.
+        let notify_sock = if wait_notify && self.notify_socket.is_some() {
+            let notify_path = store.state_dir(id)?.join("notify").join("notify");
+            bind_notify_socket_for_start(&notify_path)?
+        } else {
+            None
+        };
+
         let dir = store.state_dir(id)?;
         let fifo = exec_fifo_path(&dir);
         // C `libcrun_status_write_exec_fifo`: open WRONLY, unlink, then write.
@@ -31,6 +52,11 @@ impl RuntimeContext {
             .map_err(|e| Error::Message(format!("unlink exec.fifo: {e}")))?;
         f.write_all(&[0])
             .map_err(|e| Error::Message(format!("write exec.fifo: {e}")))?;
+
+        // C: wait for READY=1 before poststart when a notify socket is set.
+        if let Some(sock) = notify_sock.as_ref() {
+            wait_notify_ready_or_exit(sock, &status)?;
+        }
 
         // C: poststart failures fail start and force-delete the container.
         let config_path = dir.join("config.json");
@@ -52,5 +78,64 @@ impl RuntimeContext {
             }
         }
         Ok(())
+    }
+}
+
+fn bind_notify_socket_for_start(
+    path: &std::path::Path,
+) -> Result<Option<std::os::unix::net::UnixDatagram>> {
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let parent_s = parent.to_string_lossy();
+        crun_utils::ensure_directory(
+            parent_s.as_ref(),
+            libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
+            false,
+        )
+        .map_err(|e| Error::Message(e.to_string()))?;
+    }
+    let sock = std::os::unix::net::UnixDatagram::bind(path)
+        .map_err(|e| Error::Message(format!("bind notify socket `{}`: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777));
+    }
+    Ok(Some(sock))
+}
+
+/// C start notify loop: poll for READY=1; exit early if the container dies.
+fn wait_notify_ready_or_exit(
+    sock: &std::os::unix::net::UnixDatagram,
+    status: &crate::status::StatusFile,
+) -> Result<()> {
+    use crun_linux::recv_ready;
+
+    sock.set_nonblocking(true)
+        .map_err(|e| Error::Message(format!("set nonblocking: {e}")))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match recv_ready(sock) {
+            Ok(true) => {
+                let _ = sock.set_nonblocking(false);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let _ = sock.set_nonblocking(false);
+                return Err(Error::Message(e.to_string()));
+            }
+        }
+        if !crate::status::check_pid_valid(status) {
+            let _ = sock.set_nonblocking(false);
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = sock.set_nonblocking(false);
+            return Err(Error::Message(
+                "timed out waiting for READY=1 on notify socket".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
