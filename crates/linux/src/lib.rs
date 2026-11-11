@@ -72,7 +72,8 @@ pub use mount::{
     prepare_userns_bind_mount_fds, unmount_host_mntns_rootfs,
 };
 pub use mount_flags::{
-    ExtraMountFlags, ParsedMountOptions, is_bind_mount, ms, parse_mount_options,
+    ExtraMountFlags, ParsedMountOptions, cleared_mount_flags, get_bind_mount_locked_flags,
+    is_bind_mount, ms, parse_mount_options,
 };
 pub use namespace::{
     NamespaceError, NamespaceSpec, clone_flags, enter_cgroup_ns, enter_namespace_fds,

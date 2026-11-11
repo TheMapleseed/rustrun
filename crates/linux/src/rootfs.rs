@@ -250,6 +250,11 @@ fn in_user_namespace() -> bool {
     crate::userns::check_running_in_user_namespace().unwrap_or(false)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn in_user_namespace() -> bool {
+    false
+}
+
 /// C: reopen destination before a tmpfs mount so contents can be copied up.
 #[cfg(target_os = "linux")]
 fn open_tmpcopyup_source(
@@ -794,6 +799,16 @@ pub fn apply_mount_with_opts(
     }
 
     if bind {
+        // C `get_bind_mount_locked_flags`: in a userns, keep source lock flags
+        // that options did not clear (kernel forbids dropping them).
+        if options.has_flag_options && in_user_namespace() {
+            let locked = crate::mount_flags::get_bind_mount_locked_flags(
+                source,
+                preopened_source,
+                m.options.as_deref().unwrap_or(&[]),
+            );
+            options.flags |= locked;
+        }
         // C: only materialize when the source is a symlink (`S_ISLNK`); otherwise
         // fall through to a normal bind mount.
         if copy_symlink {

@@ -145,6 +145,62 @@ pub fn is_bind_mount(options: Option<&[String]>) -> (bool, bool, bool) {
     (is_bind, recursive, src_nofollow)
 }
 
+/// Flags explicitly cleared by mount options (C loop in `get_bind_mount_locked_flags`).
+///
+/// Skips recursive (`r*`) option variants, matching C `OPTION_RECURSIVE`.
+pub fn cleared_mount_flags(options: &[String]) -> u64 {
+    let mut cleared = 0u64;
+    for opt in options {
+        let Some(o) = lookup(opt) else {
+            continue;
+        };
+        if o.extra.contains(ExtraMountFlags::RECURSIVE) {
+            continue;
+        }
+        if o.clear {
+            cleared |= o.flags;
+        } else {
+            cleared &= !o.flags;
+        }
+    }
+    cleared
+}
+
+/// C `get_bind_mount_locked_flags` — in a userns, keep source `ro/nosuid/nodev/noexec`
+/// that the mount options did not clear (kernel forbids dropping them on inherited mounts).
+#[cfg(target_os = "linux")]
+pub fn get_bind_mount_locked_flags(
+    source: &str,
+    source_fd: Option<&std::os::fd::OwnedFd>,
+    options: &[String],
+) -> u64 {
+    use std::os::fd::AsFd;
+
+    use libcrun_sys::rustix::fs::{fstatfs, statfs};
+
+    let sfs = if let Some(fd) = source_fd {
+        fstatfs(fd.as_fd()).ok()
+    } else {
+        statfs(source).ok()
+    };
+    let Some(sfs) = sfs else {
+        return 0;
+    };
+    let src_flags = sfs.f_flags as u64;
+    let lockable = ms::RDONLY | ms::NOSUID | ms::NODEV | ms::NOEXEC;
+    let cleared = cleared_mount_flags(options);
+    src_flags & lockable & !cleared
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn get_bind_mount_locked_flags(
+    _source: &str,
+    _source_fd: Option<&std::os::fd::OwnedFd>,
+    _options: &[String],
+) -> u64 {
+    0
+}
+
 /// Parse OCI mount options into kernel flags + leftover data strings.
 pub fn parse_mount_options(options: &[String]) -> ParsedMountOptions {
     let mut out = ParsedMountOptions::default();
@@ -207,5 +263,15 @@ mod tests {
         );
         assert_eq!(is_bind_mount(Some(&["ro".into()])), (false, false, false));
         assert_eq!(is_bind_mount(Some(&["bind".into()])), (true, false, false));
+    }
+
+    #[test]
+    fn cleared_flags_track_rw_dev() {
+        let cleared = cleared_mount_flags(&["ro".into(), "rw".into(), "dev".into()]);
+        assert_eq!(cleared & ms::RDONLY, ms::RDONLY);
+        assert_eq!(cleared & ms::NODEV, ms::NODEV);
+        // Recursive clears are ignored.
+        let cleared = cleared_mount_flags(&["rrw".into()]);
+        assert_eq!(cleared, 0);
     }
 }
