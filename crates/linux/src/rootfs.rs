@@ -164,6 +164,100 @@ fn in_user_namespace() -> bool {
     crate::userns::check_running_in_user_namespace().unwrap_or(false)
 }
 
+/// C: reopen destination before a tmpfs mount so contents can be copied up.
+#[cfg(target_os = "linux")]
+fn open_tmpcopyup_source(
+    dest_s: &str,
+    target: &Path,
+    fstype: &str,
+    want: bool,
+) -> Result<Option<OwnedFd>, RootfsError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+    use libcrun_sys::rustix::io::Errno;
+
+    if !want {
+        return Ok(None);
+    }
+    if fstype != "tmpfs" {
+        return Err(RootfsError::Message(
+            "tmpcopyup can be used only with tmpfs".into(),
+        ));
+    }
+    if dest_s.trim_matches('/').is_empty() {
+        return Err(RootfsError::Message(
+            "tmpcopyup on `/` is not supported".into(),
+        ));
+    }
+    match open(
+        target,
+        OFlags::CLOEXEC | OFlags::RDONLY | OFlags::DIRECTORY,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e) if e == Errno::NOTDIR => Ok(None),
+        Err(e) => Err(RootfsError::Message(format!(
+            "cannot reopen `{}`: {e}",
+            target.display()
+        ))),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_tmpcopyup_source(
+    dest_s: &str,
+    _target: &Path,
+    fstype: &str,
+    want: bool,
+) -> Result<Option<OwnedFd>, RootfsError> {
+    if !want {
+        return Ok(None);
+    }
+    if fstype != "tmpfs" {
+        return Err(RootfsError::Message(
+            "tmpcopyup can be used only with tmpfs".into(),
+        ));
+    }
+    if dest_s.trim_matches('/').is_empty() {
+        return Err(RootfsError::Message(
+            "tmpcopyup on `/` is not supported".into(),
+        ));
+    }
+    Ok(None)
+}
+
+/// C `handle_tmpcopyup` — copy pre-mount directory into the new tmpfs.
+#[cfg(target_os = "linux")]
+fn finish_tmpcopyup(
+    copy_from: Option<OwnedFd>,
+    _rootfs: &Path,
+    target: &str,
+) -> Result<(), RootfsError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+
+    let Some(srcfd) = copy_from else {
+        return Ok(());
+    };
+    let destfd = open(
+        target,
+        OFlags::CLOEXEC | OFlags::DIRECTORY,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        RootfsError::Message(format!("open `{target}` to write for tmpcopyup: {e}"))
+    })?;
+    crun_utils::copy_recursive_fd_to_fd(srcfd, destfd, target, target)
+        .map_err(|e| RootfsError::Message(e.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn finish_tmpcopyup(
+    _copy_from: Option<OwnedFd>,
+    _rootfs: &Path,
+    _target: &str,
+) -> Result<(), RootfsError> {
+    Ok(())
+}
+
 /// Fstype of the topmost mount covering `path`, from `/proc/self/mountinfo`.
 #[cfg(target_os = "linux")]
 fn topmost_fstype(path: &str) -> Option<String> {
@@ -708,6 +802,14 @@ pub fn apply_mount_with_opts(
         "proc" | "sysfs" | "tmpfs" | "devpts" | "mqueue" => {
             let src = if source.is_empty() { fstype } else { source };
             let target_s = target.to_string_lossy();
+            // C `OPTION_TMPCOPYUP`: snapshot destination contents before the
+            // tmpfs mount covers them, then copy back afterward.
+            let copy_from = open_tmpcopyup_source(
+                dest_s,
+                &target,
+                fstype,
+                options.extra.contains(ExtraMountFlags::TMPCOPYUP),
+            )?;
             // Prefer fsopen when possible. Skip when mount-flag options are set
             // without data that fsopen can express (C still uses mount(2) then).
             if opts.prefer_fsopen
@@ -722,6 +824,7 @@ pub fn apply_mount_with_opts(
             {
                 #[cfg(target_os = "linux")]
                 apply_fsopen_mount_flags(&target_s, src, fstype, &options)?;
+                finish_tmpcopyup(copy_from, rootfs, &target_s)?;
                 return Ok(());
             }
             match mount_fs(src, &target_s, fstype, &options) {
@@ -766,6 +869,7 @@ pub fn apply_mount_with_opts(
                 }
                 Err(e) => return Err(e.into()),
             }
+            finish_tmpcopyup(copy_from, rootfs, &target_s)?;
         }
 
         "" => {
