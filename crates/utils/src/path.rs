@@ -170,6 +170,138 @@ pub fn open_cwd(path: impl AsRef<Path>, flags: OFlags, mode: Mode) -> Result<Own
     fs::openat(CWD, path.as_ref(), flags | OFlags::CLOEXEC, mode).map_err(Into::into)
 }
 
+/// Strip trailing `/` characters (C `consume_trailing_slashes`).
+///
+/// An all-slashes input collapses to `"/"`. Empty stays empty.
+pub fn consume_trailing_slashes(path: &str) -> &str {
+    if path.is_empty() {
+        return path;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+/// Ensure `path` exists as a directory under `root_fd` (C `crun_safe_ensure_directory_at`).
+///
+/// Walks components with `mkdirat` + `openat(…|NOFOLLOW|DIRECTORY)`. Does **not**
+/// follow dangling symlinks (cwd path). `..` is bounded by `root_fd`.
+pub fn safe_ensure_directory_at(
+    root_fd: impl AsFd,
+    path: &str,
+    mode: Mode,
+) -> Result<(), PathError> {
+    safe_ensure_at(root_fd, path, mode, true)
+}
+
+/// Ensure `path` exists as a file under `root_fd` (C `crun_safe_ensure_file_at`).
+///
+/// Intermediate components are created as directories; the final component is created
+/// with `O_CREAT|O_NOFOLLOW` when missing.
+pub fn safe_ensure_file_at(root_fd: impl AsFd, path: &str, mode: Mode) -> Result<(), PathError> {
+    safe_ensure_at(root_fd, path, mode, false)
+}
+
+fn safe_ensure_at(
+    root_fd: impl AsFd,
+    path: &str,
+    mode: Mode,
+    as_dir: bool,
+) -> Result<(), PathError> {
+    use libcrun_sys::rustix::io::Errno;
+
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        return Ok(());
+    }
+
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let mut stack: Vec<OwnedFd> = Vec::new();
+
+    for (i, part) in parts.iter().enumerate() {
+        if *part == "." {
+            continue;
+        }
+        if *part == ".." {
+            let _ = stack.pop();
+            continue;
+        }
+        let parent = stack
+            .last()
+            .map(AsFd::as_fd)
+            .unwrap_or_else(|| root_fd.as_fd());
+        let is_last = i + 1 == parts.len();
+
+        if is_last && !as_dir {
+            match fs::openat(
+                parent,
+                *part,
+                OFlags::CREATE
+                    | OFlags::WRONLY
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC
+                    | OFlags::NONBLOCK,
+                Mode::from_bits_truncate(0o700),
+            ) {
+                Ok(_fd) => return Ok(()),
+                Err(e) if e == Errno::LOOP || e == Errno::EXIST || e == Errno::ISDIR => {
+                    // Already present: confirm with NOFOLLOW open.
+                    let _ = fs::openat(
+                        parent,
+                        *part,
+                        path_open_flags() | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(PathError::Message(format!("open `{path}`: {e}")));
+                }
+            }
+        }
+
+        match fs::mkdirat(parent, *part, mode) {
+            Ok(()) => {}
+            Err(e) if e == Errno::EXIST => {}
+            Err(e) => {
+                return Err(PathError::Message(format!("mkdir `{path}`: {e}")));
+            }
+        }
+
+        let next = fs::openat(
+            parent,
+            *part,
+            path_open_flags() | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| PathError::Message(format!("open dir `{path}`: {e}")))?;
+        stack.push(next);
+    }
+    Ok(())
+}
+
+/// `O_PATH` on Linux; plain `RDONLY` elsewhere (no `O_PATH`).
+fn path_open_flags() -> OFlags {
+    #[cfg(target_os = "linux")]
+    {
+        OFlags::PATH
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        OFlags::RDONLY
+    }
+}
+
+/// Open `root` and ensure a relative directory beneath it (ignore-errors helper).
+pub fn safe_ensure_directory_under(root: &Path, rel: &str, mode: Mode) -> Result<(), PathError> {
+    let root_fd = fs::open(
+        root,
+        path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    safe_ensure_directory_at(root_fd, rel, mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +341,29 @@ mod tests {
         assert!(validate_relative_components(Path::new("a/./b")).is_ok());
         let p = join_under(Path::new("/rootfs"), Path::new("a/./b")).unwrap();
         assert_eq!(p, PathBuf::from("/rootfs/a/b"));
+    }
+
+    #[test]
+    fn trailing_slashes() {
+        assert_eq!(consume_trailing_slashes(""), "");
+        assert_eq!(consume_trailing_slashes("/"), "/");
+        assert_eq!(consume_trailing_slashes("///"), "/");
+        assert_eq!(consume_trailing_slashes("/dev///"), "/dev");
+        assert_eq!(consume_trailing_slashes("foo/bar/"), "foo/bar");
+    }
+
+    #[test]
+    fn safe_ensure_directory_creates_nested() {
+        let tmp = std::env::temp_dir().join(format!("crun-safe-ensure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        safe_ensure_directory_under(&tmp, "a/b/c", Mode::from_bits_truncate(0o755)).unwrap();
+        assert!(tmp.join("a/b/c").is_dir());
+        // Idempotent.
+        safe_ensure_directory_under(&tmp, "a/b/c", Mode::from_bits_truncate(0o755)).unwrap();
+        // `..` bounded by root.
+        safe_ensure_directory_under(&tmp, "a/../d", Mode::from_bits_truncate(0o755)).unwrap();
+        assert!(tmp.join("d").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -478,8 +478,7 @@ pub fn create_oci_devices(
             return Err(DeviceError::Message("device path is empty".into()));
         }
         // C `consume_trailing_slashes`.
-        let path = path.trim_end_matches('/');
-        let path = if path.is_empty() { "/" } else { path };
+        let path = crun_utils::consume_trailing_slashes(path);
         let ty = d.r#type.as_deref().unwrap_or("c");
         let kind = match ty.chars().next().unwrap_or('c') {
             'b' => DevKind::Block,
