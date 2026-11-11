@@ -20,7 +20,7 @@ pub use chroot_realpath::chroot_realpath;
 pub use fileio::{
     FileIoError, read_all_fd_with_max_size, read_all_file, set_blocking_fd, write_file,
 };
-pub use fsutil::{dir_p, path_exists};
+pub use fsutil::{create_file_if_missing_at, dir_p, get_file_type_at, path_exists};
 pub use path::{
     PathError, consume_trailing_slashes, join_under, open_cwd, openat_beneath,
     safe_create_and_open_ref_at, safe_create_and_open_ref_under, safe_ensure_directory_at,

@@ -363,23 +363,9 @@ fn create_dev_symlinks(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError>
 /// symlink cannot escape the rootfs.
 #[cfg(target_os = "linux")]
 fn create_console_placeholder(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError> {
-    use libcrun_sys::rustix::fs::{Mode, OFlags, openat};
-    match openat(
-        &devfd,
-        "console",
-        OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::from_bits_truncate(0o620),
-    ) {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            // Existing regular file is fine; anything else (symlink) fails.
-            use libcrun_sys::rustix::fs::{AtFlags, FileType, statat};
-            match statat(&devfd, "console", AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => Ok(()),
-                _ => Err(DeviceError::Message(format!("create file `console`: {e}"))),
-            }
-        }
-    }
+    use libcrun_sys::rustix::fs::Mode;
+    crun_utils::create_file_if_missing_at(&devfd, "console", Mode::from_bits_truncate(0o620))
+        .map_err(|e| DeviceError::Message(e.to_string()))
 }
 
 /// Create the default `/dev/*` nodes under `rootfs` (bind preferred in user ns).

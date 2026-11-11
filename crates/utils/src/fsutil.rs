@@ -1,7 +1,10 @@
-//! Filesystem helpers (C `crun_path_exists` / `crun_dir_p`).
+//! Filesystem helpers (C `crun_path_exists` / `crun_dir_p` / `create_file_if_missing_at`).
 
 use std::io;
+use std::os::fd::AsFd;
 use std::path::Path;
+
+use libcrun_sys::rustix::fs::{AtFlags, FileType, Mode, OFlags, RawMode, openat, statat};
 
 use crate::path::PathError;
 
@@ -31,6 +34,48 @@ pub fn dir_p(path: impl AsRef<Path>, nofollow: bool) -> Result<bool, PathError> 
     Ok(meta.is_dir())
 }
 
+/// C `get_file_type_at` — `statat` mode bits; `nofollow` uses `AT_SYMLINK_NOFOLLOW`.
+pub fn get_file_type_at(
+    dirfd: impl AsFd,
+    nofollow: bool,
+    path: &str,
+) -> Result<RawMode, PathError> {
+    let flags = if nofollow {
+        AtFlags::SYMLINK_NOFOLLOW
+    } else {
+        AtFlags::empty()
+    };
+    let st = statat(dirfd.as_fd(), path, flags)
+        .map_err(|e| PathError::Message(format!("stat `{path}`: {e}")))?;
+    Ok(st.st_mode)
+}
+
+/// C `create_file_if_missing_at` — create with `O_NOFOLLOW|O_NONBLOCK`; existing
+/// regular files succeed, FIFOs/symlinks/etc. fail with the create errno.
+pub fn create_file_if_missing_at(
+    dirfd: impl AsFd,
+    file: &str,
+    mode: Mode,
+) -> Result<(), PathError> {
+    match openat(
+        dirfd.as_fd(),
+        file,
+        OFlags::CLOEXEC | OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        mode,
+    ) {
+        Ok(_fd) => Ok(()),
+        Err(e) => {
+            // On errors, check if the file already exists as a regular file.
+            match get_file_type_at(dirfd.as_fd(), true, file) {
+                Ok(mode_bits) if FileType::from_raw_mode(mode_bits) == FileType::RegularFile => {
+                    Ok(())
+                }
+                _ => Err(PathError::Message(format!("create file `{file}`: {e}"))),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,5 +100,58 @@ mod tests {
             assert_eq!(dir_p("/dev/null", false).ok(), Some(false));
         }
         assert!(dir_p("/hopefully/does/not/really/exist", false).is_err());
+    }
+
+    #[test]
+    fn create_file_if_missing_creates_and_is_idempotent() {
+        use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "crun-create-missing-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dirfd =
+            open(&dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+                .unwrap();
+        let mode = Mode::from_bits_truncate(0o600);
+        create_file_if_missing_at(&dirfd, "f", mode).unwrap();
+        create_file_if_missing_at(&dirfd, "f", mode).unwrap();
+        assert!(dir.join("f").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn create_file_if_missing_rejects_fifo() {
+        use libcrun_sys::rustix::fs::{FileType, Mode, OFlags, mknodat, open};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "crun-create-missing-fifo-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dirfd =
+            open(&dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+                .unwrap();
+        mknodat(
+            &dirfd,
+            "fifo",
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o700),
+            0,
+        )
+        .unwrap();
+        let err = create_file_if_missing_at(&dirfd, "fifo", Mode::from_bits_truncate(0o700))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("create file `fifo`"),
+            "unexpected: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
