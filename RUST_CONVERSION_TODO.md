@@ -291,6 +291,7 @@ File: `cgroup-resources.c`.
 
 - [x] **M2.5.1** `cgroup-cgroupfs` backend in Rust (enter/destroy/resources)
 - [x] **M2.5.2** `cgroup-systemd` via zbus `StartTransientUnit` / `StopUnit` (feature `systemd`)
+- [x] **M2.5.2b** `parse_sd_array` + `get_cgroup_scope_path`; annotation `[…]` string arrays
 - [ ] **M2.5.3** Rootless systemd user instance tests
 - [x] **M2.5.4** Feature flag `systemd` on `crun` / `libcrun` / `crun-cgroup`
 

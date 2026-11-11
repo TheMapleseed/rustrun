@@ -50,7 +50,88 @@ pub struct SystemdCgroupStatus {
     pub scope: String,
 }
 
+#[cfg(feature = "systemd")]
 const SYSTEMD_PROPERTY_PREFIX: &str = "org.systemd.property.";
+
+/// Parse one quoted entry from a systemd string-array fragment (C `parse_sd_array`).
+///
+/// `s` is the remainder after `[` or after a previous `,`. Returns `(value, next)`
+/// where `next` is `Some(rest)` after a comma, or `None` at `]` / end.
+pub fn parse_sd_array(s: &str) -> Result<(Option<String>, Option<&str>), CgroupError> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return Ok((None, None));
+    }
+    let bytes = s.as_bytes();
+    let endchr = match bytes[0] {
+        b'\'' | b'"' => bytes[0],
+        _ => {
+            return Err(CgroupError::Message(format!("invalid string `{s}`")));
+        }
+    };
+    let mut i = 1usize;
+    let mut escaped = false;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == endchr && !escaped {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+                return Ok((Some(out), Some(&s[i..])));
+            }
+            if i >= bytes.len() || bytes[i] == b']' {
+                return Ok((Some(out), None));
+            }
+            return Err(CgroupError::Message(format!(
+                "invalid character found `{}`",
+                bytes[i] as char
+            )));
+        }
+        escaped = if c == b'\\' { !escaped } else { false };
+        if !escaped {
+            out.push(c as char);
+        }
+        i += 1;
+    }
+    Err(CgroupError::Message(format!("invalid string `{s}`")))
+}
+
+/// Truncate `cgroup_path` at the directory named `scope` (C `get_cgroup_scope_path`).
+pub fn get_cgroup_scope_path(cgroup_path: &str, scope: &str) -> Option<String> {
+    if cgroup_path.is_empty() {
+        return None;
+    }
+    let bytes = cgroup_path.as_bytes();
+    let Some(mut cur) = bytes.iter().position(|&b| b == b'/') else {
+        return Some(cgroup_path.to_string());
+    };
+    loop {
+        if cur + 1 >= bytes.len() {
+            break;
+        }
+        let Some(rel) = bytes[cur + 1..].iter().position(|&b| b == b'/') else {
+            break;
+        };
+        let next = cur + 1 + rel;
+        let component = &cgroup_path[cur..next];
+        if component == scope {
+            return Some(cgroup_path[..next].to_string());
+        }
+        // C: cur = next; while (*cur == '/') cur++;
+        cur = next;
+        while cur < bytes.len() && bytes[cur] == b'/' {
+            cur += 1;
+        }
+        if cur >= bytes.len() {
+            break;
+        }
+    }
+    Some(cgroup_path.to_string())
+}
 
 /// Move `pid` into a transient systemd scope (feature `systemd`).
 ///
@@ -652,6 +733,21 @@ fn parse_systemd_annotation(
     if let Some(inner) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         return Ok((prop_name, ov(inner)?));
     }
+    if let Some(rest) = value.strip_prefix('[') {
+        let mut parts: Vec<String> = Vec::new();
+        let mut part = rest;
+        loop {
+            let (out, next) = parse_sd_array(part)?;
+            if let Some(s) = out {
+                parts.push(s);
+            }
+            match next {
+                Some(n) => part = n,
+                None => break,
+            }
+        }
+        return Ok((prop_name, ov(parts)?));
+    }
     for (prefix, parse) in [
         ("uint64 ", AnnotationKind::U64),
         ("int64 ", AnnotationKind::I64),
@@ -886,6 +982,52 @@ mod tests {
         assert_eq!(name, "Foo");
         let (name, _) = parse_systemd_annotation("Bar", "'hello'").unwrap();
         assert_eq!(name, "Bar");
+        let (name, _) =
+            parse_systemd_annotation("Wants", "['firewalld.service', 'foo.service']").unwrap();
+        assert_eq!(name, "Wants");
+    }
+
+    #[test]
+    fn parse_sd_array_cases() {
+        // Mirrors `tests/tests_libcrun_utils.c` test_parse_sd_array.
+        let (out, next) = parse_sd_array("       'firewalld.service'    ").unwrap();
+        assert_eq!(out.as_deref(), Some("firewalld.service"));
+        assert!(next.is_none());
+
+        let (out, next) = parse_sd_array("'fir\\ewalld.ser\\vi\\ce']").unwrap();
+        assert_eq!(out.as_deref(), Some("firewalld.service"));
+        assert!(next.is_none());
+
+        let (out, next) = parse_sd_array("'fi\\rew\\alld.s\\erv\\ice', 'foo.service']").unwrap();
+        assert_eq!(out.as_deref(), Some("firewalld.service"));
+        assert_eq!(next, Some(" 'foo.service']"));
+    }
+
+    #[test]
+    fn get_cgroup_scope_path_cases() {
+        // Mirrors `tests/tests_libcrun_utils.c` test_get_scope_path.
+        assert_eq!(
+            get_cgroup_scope_path("foo.scope", "foo.scope").as_deref(),
+            Some("foo.scope")
+        );
+        assert_eq!(
+            get_cgroup_scope_path("/foo/bar/user.slice/foo.scope/a/b/c", "foo.scope").as_deref(),
+            Some("/foo/bar/user.slice/foo.scope")
+        );
+        assert_eq!(
+            get_cgroup_scope_path("/foo/bar-foo.scope/user.slice/foo.scope/a/b/c", "foo.scope")
+                .as_deref(),
+            Some("/foo/bar-foo.scope/user.slice/foo.scope")
+        );
+        assert_eq!(
+            get_cgroup_scope_path("/foo/foo.scope-bar/user.slice/foo.scope/a/b/c", "foo.scope")
+                .as_deref(),
+            Some("/foo/foo.scope-bar/user.slice/foo.scope")
+        );
+        assert_eq!(
+            get_cgroup_scope_path("////foo.scope", "foo.scope").as_deref(),
+            Some("////foo.scope")
+        );
     }
 
     #[cfg(feature = "systemd")]

@@ -26,8 +26,8 @@ pub use move_pid::{join_process_to_cgroup, move_process_to_cgroup};
 pub use pids::read_pids_from_path;
 pub use resources::{convert_shares_to_weight, update_cgroup_resources};
 pub use systemd::{
-    SystemdCgroupStatus, destroy_systemd_scope, enter_systemd, scope_and_slice,
-    update_systemd_resources,
+    SystemdCgroupStatus, destroy_systemd_scope, enter_systemd, get_cgroup_scope_path,
+    parse_sd_array, scope_and_slice, update_systemd_resources,
 };
 
 use crun_utils as _;
