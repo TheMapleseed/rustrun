@@ -6,6 +6,7 @@
 
 mod base64;
 mod chroot_realpath;
+mod fileio;
 mod fsutil;
 mod path;
 mod paths;
@@ -15,6 +16,9 @@ mod time;
 
 pub use base64::{base64_decode, decode_b64};
 pub use chroot_realpath::chroot_realpath;
+pub use fileio::{
+    FileIoError, read_all_fd_with_max_size, read_all_file, set_blocking_fd, write_file,
+};
 pub use fsutil::{dir_p, path_exists};
 pub use path::{
     PathError, consume_trailing_slashes, join_under, open_cwd, openat_beneath,

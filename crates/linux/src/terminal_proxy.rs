@@ -60,35 +60,26 @@ pub fn wait_with_terminal_proxy_full(
 ) -> Result<i32, ProxyError> {
     use std::os::fd::AsFd;
 
-    use crun_utils::RingBuffer;
+    use crun_utils::{RingBuffer, set_blocking_fd};
     use libcrun_sys::rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use libcrun_sys::rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
     use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::process::{Signal, kill_process};
     use libcrun_sys::rustix::stdio::{stdin, stdout};
     use libcrun_sys::rustix::termios::{tcgetwinsize, tcsetwinsize};
 
-    fn set_nb(fd: impl AsFd) -> Result<(), ProxyError> {
-        let flags =
-            fcntl_getfl(&fd).map_err(|e| ProxyError::Message(format!("fcntl_getfl: {e}")))?;
-        fcntl_setfl(&fd, flags | OFlags::NONBLOCK)
-            .map_err(|e| ProxyError::Message(format!("fcntl_setfl: {e}")))?;
-        Ok(())
-    }
-
     let _ = libcrun_sys::block_all_signals();
     let sfd = libcrun_sys::create_signalfd()
         .map_err(|e| ProxyError::Message(format!("signalfd: {e}")))?;
 
-    set_nb(master.as_fd())?;
-    let mut stdin_fwd = set_nb(stdin()).is_ok();
-    let _ = set_nb(stdout());
+    set_blocking_fd(master.as_fd(), false).map_err(|e| ProxyError::Message(e.to_string()))?;
+    let mut stdin_fwd = set_blocking_fd(stdin(), false).is_ok();
+    let _ = set_blocking_fd(stdout(), false);
     if let Some(ref sock) = notify {
-        sock.set_nonblocking(true)
+        set_blocking_fd(sock.as_fd(), false)
             .map_err(|e| ProxyError::Message(format!("notify nonblocking: {e}")))?;
     }
     if let Some(fd) = seccomp {
-        set_nb(fd.as_fd())?;
+        set_blocking_fd(fd.as_fd(), false).map_err(|e| ProxyError::Message(e.to_string()))?;
     }
 
     let stdin_fd = stdin();
