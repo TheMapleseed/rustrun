@@ -112,7 +112,16 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         )));
     }
     let mut process = build_process(opts)?;
-    let (annotations, container_process, configured_ns, no_new_keyring, seccomp_cfg, intel_rdt) = {
+    let (
+        annotations,
+        container_process,
+        configured_ns,
+        no_new_keyring,
+        seccomp_cfg,
+        intel_rdt,
+        memory_policy,
+        personality,
+    ) = {
         let config_path = ctx.store().state_dir(id)?.join("config.json");
         match std::fs::read_to_string(&config_path)
             .ok()
@@ -125,8 +134,11 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     .and_then(|l| l.namespaces.as_ref())
                     .map(|list| list.iter().filter_map(|n| n.r#type.clone()).collect())
                     .unwrap_or_default();
-                let seccomp = spec.linux.as_ref().and_then(|l| l.seccomp.clone());
-                let rdt = spec.linux.as_ref().and_then(|l| l.intel_rdt.clone());
+                let linux = spec.linux.as_ref();
+                let seccomp = linux.and_then(|l| l.seccomp.clone());
+                let rdt = linux.and_then(|l| l.intel_rdt.clone());
+                let mem = linux.and_then(|l| l.memory_policy.clone());
+                let persona = linux.and_then(|l| l.personality.clone());
                 (
                     spec.annotations,
                     spec.process,
@@ -134,9 +146,20 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     status.no_new_keyring,
                     seccomp,
                     rdt,
+                    mem,
+                    persona,
                 )
             }
-            None => (None, None, Vec::new(), status.no_new_keyring, None, None),
+            None => (
+                None,
+                None,
+                Vec::new(),
+                status.no_new_keyring,
+                None,
+                None,
+                None,
+                None,
+            ),
         }
     };
     let container_env = container_process
@@ -144,8 +167,8 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         .and_then(|p| p.env.clone())
         .unwrap_or_default();
 
-    // Inherit oom / user / scheduler / io_priority from the container config
-    // when the exec process block omits them (C parity).
+    // Inherit oom / user / scheduler / io_priority / rlimits from the container
+    // config when the exec process block omits them (C parity).
     if let Some(ref cp) = container_process {
         if process.oom_score_adj.is_none() {
             process.oom_score_adj = cp.oom_score_adj;
@@ -165,6 +188,17 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         if process.apparmor_profile.is_none() {
             process.apparmor_profile = cp.apparmor_profile.clone();
         }
+        // C: if process->rlimits_len == 0, use the container config rlimits.
+        if process
+            .rlimits
+            .as_ref()
+            .map(|r| r.is_empty())
+            .unwrap_or(true)
+        {
+            if let Some(ref rl) = cp.rlimits {
+                process.rlimits = Some(rl.clone());
+            }
+        }
     }
 
     if (opts.merge_env || process.env.as_ref().map(|e| e.is_empty()).unwrap_or(true))
@@ -181,6 +215,12 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         }
         process.env = Some(env);
     }
+
+    // C: rlimits + mempolicy before join so the forked child inherits them.
+    if let Some(ref rl) = process.rlimits {
+        crun_linux::set_rlimits(rl).map_err(|e| Error::Message(e.to_string()))?;
+    }
+    crun_linux::set_mempolicy(memory_policy.as_ref()).map_err(|e| Error::Message(e.to_string()))?;
 
     // C: anonymous session keyring + oom before join so the forked child inherits.
     if !ctx.no_new_keyring && !no_new_keyring {
@@ -445,6 +485,11 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                         }
                         crun_linux::apply_process_lsm(&process)
                             .map_err(|e| Error::Message(e.to_string()))?;
+                        // C `libcrun_set_personality` from container linux.personality.
+                        if let Some(ref persona) = personality {
+                            crun_linux::set_personality(persona)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                        }
                         // Affinity already applied by the parent helper.
                         if let Some((ref bpf, ref flags)) = seccomp_bpf {
                             crun_seccomp::load_seccomp_bpf(bpf, flags.as_deref(), None)
