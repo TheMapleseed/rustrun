@@ -602,9 +602,9 @@ fn read_unified_cgroup_pid(pid: i32) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn wait_exec_exit(child: libcrun_sys::rustix::process::Pid) -> Result<i32> {
-    use libcrun_sys::rustix::process::{WaitOptions, waitpid};
+    use libcrun_sys::rustix::process::WaitOptions;
     loop {
-        match waitpid(Some(child), WaitOptions::empty()) {
+        match libcrun_sys::waitpid_ignore_stopped(Some(child), WaitOptions::empty()) {
             Ok(Some((_pid, status))) => {
                 if let Some(code) = status.exit_status() {
                     return Ok(code);
