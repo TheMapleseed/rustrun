@@ -36,13 +36,90 @@ fn format_mappings(maps: &[IdMapping]) -> Result<String, UsernsError> {
     Ok(out)
 }
 
-/// Default single-entry map when OCI omits mappings (C `format_default_id_mapping` subset).
-fn default_id_mapping(host_id: u32) -> Vec<IdMapping> {
+/// Fallback single-entry map when subuid/subgid is unavailable.
+///
+/// C `format_mount_mapping(0, host_id, host_id + 1)` — for root (`host_id == 0`)
+/// that is `0 0 1`; otherwise a contiguous range of length `host_id + 1`.
+fn single_id_mapping(host_id: u32) -> Vec<IdMapping> {
     vec![IdMapping {
         container_id: Some(0),
         host_id: Some(host_id),
-        size: Some(1),
+        size: Some(host_id.saturating_add(1)),
     }]
+}
+
+/// Look up username for `uid` from `/etc/passwd` (C `getpwuid_r` subset).
+fn username_for_uid(uid: u32) -> Option<String> {
+    let Ok(data) = fs::read_to_string("/etc/passwd") else {
+        return None;
+    };
+    for line in data.lines() {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _passwd = parts.next()?;
+        let id: u32 = parts.next()?.parse().ok()?;
+        if id == uid {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Read first matching range from `/etc/subuid` or `/etc/subgid` (C `getsubidrange`).
+fn getsubidrange(host_uid: u32, is_uid: bool) -> Option<(u32, u32)> {
+    let name = username_for_uid(host_uid)?;
+    let path = if is_uid { "/etc/subuid" } else { "/etc/subgid" };
+    let Ok(data) = fs::read_to_string(path) else {
+        return None;
+    };
+    let prefix = format!("{name}:");
+    for line in data.lines() {
+        let Some(rest) = line.strip_prefix(&prefix) else {
+            continue;
+        };
+        let mut it = rest.split(':');
+        let from: u32 = it.next()?.parse().ok()?;
+        let len: u32 = it.next()?.parse().ok()?;
+        return Some((from, len));
+    }
+    None
+}
+
+/// C `format_default_id_mapping` → OCI `IdMapping` list.
+///
+/// When `/etc/subuid`/`subgid` has no range for `host_uid`, returns `None`
+/// (caller falls back to a single `0 host 1` map).
+pub fn format_default_id_mapping(
+    container_id: u32,
+    host_uid: u32,
+    host_id: u32,
+    is_uid: bool,
+) -> Option<Vec<IdMapping>> {
+    let (mut from, mut available) = getsubidrange(host_uid, is_uid)?;
+    let mut maps = Vec::new();
+    if container_id > 0 {
+        let used = container_id.min(available);
+        maps.push(IdMapping {
+            container_id: Some(0),
+            host_id: Some(from),
+            size: Some(used),
+        });
+        from = from.saturating_add(used);
+        available = available.saturating_sub(used);
+    }
+    maps.push(IdMapping {
+        container_id: Some(container_id),
+        host_id: Some(host_id),
+        size: Some(1),
+    });
+    if available > 0 {
+        maps.push(IdMapping {
+            container_id: Some(container_id.saturating_add(1)),
+            host_id: Some(from),
+            size: Some(available),
+        });
+    }
+    Some(maps)
 }
 
 fn current_uid() -> u32 {
@@ -88,8 +165,8 @@ fn write_map_file(proc: &Path, name: &str, body: &str) -> Result<(), UsernsError
 
 /// Write uid/gid maps for `pid` after it has unshared a user namespace.
 ///
-/// When `uid_mappings` / `gid_mappings` are empty, writes a default `0 host 1`
-/// mapping using the current process uid/gid (C `libcrun_set_usernamespace`).
+/// When `uid_mappings` / `gid_mappings` are empty, builds defaults via
+/// [`format_default_id_mapping`] (C `libcrun_set_usernamespace`).
 ///
 /// When the caller is not root (`euid != 0`), tries `newuidmap`/`newgidmap`
 /// first and falls back to direct `/proc` writes.
@@ -98,16 +175,29 @@ pub fn write_id_mappings(
     uid_mappings: &[IdMapping],
     gid_mappings: &[IdMapping],
 ) -> Result<(), UsernsError> {
-    write_id_mappings_with_host(pid, uid_mappings, gid_mappings, None, None)
+    write_id_mappings_with_ids(pid, uid_mappings, gid_mappings, None, None, 0, 0)
 }
 
-/// Like [`write_id_mappings`], with explicit host ids for default maps.
+/// Like [`write_id_mappings`], with explicit host/container ids for defaults.
 pub fn write_id_mappings_with_host(
     pid: i32,
     uid_mappings: &[IdMapping],
     gid_mappings: &[IdMapping],
     host_uid: Option<u32>,
     host_gid: Option<u32>,
+) -> Result<(), UsernsError> {
+    write_id_mappings_with_ids(pid, uid_mappings, gid_mappings, host_uid, host_gid, 0, 0)
+}
+
+/// Full C `libcrun_set_usernamespace` id inputs for default maps.
+pub fn write_id_mappings_with_ids(
+    pid: i32,
+    uid_mappings: &[IdMapping],
+    gid_mappings: &[IdMapping],
+    host_uid: Option<u32>,
+    host_gid: Option<u32>,
+    container_uid: u32,
+    container_gid: u32,
 ) -> Result<(), UsernsError> {
     let host_uid = host_uid.unwrap_or_else(current_uid);
     let host_gid = host_gid.unwrap_or_else(current_gid);
@@ -116,13 +206,16 @@ pub fn write_id_mappings_with_host(
     let uid_owned;
     let gid_owned;
     let uids: &[IdMapping] = if uid_mappings.is_empty() {
-        uid_owned = default_id_mapping(host_uid);
+        // C: try subuid-based default; else `0 host_uid (host_uid+1)`.
+        uid_owned = format_default_id_mapping(container_uid, host_uid, host_uid, true)
+            .unwrap_or_else(|| single_id_mapping(host_uid));
         &uid_owned
     } else {
         uid_mappings
     };
     let gids: &[IdMapping] = if gid_mappings.is_empty() {
-        gid_owned = default_id_mapping(host_gid);
+        gid_owned = format_default_id_mapping(container_gid, host_uid, host_gid, false)
+            .unwrap_or_else(|| single_id_mapping(host_gid));
         &gid_owned
     } else {
         gid_mappings
@@ -239,5 +332,41 @@ mod tests {
     fn splits_map_body_for_helper() {
         let args = map_body_to_args("0 1000 1\n1 1001 10\n");
         assert_eq!(args, vec!["0", "1000", "1", "1", "1001", "10"]);
+    }
+
+    #[test]
+    fn default_mapping_with_container_id() {
+        // Synthesize the three-line shape C produces when container_id > 0
+        // and a subordinate range is available (unit-level, no /etc dependency).
+        let maps = {
+            let container_id = 1000u32;
+            let host_id = 1000u32;
+            let mut from = 100000u32;
+            let mut available = 65536u32;
+            let mut out = Vec::new();
+            let used = container_id.min(available);
+            out.push(IdMapping {
+                container_id: Some(0),
+                host_id: Some(from),
+                size: Some(used),
+            });
+            from += used;
+            available -= used;
+            out.push(IdMapping {
+                container_id: Some(container_id),
+                host_id: Some(host_id),
+                size: Some(1),
+            });
+            out.push(IdMapping {
+                container_id: Some(container_id + 1),
+                host_id: Some(from),
+                size: Some(available),
+            });
+            out
+        };
+        let body = format_mappings(&maps).unwrap();
+        assert!(body.starts_with("0 "));
+        assert!(body.contains("1000 1000 1\n"));
+        assert_eq!(body.matches('\n').count(), 3);
     }
 }

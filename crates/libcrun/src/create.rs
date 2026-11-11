@@ -327,9 +327,9 @@ fn create_linux(
         ApplyMountsOpts, DeferredMounts, PivotMode, apply_deferred_cgroup_mounts,
         apply_deferred_proc_mounts, apply_masked_and_readonly_paths, apply_mounts_with_opts,
         clone_flags, do_pivot_root_with_mode, enter_namespace_fds, enter_namespace_paths,
-        exec_process_with_annotations, needs_pidns_fork, plan_namespaces,
-        precreate_oci_devices_to_dir, setup_devices, should_delay_pidns, unshare_namespaces,
-        write_id_mappings,
+        exec_process_with_annotations, format_default_id_mapping, needs_pidns_fork,
+        plan_namespaces, precreate_oci_devices_to_dir, setup_devices, should_delay_pidns,
+        unshare_namespaces, write_id_mappings_with_ids,
     };
     use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use libcrun_sys::{ForkResult, clone3_or_fork, fork};
@@ -625,18 +625,66 @@ fn create_linux(
                     let linux = prepared.container.spec.linux.as_ref();
                     let uids = linux.and_then(|l| l.uid_mappings.as_deref()).unwrap_or(&[]);
                     let gids = linux.and_then(|l| l.gid_mappings.as_deref()).unwrap_or(&[]);
-                    write_id_mappings(intermediate_pid as i32, uids, gids)
-                        .map_err(|e| Error::Message(e.to_string()))?;
+                    let process_user = prepared
+                        .container
+                        .spec
+                        .process
+                        .as_ref()
+                        .and_then(|p| p.user.as_ref());
+                    let container_uid = process_user.and_then(|u| u.uid).unwrap_or(0);
+                    let container_gid = process_user.and_then(|u| u.gid).unwrap_or(0);
+                    write_id_mappings_with_ids(
+                        intermediate_pid as i32,
+                        uids,
+                        gids,
+                        Some(prepared.container.host_uid),
+                        Some(prepared.container.host_gid),
+                        container_uid,
+                        container_gid,
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))?;
                     // After set_id_init the child is mapped root (host uid from the
                     // containerID 0 entry). Own the state dir so sync files remain writable.
-                    let host_uid = uids
-                        .iter()
-                        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
-                        .and_then(|m| m.host_id);
-                    let host_gid = gids
+                    let default_uids = if uids.is_empty() {
+                        format_default_id_mapping(
+                            container_uid,
+                            prepared.container.host_uid,
+                            prepared.container.host_uid,
+                            true,
+                        )
+                    } else {
+                        None
+                    };
+                    let default_gids = if gids.is_empty() {
+                        format_default_id_mapping(
+                            container_gid,
+                            prepared.container.host_uid,
+                            prepared.container.host_gid,
+                            false,
+                        )
+                    } else {
+                        None
+                    };
+                    let effective_uids = if uids.is_empty() {
+                        default_uids.as_deref().unwrap_or(&[])
+                    } else {
+                        uids
+                    };
+                    let effective_gids = if gids.is_empty() {
+                        default_gids.as_deref().unwrap_or(&[])
+                    } else {
+                        gids
+                    };
+                    let host_uid = effective_uids
                         .iter()
                         .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
                         .and_then(|m| m.host_id)
+                        .or(Some(prepared.container.host_uid));
+                    let host_gid = effective_gids
+                        .iter()
+                        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
+                        .and_then(|m| m.host_id)
+                        .or(Some(prepared.container.host_gid))
                         .or(host_uid);
                     if let (Some(u), Some(g)) = (host_uid, host_gid) {
                         use std::os::unix::fs::chown;
@@ -1906,18 +1954,15 @@ fn wait_for_process(
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
 
-    libcrun_sys::block_all_signals()
-        .map_err(|e| Error::Message(format!("block signals: {e}")))?;
-    let sfd = libcrun_sys::create_signalfd()
-        .map_err(|e| Error::Message(format!("signalfd: {e}")))?;
+    libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
+    let sfd =
+        libcrun_sys::create_signalfd().map_err(|e| Error::Message(format!("signalfd: {e}")))?;
 
     let mut seccomp_ctx = match plugins.as_deref() {
-        Some(spec) if !spec.is_empty() && seccomp_notify.is_some() => {
-            Some(
-                crun_seccomp::load_notify_plugins(spec, &conf)
-                    .map_err(|e| Error::Message(format!("load seccomp notify plugins: {e}")))?,
-            )
-        }
+        Some(spec) if !spec.is_empty() && seccomp_notify.is_some() => Some(
+            crun_seccomp::load_notify_plugins(spec, &conf)
+                .map_err(|e| Error::Message(format!("load seccomp notify plugins: {e}")))?,
+        ),
         _ => None,
     };
 
@@ -1954,9 +1999,7 @@ fn wait_for_process(
         .map_err(|e| Error::Message(format!("epoll_ctl seccomp: {e}")))?;
     }
 
-    if !detach
-        && let Some(code) = try_reap_container(child)?
-    {
+    if !detach && let Some(code) = try_reap_container(child)? {
         return Ok(code);
     }
 
@@ -1973,9 +2016,7 @@ fn wait_for_process(
                         continue;
                     };
                     if sig == Signal::CHILD {
-                        if !detach
-                            && let Some(code) = try_reap_container(child)?
-                        {
+                        if !detach && let Some(code) = try_reap_container(child)? {
                             return Ok(code);
                         }
                     } else if sig == Signal::WINCH {
@@ -2004,9 +2045,7 @@ fn wait_for_process(
                 EV_SECCOMP => {
                     if let Some(ref fd) = seccomp_notify {
                         let raw = fd.as_raw_fd();
-                        if let Err(e) =
-                            crun_seccomp::handle_notify(seccomp_ctx.as_mut(), raw)
-                        {
+                        if let Err(e) = crun_seccomp::handle_notify(seccomp_ctx.as_mut(), raw) {
                             return Err(Error::Message(format!("seccomp notify: {e}")));
                         }
                     }

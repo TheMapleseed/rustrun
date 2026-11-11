@@ -104,7 +104,10 @@ pub use terminal::{
 };
 pub use terminal_proxy::{ProxyError, wait_with_terminal_proxy, wait_with_terminal_proxy_notify};
 pub use timens::{TimensError, apply_time_offsets};
-pub use userns::{UsernsError, set_id_init, write_id_mappings, write_id_mappings_with_host};
+pub use userns::{
+    UsernsError, format_default_id_mapping, set_id_init, write_id_mappings,
+    write_id_mappings_with_host, write_id_mappings_with_ids,
+};
 
 use crun_utils as _;
 use libcrun_sys as _;
