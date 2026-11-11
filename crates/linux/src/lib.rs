@@ -100,7 +100,7 @@ pub use scheduler::{
     cpuset_string_to_bitmask, reset_cpu_affinity, set_cpu_affinity_from_string, set_scheduler,
 };
 pub use signal::{SignalError, kill_cgroup_procs, kill_pid, parse_signal, parse_signal_number};
-pub use sysctl::{SysctlError, set_oom_score_adj, set_sysctl};
+pub use sysctl::{SysctlError, set_oom_score_adj, set_sysctl, sysctl_key_to_proc_path};
 pub use terminal::{
     TerminalError, new_terminal, send_master_to_console_socket, set_terminal, setup_size,
 };

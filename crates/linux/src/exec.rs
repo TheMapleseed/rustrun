@@ -128,19 +128,44 @@ pub fn exec_process_with_annotations(
     }
     debug_assert!(chdir_done);
 
-    let mut cmd = Command::new(OsStr::new(&args[0]));
+    let env = env_map(process);
+    let path_env = env.get("PATH").map(String::as_str);
+    // C `find_executable`: prefer resolving before exec so errors match C and
+    // relative argv0 is found via the container PATH (not the host).
+    let exec_path = match crun_utils::find_executable(&args[0], Some(cwd), path_env) {
+        Ok(p) => p,
+        Err(e) => {
+            // C retries after setuid when the first lookup failed for a reason
+            // other than ENOENT (e.g. NFS + CAP_DAC_OVERRIDE). We already dropped
+            // caps; surface the error. Custom handlers may pass argv0 as-is.
+            // C: custom handlers may pass argv0 even when `+x` is missing (e.g. wasm).
+            let allow_raw = annotations.is_some_and(|a| {
+                a.get("run.oci.handler")
+                    .is_some_and(|v| v.as_ref().is_some_and(|s| !s.is_empty()))
+            });
+            if allow_raw && !args[0].is_empty() {
+                args[0].clone()
+            } else {
+                return Err(ExecError::Message(e.to_string()));
+            }
+        }
+    };
+
+    let mut cmd = Command::new(OsStr::new(&exec_path));
+    // Keep argv[0] as specified by the OCI process (C passes original argv).
+    cmd.arg0(OsStr::new(&args[0]));
     if args.len() > 1 {
         cmd.args(&args[1..]);
     }
     cmd.env_clear();
-    for (k, v) in env_map(process) {
+    for (k, v) in env {
         cmd.env(k, v);
     }
     // cwd already applied via safe_chdir; keep Command consistent.
     cmd.current_dir(".");
 
     let err = cmd.exec();
-    Err(ExecError::Message(format!("exec `{}`: {err}", args[0])))
+    Err(ExecError::Message(format!("exec `{exec_path}`: {err}")))
 }
 
 /// Close fds ≥ `preserve_fds + 3` before exec (C `mark_or_close_fds_ge_than`).
