@@ -1,4 +1,6 @@
 //! Signal name parsing and process kill helpers (safe rustix).
+//!
+//! Parity target: C `str2sig` in `signals.perf` / `signals.c`.
 
 use libcrun_sys::rustix::process::{self, Pid, Signal};
 
@@ -21,8 +23,15 @@ impl std::fmt::Display for SignalError {
 
 impl std::error::Error for SignalError {}
 
-/// Parse OCI/crun signal strings (`TERM`, `SIGTERM`, `15`, …) into a rustix `Signal`.
-pub fn parse_signal(name: &str) -> Result<Signal, SignalError> {
+/// Fixed realtime bounds from C `signals.perf` (not glibc `SIGRTMIN()`).
+const RTMIN: i32 = 34;
+const RTMAX: i32 = 64;
+
+/// Parse OCI/crun signal strings into a raw number (C `str2sig`).
+///
+/// Names are case-sensitive uppercase after an optional `SIG` prefix. Realtime
+/// forms `RTMIN`/`RTMAX` with optional `+N`/`-N` use the fixed table values.
+pub fn parse_signal_number(name: &str) -> Result<i32, SignalError> {
     let mut n = name.trim();
     if n.is_empty() {
         return Err(SignalError::Unknown(name.to_string()));
@@ -30,40 +39,51 @@ pub fn parse_signal(name: &str) -> Result<Signal, SignalError> {
     if let Some(rest) = n.strip_prefix("SIG") {
         n = rest;
     }
-    if let Ok(num) = n.parse::<i32>() {
-        return Signal::from_named_raw(num).ok_or_else(|| SignalError::Unknown(name.to_string()));
+    if n.is_empty() {
+        return Err(SignalError::Unknown(name.to_string()));
     }
-    let upper = n.to_ascii_uppercase();
-    match upper.as_str() {
-        "HUP" => Ok(Signal::HUP),
-        "INT" => Ok(Signal::INT),
-        "QUIT" => Ok(Signal::QUIT),
-        "ILL" => Ok(Signal::ILL),
-        "TRAP" => Ok(Signal::TRAP),
-        "ABRT" | "IOT" | "ABORT" => Ok(Signal::ABORT),
-        "BUS" => Ok(Signal::BUS),
-        "FPE" => Ok(Signal::FPE),
-        "KILL" => Ok(Signal::KILL),
-        "USR1" => Ok(Signal::USR1),
-        "SEGV" => Ok(Signal::SEGV),
-        "USR2" => Ok(Signal::USR2),
-        "PIPE" => Ok(Signal::PIPE),
-        "ALRM" | "ALARM" => Ok(Signal::ALARM),
-        "TERM" => Ok(Signal::TERM),
-        "CHLD" | "CHILD" => Ok(Signal::CHILD),
-        "CONT" => Ok(Signal::CONT),
-        "STOP" => Ok(Signal::STOP),
-        "TSTP" => Ok(Signal::TSTP),
-        "TTIN" => Ok(Signal::TTIN),
-        "TTOU" => Ok(Signal::TTOU),
-        "URG" => Ok(Signal::URG),
-        "XCPU" => Ok(Signal::XCPU),
-        "XFSZ" => Ok(Signal::XFSZ),
-        "VTALRM" => Ok(Signal::VTALARM),
-        "PROF" => Ok(Signal::PROF),
-        "WINCH" => Ok(Signal::WINCH),
+
+    if let Some(v) = parse_realtime(n) {
+        return Ok(v);
+    }
+
+    if n.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) {
+        return n
+            .parse::<i32>()
+            .map_err(|_| SignalError::Unknown(name.to_string()));
+    }
+
+    // C gperf table is uppercase-only (case-sensitive).
+    let sig = match n {
+        "HUP" => Signal::HUP,
+        "INT" => Signal::INT,
+        "QUIT" => Signal::QUIT,
+        "ILL" => Signal::ILL,
+        "TRAP" => Signal::TRAP,
+        "ABRT" | "IOT" | "ABORT" => Signal::ABORT,
+        "BUS" => Signal::BUS,
+        "FPE" => Signal::FPE,
+        "KILL" => Signal::KILL,
+        "USR1" => Signal::USR1,
+        "SEGV" => Signal::SEGV,
+        "USR2" => Signal::USR2,
+        "PIPE" => Signal::PIPE,
+        "ALRM" | "ALARM" => Signal::ALARM,
+        "TERM" => Signal::TERM,
+        "CHLD" | "CHILD" => Signal::CHILD,
+        "CONT" => Signal::CONT,
+        "STOP" => Signal::STOP,
+        "TSTP" => Signal::TSTP,
+        "TTIN" => Signal::TTIN,
+        "TTOU" => Signal::TTOU,
+        "URG" => Signal::URG,
+        "XCPU" => Signal::XCPU,
+        "XFSZ" => Signal::XFSZ,
+        "VTALRM" => Signal::VTALARM,
+        "PROF" => Signal::PROF,
+        "WINCH" => Signal::WINCH,
         #[cfg(not(any(target_os = "haiku", target_os = "vita")))]
-        "IO" | "POLL" => Ok(Signal::IO),
+        "IO" | "POLL" => Signal::IO,
         #[cfg(not(any(
             target_os = "macos",
             target_os = "ios",
@@ -74,10 +94,51 @@ pub fn parse_signal(name: &str) -> Result<Signal, SignalError> {
             target_os = "haiku",
             target_os = "vita"
         )))]
-        "PWR" => Ok(Signal::POWER),
-        "SYS" => Ok(Signal::SYS),
-        _ => Err(SignalError::Unknown(name.to_string())),
+        "PWR" => Signal::POWER,
+        "SYS" => Signal::SYS,
+        #[cfg(all(
+            target_os = "linux",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips32r6",
+                target_arch = "mips64",
+                target_arch = "mips64r6",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        "STKFLT" => Signal::STKFLT,
+        _ => return Err(SignalError::Unknown(name.to_string())),
+    };
+    Ok(sig.as_raw())
+}
+
+fn parse_realtime(n: &str) -> Option<i32> {
+    if let Some(rest) = n.strip_prefix("RTMIN") {
+        return match rest {
+            "" => Some(RTMIN),
+            r if r.starts_with('+') => r[1..].parse::<i32>().ok().map(|o| RTMIN + o),
+            _ => None,
+        };
     }
+    if let Some(rest) = n.strip_prefix("RTMAX") {
+        return match rest {
+            "" => Some(RTMAX),
+            r if r.starts_with('-') => r[1..].parse::<i32>().ok().map(|o| RTMAX - o),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Parse OCI/crun signal strings (`TERM`, `SIGTERM`, `15`, `RTMIN+1`, …).
+pub fn parse_signal(name: &str) -> Result<Signal, SignalError> {
+    let num = parse_signal_number(name)?;
+    if num == 0 {
+        // kill(2) null signal; rustix `Signal` is NonZero.
+        return Err(SignalError::Unknown(name.to_string()));
+    }
+    libcrun_sys::signal_from_number(num).ok_or_else(|| SignalError::Unknown(name.to_string()))
 }
 
 pub fn kill_pid(pid: i64, sig: Signal) -> Result<(), SignalError> {
@@ -132,6 +193,37 @@ mod tests {
         assert_eq!(parse_signal("TERM").unwrap(), Signal::TERM);
         assert_eq!(parse_signal("SIGKILL").unwrap(), Signal::KILL);
         assert_eq!(parse_signal("9").unwrap(), Signal::KILL);
+        assert_eq!(parse_signal("SIGTERM").unwrap(), Signal::TERM);
         assert!(parse_signal("NOPE").is_err());
+        // C str2sig is case-sensitive.
+        assert!(parse_signal("term").is_err());
+        assert!(parse_signal("Term").is_err());
+        assert!(parse_signal("SIG").is_err());
+        assert!(parse_signal("").is_err());
+    }
+
+    #[test]
+    fn parse_numeric_and_realtime() {
+        assert_eq!(parse_signal_number("15").unwrap(), 15);
+        assert_eq!(parse_signal_number("1").unwrap(), 1);
+        assert_eq!(parse_signal_number("0").unwrap(), 0);
+        assert_eq!(parse_signal_number("64").unwrap(), 64);
+        assert_eq!(parse_signal_number("RTMIN").unwrap(), 34);
+        assert_eq!(parse_signal_number("RTMAX").unwrap(), 64);
+        assert_eq!(parse_signal_number("RTMIN+1").unwrap(), 35);
+        assert_eq!(parse_signal_number("RTMIN+10").unwrap(), 44);
+        assert_eq!(parse_signal_number("RTMAX-1").unwrap(), 63);
+        assert_eq!(parse_signal_number("RTMAX-10").unwrap(), 54);
+        assert_eq!(parse_signal_number("SIGRTMIN").unwrap(), 34);
+        assert_eq!(parse_signal_number("SIGRTMAX-1").unwrap(), 63);
+        assert_eq!(parse_signal("RTMIN+2").unwrap().as_raw(), 36);
+    }
+
+    #[test]
+    fn parse_standard_set() {
+        assert_eq!(parse_signal("ILL").unwrap(), Signal::ILL);
+        assert_eq!(parse_signal("WINCH").unwrap(), Signal::WINCH);
+        assert_eq!(parse_signal("SYS").unwrap(), Signal::SYS);
+        assert_eq!(parse_signal("SIGPROF").unwrap(), Signal::PROF);
     }
 }

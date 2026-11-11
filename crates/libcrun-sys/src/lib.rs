@@ -9,6 +9,9 @@
 
 pub use rustix;
 
+mod signal_num;
+pub use signal_num::signal_from_number;
+
 #[cfg(target_os = "linux")]
 mod linux_affinity;
 #[cfg(target_os = "linux")]

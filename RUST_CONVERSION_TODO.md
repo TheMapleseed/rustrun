@@ -259,7 +259,7 @@ On-disk format must remain compatible with existing state dirs.
 
 - [x] **M2.1.1** Port signal name parsing → `crates/linux` `parse_signal` (rustix `Signal`; numeric via `from_named_raw`)
 - [x] **M2.1.2** `RuntimeContext::{kill,killall}` + `kill_pid` / `kill_cgroup_procs` (hooks/cgroup destroy still incomplete)
-- [ ] **M2.1.3** Tests: `tests/tests_libcrun_signals.c` → Rust; keep Python kill coverage via `test_commands.py` / related
+- [x] **M2.1.3** Tests: `tests/tests_libcrun_signals.c` → Rust (`parse_signal_number` / RTMIN–RTMAX / case-sensitive names); keep Python kill coverage via `test_commands.py` / related
 - [x] **M2.1.4** CLI `crun-rs kill` (`-a` / signal)
 
 ### M2.2 Pause / resume
