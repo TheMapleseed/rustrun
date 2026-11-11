@@ -112,7 +112,7 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         )));
     }
     let mut process = build_process(opts)?;
-    let (annotations, container_process, configured_ns, no_new_keyring, seccomp_cfg) = {
+    let (annotations, container_process, configured_ns, no_new_keyring, seccomp_cfg, intel_rdt) = {
         let config_path = ctx.store().state_dir(id)?.join("config.json");
         match std::fs::read_to_string(&config_path)
             .ok()
@@ -126,15 +126,17 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     .map(|list| list.iter().filter_map(|n| n.r#type.clone()).collect())
                     .unwrap_or_default();
                 let seccomp = spec.linux.as_ref().and_then(|l| l.seccomp.clone());
+                let rdt = spec.linux.as_ref().and_then(|l| l.intel_rdt.clone());
                 (
                     spec.annotations,
                     spec.process,
                     ns,
                     status.no_new_keyring,
                     seccomp,
+                    rdt,
                 )
             }
-            None => (None, None, Vec::new(), status.no_new_keyring, None),
+            None => (None, None, Vec::new(), status.no_new_keyring, None, None),
         }
     };
     let container_env = container_process
@@ -313,6 +315,18 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                         .map_err(|e| kill_gpid(e.to_string()))?;
                 }
             }
+
+            // C `libcrun_apply_intelrdt(..., LIBCRUN_INTELRDT_MOVE)` then
+            // `libcrun_set_io_priority` before unblocking the grandchild.
+            crun_linux::apply_intelrdt(
+                id,
+                intel_rdt.as_ref(),
+                gpid_i32,
+                crun_linux::IntelRdtActions::MOVE,
+            )
+            .map_err(|e| kill_gpid(e.to_string()))?;
+            crun_linux::set_io_priority(gpid_i32, &process)
+                .map_err(|e| kill_gpid(e.to_string()))?;
 
             // Unblock grandchild (C writes sizeof(int) status).
             parent_sock
