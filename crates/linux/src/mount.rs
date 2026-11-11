@@ -309,6 +309,23 @@ pub fn get_bind_mount(
     Err(MountError::Message("get_bind_mount requires Linux".into()))
 }
 
+/// C `get_old_root_fd` — `O_PATH` fd for `/` in the current mount namespace.
+///
+/// Used when absolute host paths need to be opened relative to the
+/// pre-chroot/pivot root (sysfs userns fallback, bind retries).
+#[cfg(target_os = "linux")]
+pub fn get_old_root_fd() -> Result<OwnedFd, MountError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+
+    open("/", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| MountError::Message(format!("open `/`: {e}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn get_old_root_fd() -> Result<OwnedFd, MountError> {
+    Err(MountError::Message("get_old_root_fd requires Linux".into()))
+}
+
 /// C `get_path_in_rootfs` — relative path under `rootfs`, or `None` when the
 /// source is outside the container root (including when rootfs is `/`).
 pub fn get_path_in_rootfs<'a>(rootfs: &std::path::Path, path: &'a str) -> Option<&'a str> {

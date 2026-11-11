@@ -59,6 +59,10 @@ pub struct ApplyMountsOpts<'a> {
     /// OCI mount destinations that already cover a v1 subsystem
     /// (C `find_mount_for` skip list, e.g. `/sys/fs/cgroup/memory`).
     pub cgroup_subsystem_mounts: &'a [&'a str],
+    /// OCI has a mount whose destination is `/sys/fs/cgroup` (C `find_mount_for`).
+    pub has_sys_fs_cgroup_mount: bool,
+    /// That cgroup mount requests `ro` / `rro` (C `mount_option_exists`).
+    pub sys_fs_cgroup_readonly: bool,
 }
 
 /// Mounts held back by [`apply_mounts_with_opts`] for a later phase.
@@ -1234,29 +1238,57 @@ pub fn apply_mount_with_opts(
                     let rdonly = options.flags & ms::RDONLY != 0;
                     #[cfg(target_os = "linux")]
                     {
-                        match crate::mount::get_bind_mount(
-                            None,
-                            "/sys",
-                            true,
-                            rdonly,
-                            false,
-                            ms::PRIVATE,
-                        ) {
-                            Ok(fd) => {
-                                move_bind_onto_dest(&fd, &target, false).map_err(|_| e)?;
+                        use std::os::fd::AsFd;
+                        let orig = e.to_string();
+                        let mut ok = false;
+                        let old_root = crate::mount::get_old_root_fd().ok();
+                        if let Some(ref old_root) = old_root
+                            && let Ok(fd) = crate::mount::get_bind_mount(
+                                Some(old_root.as_fd()),
+                                "sys",
+                                true,
+                                rdonly,
+                                false,
+                                ms::PRIVATE,
+                            )
+                            && move_bind_onto_dest(&fd, &target, false).is_ok()
+                        {
+                            ok = true;
+                        }
+                        if !ok
+                            && let Ok(fd) = crate::mount::get_bind_mount(
+                                None,
+                                "/sys",
+                                true,
+                                rdonly,
+                                false,
+                                ms::PRIVATE,
+                            )
+                            && move_bind_onto_dest(&fd, &target, false).is_ok()
+                        {
+                            ok = true;
+                        }
+                        if !ok {
+                            let mut bind_flags = ms::BIND | ms::REC;
+                            if rdonly {
+                                bind_flags |= ms::RDONLY;
                             }
-                            Err(_) => {
-                                let mut bind_flags = ms::BIND | ms::REC;
-                                if rdonly {
-                                    bind_flags |= ms::RDONLY;
-                                }
-                                let bind = crate::mount_flags::ParsedMountOptions {
-                                    flags: bind_flags,
-                                    has_flag_options: rdonly,
-                                    ..Default::default()
-                                };
-                                mount_bind("/sys", &target_s, &bind).map_err(|_| e)?;
-                            }
+                            let bind = crate::mount_flags::ParsedMountOptions {
+                                flags: bind_flags,
+                                has_flag_options: rdonly,
+                                ..Default::default()
+                            };
+                            let via_old = old_root
+                                .as_ref()
+                                .map(|fd| format!("/proc/self/fd/{}/sys", fd.as_raw_fd()));
+                            let src = via_old.as_deref().unwrap_or("/sys");
+                            mount_bind(src, &target_s, &bind).map_err(|_| {
+                                RootfsError::Message(format!("sysfs userns fallback: {orig}"))
+                            })?;
+                        }
+                        // C: no `/sys/fs/cgroup` mount, or that mount is ro/rro.
+                        if !opts.has_sys_fs_cgroup_mount || opts.sys_fs_cgroup_readonly {
+                            let _ = crate::paths::readonly_path(rootfs, "/sys/fs/cgroup");
                         }
                     }
                     #[cfg(not(target_os = "linux"))]

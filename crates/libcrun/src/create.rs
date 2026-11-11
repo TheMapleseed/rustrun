@@ -1323,12 +1323,8 @@ fn create_linux(
                     crun_cgroup::cgroup_mode().ok(),
                     Some(crun_cgroup::CgroupMode::Legacy | crun_cgroup::CgroupMode::Hybrid)
                 );
-                let cgroup_subsystem_mounts: Vec<&str> = prepared
-                    .container
-                    .spec
-                    .mounts
-                    .as_deref()
-                    .unwrap_or(&[])
+                let mounts_slice = prepared.container.spec.mounts.as_deref().unwrap_or(&[]);
+                let cgroup_subsystem_mounts: Vec<&str> = mounts_slice
                     .iter()
                     .filter_map(|m| {
                         let d = m.destination.as_deref()?;
@@ -1339,6 +1335,17 @@ fn create_linux(
                         }
                     })
                     .collect();
+                let sys_cgroup = mounts_slice.iter().find(|m| {
+                    m.destination.as_deref().is_some_and(|d| {
+                        d == "/sys/fs/cgroup" || d.trim_end_matches('/') == "/sys/fs/cgroup"
+                    })
+                });
+                let has_sys_fs_cgroup_mount = sys_cgroup.is_some();
+                let sys_fs_cgroup_readonly = sys_cgroup.is_some_and(|m| {
+                    m.options
+                        .as_deref()
+                        .is_some_and(|opts| opts.iter().any(|o| o == "ro" || o == "rro"))
+                });
                 let mount_opts = {
                     let ann = prepared.container.spec.annotations.as_ref();
                     let linux = prepared.container.spec.linux.as_ref();
@@ -1355,6 +1362,8 @@ fn create_linux(
                         has_cgroup_ns: false,
                         cgroup_legacy,
                         cgroup_subsystem_mounts: &cgroup_subsystem_mounts,
+                        has_sys_fs_cgroup_mount,
+                        sys_fs_cgroup_readonly,
                     }
                 };
                 if has_mnt {

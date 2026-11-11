@@ -460,6 +460,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b11** `get_cgroup_process` + wire `unified_cgroup_path` into cgroup2 bind fallback after `enter_cgroup_ns`
 - [x] **M3.8.10b12** `do_mount_cgroup_v1` + `libcrun_cgroups_create_symlinks`; `diagnose_mount_failure` umask hint
 - [x] **M3.8.10b13** `reopen_dev_null` fail on fstat/dup2; `mount_flags_from_statfs` for readonly root remount
+- [x] **M3.8.10b14** `get_old_root_fd` for sysfs userns fallback + post-bind `/sys/fs/cgroup` remount
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join
