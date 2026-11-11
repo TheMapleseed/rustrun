@@ -11,6 +11,7 @@ mod enter;
 mod freezer;
 mod mode;
 mod move_pid;
+mod oom;
 mod pids;
 mod resources;
 mod systemd;
@@ -26,6 +27,7 @@ pub use enter::{
 pub use freezer::{ensure_not_frozen, is_frozen, pause, pause_unpause, unpause};
 pub use mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode, detect_cgroup_mode};
 pub use move_pid::{join_process_to_cgroup, move_process_to_cgroup};
+pub use oom::{MEMORY_LIMIT_TOO_LOW, cgroup_has_oom, is_memory_limit_too_low, oom_cleanup_message};
 pub use pids::read_pids_from_path;
 pub use resources::{convert_shares_to_weight, update_cgroup_resources};
 pub use systemd::{

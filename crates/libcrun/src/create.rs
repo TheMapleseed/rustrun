@@ -620,6 +620,8 @@ fn create_linux(
             // after a failed prestart hook). Track the init pid separately —
             // `sync_init_pid` is unlinked before hooks run.
             let init_pid_slot = std::cell::Cell::new(Some(intermediate_pid));
+            // Captured for C `cleanup_watch` OOM detection after a failed create.
+            let cgroup_path_slot = std::cell::Cell::new(pre_path.clone().unwrap_or_default());
             let parent_result = (|| -> Result<CreateResult> {
                 let parent_console = console_pair.map(|(a, b)| {
                     drop(b);
@@ -820,6 +822,7 @@ fn create_linux(
                 {
                     cgroup_path = delegated;
                 }
+                cgroup_path_slot.set(cgroup_path.clone());
 
                 // C `chown_cgroups` after enter (unified + userns mapped root).
                 if need_userns && !cgroup_path.is_empty() {
@@ -939,29 +942,45 @@ fn create_linux(
                     seccomp_notify_plugins: plugins_for_wait,
                 })
             })();
-            if parent_result.is_err() {
-                for raw in [init_pid_slot.get(), Some(intermediate_pid)]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(p) = libcrun_sys::rustix::process::Pid::from_raw(raw as i32) {
-                        let _ = libcrun_sys::rustix::process::kill_process(
-                            p,
-                            libcrun_sys::rustix::process::Signal::KILL,
-                        );
-                        let _ = libcrun_sys::waitpid_ignore_stopped(
-                            Some(p),
-                            libcrun_sys::rustix::process::WaitOptions::empty(),
-                        );
+            match parent_result {
+                Ok(ok) => Ok(ok),
+                Err(e) => {
+                    // C `cleanup_watch`: detect OOM before killing init.
+                    let resources = prepared
+                        .container
+                        .spec
+                        .linux
+                        .as_ref()
+                        .and_then(|l| l.resources.as_ref());
+                    let cgroup_hint = cgroup_path_slot.into_inner();
+                    let oom_msg = crun_cgroup::oom_cleanup_message(&cgroup_hint, resources);
+                    for raw in [init_pid_slot.get(), Some(intermediate_pid)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(p) = libcrun_sys::rustix::process::Pid::from_raw(raw as i32) {
+                            let _ = libcrun_sys::rustix::process::kill_process(
+                                p,
+                                libcrun_sys::rustix::process::Signal::KILL,
+                            );
+                            let _ = libcrun_sys::waitpid_ignore_stopped(
+                                Some(p),
+                                libcrun_sys::rustix::process::WaitOptions::empty(),
+                            );
+                        }
+                    }
+                    // C: remove a cgroup we created in precreate when create fails
+                    // before status exists (leave a pre-existing cgroup alone).
+                    if let Some(ref abs) = precreated_cgroup_abs {
+                        let _ = fs::remove_dir(abs);
+                    }
+                    if let Some(hint) = oom_msg {
+                        Err(Error::Message(format!("{hint}: {e}")))
+                    } else {
+                        Err(e)
                     }
                 }
-                // C: remove a cgroup we created in precreate when create fails
-                // before status exists (leave a pre-existing cgroup alone).
-                if let Some(ref abs) = precreated_cgroup_abs {
-                    let _ = fs::remove_dir(abs);
-                }
             }
-            parent_result
         }
         ForkResult::Child => {
             let child_console = console_pair.map(|(a, b)| {
