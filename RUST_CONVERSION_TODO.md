@@ -465,6 +465,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b16** `consume_slashes`; `/dev` force-symlink EBUSY umount peel; masked-dir `maskdir_fd` reuse (`is_empty_ro_tmpfs`)
 - [x] **M3.8.10b17** `cgroup_killall_path` (cgroup.kill + freeze + recurse + threads on SIGKILL); wire delete/killall/destroy
 - [x] **M3.8.10b18** `parse_cpu_max` / `complete_cpu_max`; systemd `append_cpu_quota`
+- [x] **M3.8.10b19** v1 `initialize_cpuset_subsystem` (+ resources) and `initialize_memory_subsystem` on create
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

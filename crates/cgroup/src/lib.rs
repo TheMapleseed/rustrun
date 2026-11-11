@@ -16,6 +16,7 @@ mod oom;
 mod pids;
 mod process;
 mod resources;
+mod setup;
 mod systemd;
 
 pub use chown::chown_cgroups;
@@ -35,6 +36,9 @@ pub use pids::{read_pids_from_path, read_pids_from_path_ex};
 pub use process::get_cgroup_process;
 pub use resources::{
     complete_cpu_max, convert_shares_to_weight, parse_cpu_max, update_cgroup_resources,
+};
+pub use setup::{
+    initialize_cpuset_subsystem, initialize_cpuset_subsystem_resources, initialize_memory_subsystem,
 };
 pub use systemd::{
     SystemdCgroupStatus, destroy_systemd_scope, enter_systemd, get_cgroup_scope_path,

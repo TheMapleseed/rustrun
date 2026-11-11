@@ -259,6 +259,8 @@ fn ensure_cgroup_dir(rel_path: &str, mode: CgroupMode) -> Result<(), CgroupError
                     fs::create_dir_all(&dir).map_err(|e| {
                         CgroupError::Message(format!("create `{}`: {e}", dir.display()))
                     })?;
+                    // C `enter_cgroup_v1_subsystem` after mkdir.
+                    crate::setup::maybe_init_v1_subsystem(sub, &dir)?;
                 }
             }
         }
