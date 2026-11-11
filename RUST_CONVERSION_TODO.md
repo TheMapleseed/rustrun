@@ -456,6 +456,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b7** `chown_cgroups` (delegate file list) after userns cgroup enter
 - [x] **M3.8.10b8** `cgroup_has_oom` / `is_memory_limit_too_low` wired into create `cleanup_watch`
 - [x] **M3.8.10b9** `get_bind_mount_locked_flags` for userns binds (keep source ro/nosuid/nodev/noexec)
+- [x] **M3.8.10b10** `get_path_in_rootfs` bind-from-rootfs; `get_mount_label_how` + mqueue `security.selinux` xattr; legacy destroy via `/proc/self/cgroup`
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

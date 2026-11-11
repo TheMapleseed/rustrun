@@ -51,6 +51,55 @@ fn rmdir_all(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+/// C legacy/hybrid destroy: controllers listed in `/proc/self/cgroup`.
+fn destroy_legacy_controllers(cgroup_path: &str, mode: CgroupMode) -> Result<bool, CgroupError> {
+    let trimmed = cgroup_path.trim_start_matches('/');
+    let content = match fs::read_to_string("/proc/self/cgroup") {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(CgroupError::Message(format!(
+                "read `/proc/self/cgroup`: {e}"
+            )));
+        }
+    };
+    let mut any_busy = false;
+    for line in content.lines() {
+        // `id:controllers:path` — controllers may be `name=systemd` or empty (unified).
+        let Some((_id, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((controllers, _path)) = rest.split_once(':') else {
+            continue;
+        };
+        let mut controller = controllers;
+        if let Some(stripped) = controller.strip_prefix("name=") {
+            controller = stripped;
+        }
+        let subsystem = if controller.is_empty() {
+            "unified"
+        } else {
+            controller
+        };
+        if mode == CgroupMode::Legacy && subsystem == "unified" {
+            continue;
+        }
+        let target = Path::new(CGROUP_ROOT).join(subsystem).join(trimmed);
+        if !target.exists() {
+            continue;
+        }
+        match rmdir_try(&target) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(16) => {
+                let _ = rmdir_all(&target);
+                any_busy = true;
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(any_busy)
+}
+
 fn kill_all_in_cgroup(cgroup_path: &str) {
     if let Ok(pids) = read_pids_from_path(cgroup_path, true) {
         for pid in pids {
@@ -99,29 +148,9 @@ pub fn destroy_cgroup_path(cgroup_path: &str) -> Result<(), CgroupError> {
                 }
             }
             CgroupMode::Legacy | CgroupMode::Hybrid => {
-                let trimmed = cgroup_path.trim_start_matches('/');
-                let mut any_busy = false;
-                if let Ok(entries) = fs::read_dir(CGROUP_ROOT) {
-                    for entry in entries.flatten() {
-                        let sub = entry.path();
-                        if !sub.is_dir() {
-                            continue;
-                        }
-                        let target = sub.join(trimmed);
-                        if !target.exists() {
-                            continue;
-                        }
-                        match rmdir_try(&target) {
-                            Ok(()) => {}
-                            Err(e) if e.raw_os_error() == Some(16) => {
-                                let _ = rmdir_all(&target);
-                                any_busy = true;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-                any_busy
+                // C iterates controllers from `/proc/self/cgroup`, not every
+                // directory under CGROUP_ROOT (skips unified on legacy).
+                destroy_legacy_controllers(cgroup_path, mode)?
             }
         };
 

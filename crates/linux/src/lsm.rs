@@ -44,6 +44,26 @@ pub fn is_apparmor_enabled() -> bool {
     )
 }
 
+/// C `get_mount_label_how` / LABEL_* for mount labeling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountLabelHow {
+    /// proc/sysfs — no label.
+    None,
+    /// Classic mount data / fsopen context.
+    Mount,
+    /// mqueue — `security.selinux` xattr after mount.
+    Xattr,
+}
+
+/// C `get_mount_label_how`.
+pub fn get_mount_label_how(fstype: &str) -> MountLabelHow {
+    match fstype {
+        "proc" | "sysfs" => MountLabelHow::None,
+        "mqueue" => MountLabelHow::Xattr,
+        _ => MountLabelHow::Mount,
+    }
+}
+
 /// C `add_selinux_mount_label`: append `context_type="label"` to mount data
 /// when SELinux is enabled and `label` is non-empty; otherwise return `data`.
 pub fn add_selinux_mount_label(
@@ -62,6 +82,28 @@ pub fn add_selinux_mount_label(
     } else {
         data.to_string()
     }
+}
+
+/// C `apply_selinux_xattr` — best-effort `security.selinux` on a mount target.
+pub fn apply_selinux_xattr(target: &str, label: Option<&str>) {
+    let Some(label) = label.filter(|l| !l.is_empty()) else {
+        return;
+    };
+    if !is_selinux_enabled() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use libcrun_sys::rustix::fs::{XattrFlags, setxattr};
+        let _ = setxattr(
+            target,
+            "security.selinux",
+            label.as_bytes(),
+            XattrFlags::empty(),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (target, label);
 }
 
 /// Resolve `/proc/self/attr/...` path preferring the scoped LSM interface
@@ -204,6 +246,15 @@ mod tests {
             add_selinux_mount_label(Some("mode=755"), Some(""), "context"),
             "mode=755"
         );
+    }
+
+    #[test]
+    fn mount_label_how_by_fstype() {
+        assert_eq!(get_mount_label_how("proc"), MountLabelHow::None);
+        assert_eq!(get_mount_label_how("sysfs"), MountLabelHow::None);
+        assert_eq!(get_mount_label_how("mqueue"), MountLabelHow::Xattr);
+        assert_eq!(get_mount_label_how("tmpfs"), MountLabelHow::Mount);
+        assert_eq!(get_mount_label_how("bind"), MountLabelHow::Mount);
     }
 
     #[test]

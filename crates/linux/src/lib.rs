@@ -62,13 +62,14 @@ pub use intelrdt::{
 pub use io_priority::{IoPriorityError, set_io_priority};
 pub use keyring::{KeyringError, create_keyring};
 pub use lsm::{
-    LsmError, add_selinux_mount_label, apply_process_lsm, is_apparmor_enabled, is_selinux_enabled,
-    set_apparmor_profile, set_selinux_label,
+    LsmError, MountLabelHow, add_selinux_mount_label, apply_process_lsm, apply_selinux_xattr,
+    get_mount_label_how, is_apparmor_enabled, is_selinux_enabled, set_apparmor_profile,
+    set_selinux_label,
 };
 pub use mempolicy::{MempolicyError, set_mempolicy};
 pub use mount::{
-    MountError, do_bind_mount, get_bind_mount, make_parent_mount_private, mount_bind, mount_fs,
-    mount_id_of, mount_remount, mount_set_propagation, path_under_rootfs,
+    MountError, do_bind_mount, get_bind_mount, get_path_in_rootfs, make_parent_mount_private,
+    mount_bind, mount_fs, mount_id_of, mount_remount, mount_set_propagation, path_under_rootfs,
     prepare_userns_bind_mount_fds, unmount_host_mntns_rootfs,
 };
 pub use mount_flags::{

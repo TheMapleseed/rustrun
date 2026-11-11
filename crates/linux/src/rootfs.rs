@@ -888,6 +888,58 @@ pub fn apply_mount_with_opts(
             }
             return Ok(());
         }
+        // C `get_path_in_rootfs`: bind sources inside the container rootfs must
+        // be opened relative to the rootfs dirfd (sees prior mounts).
+        if let Some(rel) = crate::mount::get_path_in_rootfs(rootfs, source) {
+            let recursive = recursive_bind || options.flags & ms::REC != 0;
+            let prop = if options.propagation != 0 {
+                0
+            } else {
+                ms::PRIVATE
+            };
+            #[cfg(target_os = "linux")]
+            {
+                use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+                use std::os::fd::AsFd;
+                let root_fd = open(
+                    rootfs,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    RootfsError::Message(format!("open rootfs `{}`: {e}", rootfs.display()))
+                })?;
+                let tree = crate::mount::get_bind_mount(
+                    Some(root_fd.as_fd()),
+                    rel,
+                    recursive,
+                    false,
+                    src_nofollow,
+                    prop,
+                )
+                .map_err(|e| RootfsError::Message(format!("open mount source `{source}`: {e}")))?;
+                move_bind_onto_dest(&tree, &target, dest_nofollow)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (rel, recursive, prop);
+                mount_bind(source, &target.to_string_lossy(), &options)?;
+            }
+            let target_s = target.to_string_lossy();
+            let need_remount =
+                options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
+            if need_remount {
+                let remount = crate::mount_flags::ParsedMountOptions {
+                    flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
+                    has_flag_options: true,
+                    ..options.clone()
+                };
+                mount_bind(&target_s, &target_s, &remount)?;
+            } else if options.propagation != 0 {
+                crate::mount::mount_set_propagation(&target_s, options.propagation)?;
+            }
+            return Ok(());
+        }
         // dest-nofollow / src-nofollow: mount(2) follows destination symlinks;
         // use open_tree + move_mount onto an O_NOFOLLOW dest fd (C).
         if dest_nofollow || src_nofollow {
@@ -927,8 +979,11 @@ pub fn apply_mount_with_opts(
         return mount_cgroup_systemd_v1(&target.to_string_lossy(), &options);
     }
 
-    // C `add_selinux_mount_label` for the classic mount(2) data string.
-    if let Some(ctype) = opts.context_type.filter(|c| !c.is_empty()) {
+    let label_how = crate::lsm::get_mount_label_how(fstype);
+    // C `add_selinux_mount_label` only for LABEL_MOUNT (not proc/sysfs/mqueue).
+    if matches!(label_how, crate::lsm::MountLabelHow::Mount)
+        && let Some(ctype) = opts.context_type.filter(|c| !c.is_empty())
+    {
         let joined = options.data.join(",");
         let with_label =
             crate::lsm::add_selinux_mount_label(Some(&joined), opts.mount_label, ctype);
@@ -955,6 +1010,12 @@ pub fn apply_mount_with_opts(
                 fstype,
                 options.extra.contains(ExtraMountFlags::TMPCOPYUP),
             )?;
+            let (fs_ctx_type, fs_ctx_label) =
+                if matches!(label_how, crate::lsm::MountLabelHow::Mount) {
+                    (opts.context_type, opts.mount_label)
+                } else {
+                    (None, None)
+                };
             // Prefer fsopen when possible. Skip when mount-flag options are set
             // without data that fsopen can express (C still uses mount(2) then).
             if opts.prefer_fsopen
@@ -962,13 +1023,16 @@ pub fn apply_mount_with_opts(
                     fstype,
                     src,
                     &target_s,
-                    opts.context_type,
-                    opts.mount_label,
+                    fs_ctx_type,
+                    fs_ctx_label,
                     &options.data,
                 )?
             {
                 #[cfg(target_os = "linux")]
                 apply_fsopen_mount_flags(&target_s, src, fstype, &options)?;
+                if matches!(label_how, crate::lsm::MountLabelHow::Xattr) {
+                    crate::lsm::apply_selinux_xattr(&target_s, opts.mount_label);
+                }
                 finish_tmpcopyup(copy_from, rootfs, &target_s)?;
                 return Ok(());
             }
@@ -1014,6 +1078,9 @@ pub fn apply_mount_with_opts(
                 }
                 Err(e) => return Err(e.into()),
             }
+            if matches!(label_how, crate::lsm::MountLabelHow::Xattr) {
+                crate::lsm::apply_selinux_xattr(&target_s, opts.mount_label);
+            }
             finish_tmpcopyup(copy_from, rootfs, &target_s)?;
         }
 
@@ -1025,13 +1092,19 @@ pub fn apply_mount_with_opts(
         other => {
             let src = if source.is_empty() { other } else { source };
             let target_s = target.to_string_lossy();
+            let (fs_ctx_type, fs_ctx_label) =
+                if matches!(label_how, crate::lsm::MountLabelHow::Mount) {
+                    (opts.context_type, opts.mount_label)
+                } else {
+                    (None, None)
+                };
             if opts.prefer_fsopen
                 && try_fsopen_move(
                     other,
                     src,
                     &target_s,
-                    opts.context_type,
-                    opts.mount_label,
+                    fs_ctx_type,
+                    fs_ctx_label,
                     &options.data,
                 )?
             {
@@ -1043,40 +1116,6 @@ pub fn apply_mount_with_opts(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prepare_sysfs_rejects_nested_path() {
-        let tmp = std::env::temp_dir().join(format!("crun-prep-sysfs-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        let err = prepare_sysfs_or_proc_mount(&tmp, "/nested/proc").unwrap_err();
-        assert!(
-            err.to_string().contains("must be mounted at the root"),
-            "unexpected: {err}"
-        );
-        prepare_sysfs_or_proc_mount(&tmp, "/proc").unwrap();
-        assert!(tmp.join("proc").is_dir());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn check_nofollow_rejects_proc() {
-        use libcrun_sys::rustix::fs::{Mode, OFlags, open};
-        let fd = open(
-            "/proc",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .unwrap();
-        let err = check_valid_no_follow_file_system(&fd, "proc").unwrap_err();
-        assert!(err.to_string().contains("not allowed"), "unexpected: {err}");
-    }
 }
 
 /// Apply all OCI mounts under `rootfs` (best-effort order as given).
@@ -1162,4 +1201,38 @@ pub fn apply_deferred_cgroup_mounts(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_sysfs_rejects_nested_path() {
+        let tmp = std::env::temp_dir().join(format!("crun-prep-sysfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let err = prepare_sysfs_or_proc_mount(&tmp, "/nested/proc").unwrap_err();
+        assert!(
+            err.to_string().contains("must be mounted at the root"),
+            "unexpected: {err}"
+        );
+        prepare_sysfs_or_proc_mount(&tmp, "/proc").unwrap();
+        assert!(tmp.join("proc").is_dir());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_nofollow_rejects_proc() {
+        use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let err = check_valid_no_follow_file_system(&fd, "proc").unwrap_err();
+        assert!(err.to_string().contains("not allowed"), "unexpected: {err}");
+    }
 }

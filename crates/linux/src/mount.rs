@@ -309,20 +309,35 @@ pub fn get_bind_mount(
     Err(MountError::Message("get_bind_mount requires Linux".into()))
 }
 
-/// True when `path` is under `rootfs` (C `get_path_in_rootfs` non-NULL).
-pub fn path_under_rootfs(rootfs: &std::path::Path, path: &str) -> bool {
+/// C `get_path_in_rootfs` — relative path under `rootfs`, or `None` when the
+/// source is outside the container root (including when rootfs is `/`).
+pub fn get_path_in_rootfs<'a>(rootfs: &std::path::Path, path: &'a str) -> Option<&'a str> {
     if path.is_empty() {
-        return false;
+        return None;
     }
     let root = rootfs.to_string_lossy();
     let root = root.trim_end_matches('/');
+    // With `/` as rootfs every path is "in" it; C does nothing special.
     if root.is_empty() {
-        return false;
+        return None;
     }
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    if path == root {
+        return Some(".");
+    }
+    let rest = path.strip_prefix(root)?;
+    if rest.is_empty() {
+        return Some(".");
+    }
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let rel = rest.trim_start_matches('/');
+    Some(if rel.is_empty() { "." } else { rel })
+}
+
+/// True when `path` is under `rootfs` (C `get_path_in_rootfs` non-NULL).
+pub fn path_under_rootfs(rootfs: &std::path::Path, path: &str) -> bool {
+    get_path_in_rootfs(rootfs, path).is_some()
 }
 
 /// C `prepare_and_send_mount_mounts` bind subset: `open_tree` host bind sources
@@ -421,4 +436,30 @@ pub fn do_bind_mount(
         parsed.flags |= ms::BIND;
     }
     mount_bind(source, &target.to_string_lossy(), &parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn get_path_in_rootfs_cases() {
+        let root = Path::new("/var/lib/containers/storage/overlay/abc/merged");
+        assert_eq!(
+            get_path_in_rootfs(root, "/var/lib/containers/storage/overlay/abc/merged/etc"),
+            Some("etc")
+        );
+        assert_eq!(
+            get_path_in_rootfs(root, "/var/lib/containers/storage/overlay/abc/merged"),
+            Some(".")
+        );
+        assert_eq!(get_path_in_rootfs(root, "/etc/passwd"), None);
+        assert_eq!(get_path_in_rootfs(Path::new("/"), "/etc"), None);
+        assert!(path_under_rootfs(
+            root,
+            "/var/lib/containers/storage/overlay/abc/merged/usr"
+        ));
+        assert!(!path_under_rootfs(root, "/usr"));
+    }
 }
