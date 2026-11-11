@@ -23,11 +23,25 @@ impl std::error::Error for ProxyError {}
 /// return the child's exit code.
 ///
 /// Also drains a signalfd (C `wait_for_process`): SIGCHLD reaps, SIGWINCH
-/// resizes the pty, other signals are forwarded to the child.
+/// resizes the pty, other signals are forwarded to the child. When
+/// `notify` is set, `READY=1` is forwarded via [`crate::send_sd_notify`].
 #[cfg(target_os = "linux")]
 pub fn wait_with_terminal_proxy(
     child: libcrun_sys::rustix::process::Pid,
     master: OwnedFd,
+) -> Result<i32, ProxyError> {
+    wait_with_terminal_proxy_notify(child, master, None, false)
+}
+
+/// Like [`wait_with_terminal_proxy`], with optional notify socket and detach.
+///
+/// When `detach` is true, return `0` after `READY=1` (C `wait_for_process`).
+#[cfg(target_os = "linux")]
+pub fn wait_with_terminal_proxy_notify(
+    child: libcrun_sys::rustix::process::Pid,
+    master: OwnedFd,
+    notify: Option<std::os::unix::net::UnixDatagram>,
+    detach: bool,
 ) -> Result<i32, ProxyError> {
     use std::os::fd::AsFd;
 
@@ -54,6 +68,10 @@ pub fn wait_with_terminal_proxy(
     set_nb(master.as_fd())?;
     let mut stdin_fwd = set_nb(stdin()).is_ok();
     let _ = set_nb(stdout());
+    if let Some(ref sock) = notify {
+        sock.set_nonblocking(true)
+            .map_err(|e| ProxyError::Message(format!("notify nonblocking: {e}")))?;
+    }
 
     let stdin_fd = stdin();
     let stdout_fd = stdout();
@@ -70,8 +88,12 @@ pub fn wait_with_terminal_proxy(
         tv_nsec: 50_000_000,
     };
 
+    if detach && notify.is_none() {
+        return Ok(0);
+    }
+
     loop {
-        if let Some(code) = try_reap(child)? {
+        if !detach && let Some(code) = try_reap(child)? {
             flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
             return Ok(code);
         }
@@ -87,9 +109,14 @@ pub fn wait_with_terminal_proxy(
             }
         }
 
-        let mut fds = Vec::with_capacity(5);
+        let mut fds = Vec::with_capacity(6);
         // Index 0 is always the signalfd so revents checks stay stable.
         fds.push(PollFd::new(&sfd, PollFlags::IN));
+        let mut notify_idx = None;
+        if let Some(ref sock) = notify {
+            notify_idx = Some(fds.len());
+            fds.push(PollFd::new(sock, PollFlags::IN));
+        }
         let mut master_idx = None;
         if master_open {
             let mut ev = PollFlags::empty();
@@ -122,7 +149,7 @@ pub fn wait_with_terminal_proxy(
                 Ok(signo) => {
                     if let Some(sig) = Signal::from_named_raw(signo as i32) {
                         if sig == Signal::CHILD {
-                            if let Some(code) = try_reap(child)? {
+                            if !detach && let Some(code) = try_reap(child)? {
                                 flush_channel(&mut from_terminal, master.as_fd(), stdout_fd);
                                 return Ok(code);
                             }
@@ -137,6 +164,25 @@ pub fn wait_with_terminal_proxy(
                 }
                 Err(e) if e == Errno::AGAIN || e == Errno::INTR => {}
                 Err(e) => return Err(ProxyError::Message(format!("read signalfd: {e}"))),
+            }
+        }
+
+        if let Some(idx) = notify_idx
+            && fds[idx].revents().contains(PollFlags::IN)
+            && let Some(ref sock) = notify
+        {
+            match crate::recv_ready(sock) {
+                Ok(true) => {
+                    crate::send_sd_notify("READY=1");
+                    if detach {
+                        return Ok(0);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) if detach => {
+                    return Err(ProxyError::Message(e.to_string()));
+                }
+                Err(_) => {}
             }
         }
 
@@ -181,6 +227,16 @@ pub fn wait_with_terminal_proxy(
 
 #[cfg(not(target_os = "linux"))]
 pub fn wait_with_terminal_proxy(_child: i32, _master: OwnedFd) -> Result<i32, ProxyError> {
+    Err(ProxyError::Message("terminal proxy requires Linux".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn wait_with_terminal_proxy_notify(
+    _child: i32,
+    _master: OwnedFd,
+    _notify: Option<std::os::unix::net::UnixDatagram>,
+    _detach: bool,
+) -> Result<i32, ProxyError> {
     Err(ProxyError::Message("terminal proxy requires Linux".into()))
 }
 

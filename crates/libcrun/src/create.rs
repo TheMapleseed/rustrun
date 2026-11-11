@@ -2036,21 +2036,14 @@ fn wait_container_exit_maybe_tty(
     let Some(master) = master else {
         return wait_for_process(pid, detach, notify_sock, seccomp_notify, plugins, conf);
     };
-    // Terminal proxy path: keep seccomp in a helper thread; notify READY is
-    // polled best-effort before/while waiting (full epoll merge still open).
+    // Terminal path: seccomp in a helper thread; notify READY drained in the
+    // same poll loop as pty I/O + signalfd (C `wait_for_process`).
     let _notify_thread = spawn_seccomp_notify_thread(seccomp_notify, plugins, conf);
-    if detach {
-        if let Some(ref sock) = notify_sock {
-            crun_linux::wait_ready(sock, std::time::Duration::from_secs(30))
-                .map_err(|e| Error::Message(e.to_string()))?;
-        }
-        return Ok(0);
-    }
-    let _ = notify_sock;
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
-    crun_linux::wait_with_terminal_proxy(child, master).map_err(|e| Error::Message(e.to_string()))
+    crun_linux::wait_with_terminal_proxy_notify(child, master, notify_sock, detach)
+        .map_err(|e| Error::Message(e.to_string()))
 }
 
 #[cfg(target_os = "linux")]
