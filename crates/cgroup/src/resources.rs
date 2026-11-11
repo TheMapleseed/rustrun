@@ -52,6 +52,57 @@ pub fn parse_cpu_max(value: &str) -> Result<(i64, Option<u64>), CgroupError> {
     Ok((quota, Some(period)))
 }
 
+/// C `check_memory_before_update` — refuse a v2 limit at or below current usage.
+pub fn check_memory_before_update(
+    cgroup_path: &str,
+    resources: &LinuxResources,
+) -> Result<(), CgroupError> {
+    let Some(memory) = resources.memory.as_ref() else {
+        return Ok(());
+    };
+    if memory.check_before_update != Some(true) {
+        return Ok(());
+    }
+    if cgroup_path.is_empty() {
+        return Ok(());
+    }
+    if !matches!(cgroup_mode().ok(), Some(CgroupMode::Unified)) {
+        return Ok(());
+    }
+    let dir = Path::new(CGROUP_ROOT).join(cgroup_path.trim_start_matches('/'));
+    let current = fs::read_to_string(dir.join("memory.current")).map_err(|e| {
+        CgroupError::Message(format!("open `{}/memory.current`: {e}", dir.display()))
+    })?;
+    let swap_current = fs::read_to_string(dir.join("memory.swap.current")).map_err(|e| {
+        CgroupError::Message(format!("open `{}/memory.swap.current`: {e}", dir.display()))
+    })?;
+    let val: u64 = current
+        .trim()
+        .parse()
+        .map_err(|_| CgroupError::Message("parse memory.current".into()))?;
+    let val_swap: u64 = swap_current
+        .trim()
+        .parse()
+        .map_err(|_| CgroupError::Message("parse memory.swap.current".into()))?;
+    let mut limit: u64 = 0;
+    if let Some(l) = memory.limit
+        && l >= 0
+    {
+        limit = l as u64;
+    }
+    if let Some(s) = memory.swap
+        && s >= 0
+    {
+        limit = limit.saturating_add(s as u64);
+    }
+    if limit <= val.saturating_add(val_swap) {
+        return Err(CgroupError::Message(
+            "cannot set the memory limit lower than its current usage".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// C `complete_cpu_max` — on unified, fill the missing half of `cpu.max` from the live file.
 pub fn complete_cpu_max(
     cgroup_path: &str,
@@ -486,6 +537,7 @@ pub fn update_cgroup_resources(
     }
 
     let mut resources = resources.clone();
+    check_memory_before_update(cgroup_path, &resources)?;
     complete_cpu_max(cgroup_path, &mut resources)?;
 
     let mode = cgroup_mode()?;
@@ -523,6 +575,27 @@ mod tests {
         assert!(parse_cpu_max("0").is_err());
         assert!(parse_cpu_max("max 100000x").is_err());
         assert!(parse_cpu_max("abc").is_err());
+    }
+
+    #[test]
+    fn check_memory_before_update_noop_without_flag() {
+        let r = LinuxResources {
+            memory: Some(LinuxMemory {
+                limit: Some(1),
+                check_before_update: Some(false),
+                ..LinuxMemory::default()
+            }),
+            ..LinuxResources::default()
+        };
+        assert!(check_memory_before_update("/x", &r).is_ok());
+        let r2 = LinuxResources {
+            memory: Some(LinuxMemory {
+                limit: Some(1),
+                ..LinuxMemory::default()
+            }),
+            ..LinuxResources::default()
+        };
+        assert!(check_memory_before_update("/x", &r2).is_ok());
     }
 
     #[test]

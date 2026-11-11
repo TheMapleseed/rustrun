@@ -215,7 +215,8 @@ impl RuntimeContext {
         let mut resources = crun_oci_spec::LinuxResources::from_json(resources_json)
             .map_err(|e| Error::Message(format!("cannot parse resources: {e}")))?;
         let status = self.store().read_status(id)?;
-        // C `complete_cpu_max` before manager/cgroupfs write.
+        // C `check_memory_before_update` then `complete_cpu_max` before writes.
+        crun_cgroup::check_memory_before_update(&status.cgroup_path, &resources)?;
         crun_cgroup::complete_cpu_max(&status.cgroup_path, &mut resources)?;
         if status.systemd_cgroup && !status.scope.is_empty() {
             // C `libcrun_update_resources_systemd` → SetUnitProperties.
