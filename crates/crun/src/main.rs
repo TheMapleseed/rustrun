@@ -786,6 +786,34 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--cpu-rt-period" => {
+                let Some(v) = need(i) else {
+                    eprintln!("crun update: --cpu-rt-period needs a value");
+                    return ExitCode::from(1);
+                };
+                match check_integer("cpu-rt-period", v) {
+                    Ok(v) => push("cpu", "realtimePeriod", true, v, &mut values),
+                    Err(e) => {
+                        eprintln!("crun update: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                i += 2;
+            }
+            "--cpu-rt-runtime" => {
+                let Some(v) = need(i) else {
+                    eprintln!("crun update: --cpu-rt-runtime needs a value");
+                    return ExitCode::from(1);
+                };
+                match check_integer("cpu-rt-runtime", v) {
+                    Ok(v) => push("cpu", "realtimeRuntime", true, v, &mut values),
+                    Err(e) => {
+                        eprintln!("crun update: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                i += 2;
+            }
             "--cpu-idle" => {
                 let Some(v) = need(i) else {
                     eprintln!("crun update: --cpu-idle needs a value");
@@ -814,6 +842,34 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 };
                 push("cpu", "mems", false, v.to_string(), &mut values);
+                i += 2;
+            }
+            "--kernel-memory" => {
+                let Some(v) = need(i) else {
+                    eprintln!("crun update: --kernel-memory needs a value");
+                    return ExitCode::from(1);
+                };
+                match parse_memory_size("kernel-memory", v) {
+                    Ok(v) => push("memory", "kernel", true, v, &mut values),
+                    Err(e) => {
+                        eprintln!("crun update: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                i += 2;
+            }
+            "--kernel-memory-tcp" => {
+                let Some(v) = need(i) else {
+                    eprintln!("crun update: --kernel-memory-tcp needs a value");
+                    return ExitCode::from(1);
+                };
+                match parse_memory_size("kernel-memory-tcp", v) {
+                    Ok(v) => push("memory", "kernelTCP", true, v, &mut values),
+                    Err(e) => {
+                        eprintln!("crun update: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
                 i += 2;
             }
             "--memory" => {
