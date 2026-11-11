@@ -72,6 +72,10 @@ pub fn clean_l3_cache_schema(l3: &str) -> String {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            // C `for` increment also skips the trailing newline.
+            if i < bytes.len() && bytes[i] == b'\n' {
+                i += 1;
+            }
             continue;
         }
         out.push(bytes[i] as char);
