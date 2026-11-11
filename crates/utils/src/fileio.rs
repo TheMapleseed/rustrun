@@ -100,13 +100,14 @@ fn read_all_fd_internal(
     known_size: Option<u64>,
     max_size: Option<usize>,
 ) -> Result<Vec<u8>, FileIoError> {
-    if let (Some(max), Some(size)) = (max_size, known_size) {
-        if size > 0 && size as usize > max {
-            return Err(FileIoError::TooBig {
-                description: description.to_string(),
-                max,
-            });
-        }
+    if let (Some(max), Some(size)) = (max_size, known_size)
+        && size > 0
+        && size as usize > max
+    {
+        return Err(FileIoError::TooBig {
+            description: description.to_string(),
+            max,
+        });
     }
 
     let size = known_size.unwrap_or(0);
