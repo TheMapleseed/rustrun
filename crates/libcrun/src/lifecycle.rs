@@ -265,4 +265,21 @@ impl RuntimeContext {
         let json = serde_json::Value::Object(root).to_string();
         self.update_from_json(id, &json)
     }
+
+    /// Update Intel RDT L3 / memory-bandwidth schemata (C `libcrun_container_update_intel_rdt`).
+    pub fn update_intel_rdt(
+        &self,
+        id: &str,
+        l3_cache_schema: Option<&str>,
+        mem_bw_schema: Option<&str>,
+    ) -> Result<()> {
+        let config_path = self.store().state_dir(id)?.join("config.json");
+        let json = std::fs::read_to_string(&config_path)?;
+        let Ok(spec) = crate::oci_spec::Spec::from_json(&json) else {
+            return Ok(());
+        };
+        let rdt = spec.linux.as_ref().and_then(|l| l.intel_rdt.as_ref());
+        crun_linux::update_intel_rdt(id, rdt, l3_cache_schema, mem_bw_schema, None)
+            .map_err(|e| Error::Message(e.to_string()))
+    }
 }

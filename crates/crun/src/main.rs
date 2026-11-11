@@ -696,6 +696,8 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
     let mut values: Vec<(String, String, bool, String)> = Vec::new();
     let mut id = None;
     let mut resources_owned: Option<String> = None;
+    let mut l3_cache_schema: Option<String> = None;
+    let mut mem_bw_schema: Option<String> = None;
     let mut i = 0;
 
     while i < args.len() {
@@ -870,6 +872,22 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
                 }
                 i += 2;
             }
+            "--l3-cache-schema" => {
+                let Some(v) = need(i) else {
+                    eprintln!("crun update: --l3-cache-schema needs a value");
+                    return ExitCode::from(1);
+                };
+                l3_cache_schema = Some(v.to_string());
+                i += 2;
+            }
+            "--mem-bw-schema" => {
+                let Some(v) = need(i) else {
+                    eprintln!("crun update: --mem-bw-schema needs a value");
+                    return ExitCode::from(1);
+                };
+                mem_bw_schema = Some(v.to_string());
+                i += 2;
+            }
             s if !s.starts_with('-') && id.is_none() => {
                 id = Some(s);
                 i += 1;
@@ -901,13 +919,21 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
     } else {
         ctx.update_from_values(id, &values)
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+    if let Err(e) = result {
+        eprintln!("crun update: {e}");
+        return ExitCode::from(1);
+    }
+    if l3_cache_schema.is_some() || mem_bw_schema.is_some() {
+        if let Err(e) = ctx.update_intel_rdt(
+            id,
+            l3_cache_schema.as_deref(),
+            mem_bw_schema.as_deref(),
+        ) {
             eprintln!("crun update: {e}");
-            ExitCode::from(1)
+            return ExitCode::from(1);
         }
     }
+    ExitCode::SUCCESS
 }
 
 #[derive(Debug, Default)]
