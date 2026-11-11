@@ -1,5 +1,6 @@
 //! Apply OCI mounts into a prepared rootfs (subset; expand toward C `libcrun_set_mounts`).
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,16 @@ use crun_utils::{join_under, validate_relative_components};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::idmap::IdmapMountMaps;
-use crate::mount::{MountError, mount_bind, mount_fs};
+use crate::mount::{MountError, mount_bind_with_remounts, mount_fs};
+
+#[cfg(target_os = "linux")]
+fn mount_bind(
+    source: &str,
+    target: &str,
+    options: &crate::mount_flags::ParsedMountOptions,
+) -> Result<(), MountError> {
+    mount_bind_with_remounts(source, target, options, None)
+}
 use crate::mount_flags::{ExtraMountFlags, is_bind_mount, ms, parse_mount_options};
 
 #[derive(Debug)]
@@ -63,6 +73,8 @@ pub struct ApplyMountsOpts<'a> {
     pub has_sys_fs_cgroup_mount: bool,
     /// That cgroup mount requests `ro` / `rro` (C `mount_option_exists`).
     pub sys_fs_cgroup_readonly: bool,
+    /// Queue RDONLY remounts until after pivot (C `schedule_or_do_remount`).
+    pub remounts: Option<&'a RefCell<crate::remount::RemountQueue>>,
 }
 
 /// Mounts held back by [`apply_mounts_with_opts`] for a later phase.
@@ -1053,11 +1065,8 @@ pub fn apply_mount_with_opts(
                     flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
                     ..options.clone()
                 };
-                let _ = mount_bind(
-                    &target.to_string_lossy(),
-                    &target.to_string_lossy(),
-                    &remount,
-                );
+                let target_s = target.to_string_lossy();
+                let _ = mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts);
             }
             return Ok(());
         }
@@ -1073,7 +1082,7 @@ pub fn apply_mount_with_opts(
                     has_flag_options: true,
                     ..options.clone()
                 };
-                mount_bind(&target_s, &target_s, &remount)?;
+                mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts)?;
             } else if options.propagation != 0 {
                 crate::mount::mount_set_propagation(&target_s, options.propagation)?;
             }
@@ -1114,7 +1123,12 @@ pub fn apply_mount_with_opts(
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (rel, recursive, prop);
-                mount_bind(source, &target.to_string_lossy(), &options)?;
+                mount_bind_with_remounts(
+                    source,
+                    &target.to_string_lossy(),
+                    &options,
+                    opts.remounts,
+                )?;
             }
             let target_s = target.to_string_lossy();
             let need_remount =
@@ -1125,7 +1139,7 @@ pub fn apply_mount_with_opts(
                     has_flag_options: true,
                     ..options.clone()
                 };
-                mount_bind(&target_s, &target_s, &remount)?;
+                mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts)?;
             } else if options.propagation != 0 {
                 crate::mount::mount_set_propagation(&target_s, options.propagation)?;
             }
@@ -1153,13 +1167,13 @@ pub fn apply_mount_with_opts(
                     has_flag_options: true,
                     ..options.clone()
                 };
-                mount_bind(&target_s, &target_s, &remount)?;
+                mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts)?;
             } else if options.propagation != 0 {
                 crate::mount::mount_set_propagation(&target_s, options.propagation)?;
             }
             return Ok(());
         }
-        mount_bind(source, &target.to_string_lossy(), &options)?;
+        mount_bind_with_remounts(source, &target.to_string_lossy(), &options, opts.remounts)?;
         return Ok(());
     }
 

@@ -1,8 +1,10 @@
 //! Safe mount helpers (Linux). Non-Linux stubs return errors.
 
+use std::cell::RefCell;
 use std::os::fd::OwnedFd;
 
 use crate::mount_flags::{ParsedMountOptions, ms};
+use crate::remount::RemountQueue;
 
 #[derive(Debug)]
 pub enum MountError {
@@ -58,10 +60,22 @@ pub fn mount_bind(
     target: &str,
     options: &ParsedMountOptions,
 ) -> Result<(), MountError> {
+    mount_bind_with_remounts(source, target, options, None)
+}
+
+/// Like [`mount_bind`], optionally deferring RDONLY remounts (C `schedule_or_do_remount`).
+#[cfg(target_os = "linux")]
+pub fn mount_bind_with_remounts(
+    source: &str,
+    target: &str,
+    options: &ParsedMountOptions,
+    remounts: Option<&RefCell<RemountQueue>>,
+) -> Result<(), MountError> {
     use libcrun_sys::rustix::mount;
 
     if options.flags & ms::REMOUNT != 0 {
-        return mount_remount(target, options);
+        let remount_bits = (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC;
+        return finish_remount(target, remount_bits, remounts);
     }
 
     let recursive = options.flags & ms::REC != 0;
@@ -76,13 +90,10 @@ pub fn mount_bind(
 
     // C: remount when any non-bind/propagation flag option was requested
     // (including clears like `dev`/`suid`/`exec`); otherwise keep source flags.
-    // Also remount when callers set flag bits directly (readonlyPaths inherit).
     let remount_bits = (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC;
     let need_remount = options.has_flag_options || options.flags & !(ms::BIND | ms::REC) != 0;
     if need_remount {
-        let flags = to_mount_flags(remount_bits);
-        mount::mount_remount(target, flags, "")
-            .map_err(|e| MountError::Message(format!("remount `{target}`: {e}")))?;
+        finish_remount(target, remount_bits, remounts)?;
     }
 
     if options.propagation != 0 {
@@ -93,6 +104,22 @@ pub fn mount_bind(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn finish_remount(
+    target: &str,
+    remount_bits: u64,
+    remounts: Option<&RefCell<RemountQueue>>,
+) -> Result<(), MountError> {
+    if remount_bits & ms::RDONLY != 0
+        && let Some(q) = remounts
+    {
+        return q.borrow_mut().schedule_or_do(target, remount_bits, true);
+    }
+    let flags = to_mount_flags(remount_bits);
+    libcrun_sys::rustix::mount::mount_remount(target, flags, "")
+        .map_err(|e| MountError::Message(format!("remount `{target}`: {e}")))
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn mount_bind(
     _source: &str,
@@ -100,6 +127,16 @@ pub fn mount_bind(
     _options: &ParsedMountOptions,
 ) -> Result<(), MountError> {
     Err(MountError::Message("mount requires Linux".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_bind_with_remounts(
+    source: &str,
+    target: &str,
+    options: &ParsedMountOptions,
+    _remounts: Option<&RefCell<RemountQueue>>,
+) -> Result<(), MountError> {
+    mount_bind(source, target, options)
 }
 
 /// Apply mount propagation on `target` (C `do_mount` with only propagation flags).

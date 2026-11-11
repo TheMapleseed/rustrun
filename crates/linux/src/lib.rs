@@ -25,6 +25,7 @@ mod paths;
 mod personality;
 mod pidfd;
 mod pivot;
+mod remount;
 mod rlimits;
 mod rootfs;
 mod runtime_mounts;
@@ -69,9 +70,9 @@ pub use lsm::{
 pub use mempolicy::{MempolicyError, set_mempolicy};
 pub use mount::{
     MountError, do_bind_mount, get_bind_mount, get_old_root_fd, get_path_in_rootfs,
-    make_parent_mount_private, mount_bind, mount_fs, mount_id_of, mount_remount,
-    mount_set_propagation, path_under_rootfs, prepare_userns_bind_mount_fds, remount_path_readonly,
-    unmount_host_mntns_rootfs,
+    make_parent_mount_private, mount_bind, mount_bind_with_remounts, mount_fs, mount_id_of,
+    mount_remount, mount_set_propagation, path_under_rootfs, prepare_userns_bind_mount_fds,
+    remount_path_readonly, unmount_host_mntns_rootfs,
 };
 pub use mount_flags::{
     ExtraMountFlags, ParsedMountOptions, cleared_mount_flags, get_bind_mount_locked_flags,
@@ -90,6 +91,7 @@ pub use paths::{PathsError, apply_masked_and_readonly_paths, mask_path, readonly
 pub use personality::{PersonalityError, set_personality};
 pub use pidfd::{PidfdError, handle_pidfd_receiver};
 pub use pivot::{PivotError, PivotMode, do_pivot_root, do_pivot_root_with_mode, reopen_dev_null};
+pub use remount::{DeferredRemount, RemountQueue, do_remount};
 pub use rlimits::{RlimitError, set_rlimits};
 pub use rootfs::{
     ApplyMountsOpts, DeferredMounts, RootfsError, apply_deferred_cgroup_mounts,

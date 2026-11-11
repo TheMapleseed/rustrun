@@ -1346,6 +1346,8 @@ fn create_linux(
                         .as_deref()
                         .is_some_and(|opts| opts.iter().any(|o| o == "ro" || o == "rro"))
                 });
+                // C `private_data->remounts`: RDONLY remounts run after pivot.
+                let remount_queue = std::cell::RefCell::new(crun_linux::RemountQueue::new());
                 let mount_opts = {
                     let ann = prepared.container.spec.annotations.as_ref();
                     let linux = prepared.container.spec.linux.as_ref();
@@ -1364,6 +1366,7 @@ fn create_linux(
                         cgroup_subsystem_mounts: &cgroup_subsystem_mounts,
                         has_sys_fs_cgroup_mount,
                         sys_fs_cgroup_readonly,
+                        remounts: Some(&remount_queue),
                     }
                 };
                 if has_mnt {
@@ -1534,10 +1537,21 @@ fn create_linux(
                         .as_ref()
                         .and_then(|r| r.readonly)
                         == Some(true);
-                    if root_readonly && host_mntns {
-                        let root = rootfs_path.to_string_lossy();
-                        // C inherits nosuid/nodev/… via mount_flags_from_statfs.
-                        let _ = crun_linux::remount_path_readonly(root.as_ref());
+                    if root_readonly {
+                        // C queues readonly root remount (fstatfs flags) until
+                        // finalize_mounts after pivot.
+                        let path = rootfs_path.to_string_lossy();
+                        let mut flags =
+                            crun_linux::ms::BIND | crun_linux::ms::REMOUNT | crun_linux::ms::RDONLY;
+                        #[cfg(target_os = "linux")]
+                        if let Ok(sfs) = libcrun_sys::rustix::fs::statfs(path.as_ref()) {
+                            flags |= crun_linux::mount_flags_from_statfs(sfs.f_flags as u64);
+                            flags |= crun_linux::ms::RDONLY;
+                        }
+                        let _ =
+                            remount_queue
+                                .borrow_mut()
+                                .schedule_or_do(path.as_ref(), flags, true);
                     }
                     // createContainer hooks run after mounts, before pivot (OCI /
                     // C libcrun_finalize_mounts deferred-pivot path).
@@ -1685,21 +1699,11 @@ fn create_linux(
                     .map_err(|e| Error::Message(e.to_string()))?;
                 }
 
-                // Readonly root was remounted on the rootfs path before pivot
-                // for host_mntns. Inside a private mount namespace, also remount
-                // `/` after pivot. EPERM is ignored: nosuid/nodev parents can
-                // lock the mount (C falls back via /proc/self/fd).
-                if has_mnt
-                    && want_newns
-                    && prepared
-                        .container
-                        .spec
-                        .root
-                        .as_ref()
-                        .and_then(|r| r.readonly)
-                        == Some(true)
-                {
-                    let _ = crun_linux::remount_path_readonly("/");
+                // C `finalize_mounts` after pivot — apply queued RDONLY remounts
+                // via kept O_PATH fds (mount_setattr) with mount(2) fallback.
+                if has_mnt {
+                    let queue = remount_queue.replace(crun_linux::RemountQueue::new());
+                    let _ = queue.finalize();
                 }
 
                 if let Some(ref hostname) = prepared.container.spec.hostname {
