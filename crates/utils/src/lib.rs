@@ -6,6 +6,7 @@
 
 mod base64;
 mod chroot_realpath;
+mod fsutil;
 mod path;
 mod paths;
 mod ring_buffer;
@@ -14,6 +15,7 @@ mod time;
 
 pub use base64::{base64_decode, decode_b64};
 pub use chroot_realpath::chroot_realpath;
+pub use fsutil::{dir_p, path_exists};
 pub use path::{
     PathError, consume_trailing_slashes, join_under, open_cwd, openat_beneath,
     safe_ensure_directory_at, safe_ensure_directory_under, safe_ensure_file_at,
