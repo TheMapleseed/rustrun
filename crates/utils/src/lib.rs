@@ -25,10 +25,13 @@ pub use copy_recursive::copy_recursive_fd_to_fd;
 pub use executable::{ExecutableError, find_executable, find_executable_in_dirs};
 pub use passwd::{get_user_name, home_for_uid};
 pub use fileio::{
-    FileIoError, copy_from_fd_to_fd, read_all_fd_with_max_size, read_all_file, safe_write,
-    set_blocking_fd, write_file, write_file_at_with_flags,
+    FileIoError, copy_from_fd_to_fd, read_all_fd_with_max_size, read_all_file, read_all_file_at,
+    safe_write, set_blocking_fd, write_file, write_file_at_with_flags,
 };
-pub use fsutil::{create_file_if_missing_at, dir_p, get_file_type_at, path_exists};
+pub use fsutil::{
+    create_file_if_missing_at, dir_p, dir_p_at, ensure_directory, ensure_directory_at,
+    get_file_type_at, get_realpath_to_file, path_exists, read_dir_entries,
+};
 pub use path::{
     PathError, consume_trailing_slashes, join_under, open_cwd, openat_beneath,
     safe_create_and_open_ref_at, safe_create_and_open_ref_under, safe_ensure_directory_at,

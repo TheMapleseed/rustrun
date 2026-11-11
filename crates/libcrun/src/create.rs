@@ -2165,7 +2165,14 @@ fn open_seccomp_notify_fds(
 fn bind_notify_socket_at(path: &Path) -> Result<Option<std::os::unix::net::UnixDatagram>> {
     let _ = fs::remove_file(path);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        // C `crun_ensure_directory` for the notify parent.
+        let parent_s = parent.to_string_lossy();
+        crun_utils::ensure_directory(
+            parent_s.as_ref(),
+            libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
+            false,
+        )
+        .map_err(|e| Error::Message(e.to_string()))?;
     }
     let sock = std::os::unix::net::UnixDatagram::bind(path)
         .map_err(|e| Error::Message(format!("bind notify socket `{}`: {e}", path.display())))?;

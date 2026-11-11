@@ -183,7 +183,14 @@ impl StatusStore {
     }
 
     pub fn ensure_run_dir(&self) -> Result<(), StatusError> {
-        fs::create_dir_all(&self.run_dir)?;
+        // C `crun_ensure_directory(root, 0700, false)`.
+        let path = self.run_dir.to_string_lossy();
+        crun_utils::ensure_directory(
+            path.as_ref(),
+            libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o700),
+            false,
+        )
+        .map_err(|e| StatusError::Message(e.to_string()))?;
         Ok(())
     }
 

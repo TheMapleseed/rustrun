@@ -76,6 +76,135 @@ pub fn create_file_if_missing_at(
     }
 }
 
+/// C `crun_dir_p_at`.
+pub fn dir_p_at(dirfd: impl AsFd, path: &str, nofollow: bool) -> Result<bool, PathError> {
+    let mode = get_file_type_at(dirfd.as_fd(), nofollow, path)?;
+    Ok(FileType::from_raw_mode(mode) == FileType::Directory)
+}
+
+/// C `ensure_directory_internal_at` — create `path` and parents under `dirfd`.
+fn ensure_directory_internal_at(
+    dirfd: std::os::fd::BorrowedFd<'_>,
+    path: &str,
+    mode: Mode,
+) -> Result<(), PathError> {
+    use libcrun_sys::rustix::fs::mkdirat;
+    use libcrun_sys::rustix::io::Errno;
+
+    if path.is_empty() || path == "." {
+        return Ok(());
+    }
+
+    match mkdirat(dirfd, path, mode) {
+        Ok(()) => return Ok(()),
+        Err(e) if e == Errno::EXIST => return Ok(()),
+        Err(e) if e == Errno::NOENT => {}
+        Err(e) => {
+            // Already exists as a directory?
+            match dir_p_at(dirfd, path, false) {
+                Ok(true) => return Ok(()),
+                _ => {
+                    return Err(PathError::Message(format!(
+                        "create directory `{path}`: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
+    // Create parent, then retry.
+    let Some((parent, _)) = path.rsplit_once('/') else {
+        return Ok(());
+    };
+    if parent.is_empty() {
+        return Ok(());
+    }
+    ensure_directory_internal_at(dirfd, parent, mode)?;
+    match mkdirat(dirfd, path, mode) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::EXIST => Ok(()),
+        Err(e) => match dir_p_at(dirfd, path, false) {
+            Ok(true) => Ok(()),
+            _ => Err(PathError::Message(format!(
+                "create directory `{path}`: {e}"
+            ))),
+        },
+    }
+}
+
+/// C `crun_ensure_directory_at`.
+pub fn ensure_directory_at(
+    dirfd: impl AsFd,
+    path: &str,
+    mode: Mode,
+    nofollow: bool,
+) -> Result<(), PathError> {
+    ensure_directory_internal_at(dirfd.as_fd(), path, mode)?;
+    match dir_p_at(dirfd.as_fd(), path, nofollow) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(PathError::Message(format!(
+            "the path `{path}` is not a directory"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// C `crun_ensure_directory`.
+pub fn ensure_directory(path: &str, mode: Mode, nofollow: bool) -> Result<(), PathError> {
+    use libcrun_sys::rustix::fs::CWD;
+    ensure_directory_at(CWD, path, mode, nofollow)
+}
+
+/// C `read_dir_entries` — directory entry names excluding `.` / `..`.
+pub fn read_dir_entries(path: &str) -> Result<Vec<String>, PathError> {
+    let mut entries = Vec::new();
+    let rd = std::fs::read_dir(path)
+        .map_err(|e| PathError::Message(format!("opendir `{path}`: {e}")))?;
+    for ent in rd {
+        let ent =
+            ent.map_err(|e| PathError::Message(format!("readdir `{path}`: {e}")))?;
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if name == "." || name == ".." {
+            continue;
+        }
+        entries.push(name.into_owned());
+    }
+    Ok(entries)
+}
+
+/// C `get_realpath_to_file` — open `path_name` under `dirfd`, resolve via
+/// `/proc/self/fd/N` (Linux).
+#[cfg(target_os = "linux")]
+pub fn get_realpath_to_file(dirfd: impl AsFd, path_name: &str) -> Result<String, PathError> {
+    use std::os::fd::AsRawFd;
+
+    let fd = openat(
+        dirfd.as_fd(),
+        path_name,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| PathError::Message(format!("open `{path_name}`: {e}")))?;
+    let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    std::fs::read_link(&proc).map_err(|e| {
+        PathError::Message(format!(
+            "error unable to provide absolute path to file `{path_name}`: {e}"
+        ))
+    })
+    .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn get_realpath_to_file(
+    _dirfd: impl AsFd,
+    path_name: &str,
+) -> Result<String, PathError> {
+    Err(PathError::Message(format!(
+        "get_realpath_to_file `{path_name}` requires Linux"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +249,44 @@ mod tests {
         create_file_if_missing_at(&dirfd, "f", mode).unwrap();
         create_file_if_missing_at(&dirfd, "f", mode).unwrap();
         assert!(dir.join("f").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_directory_creates_nested() {
+        use libcrun_sys::rustix::fs::Mode;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "crun-ensure-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let nested = dir.join("subdir");
+        let path = nested.to_string_lossy().into_owned();
+        let mode = Mode::from_bits_truncate(0o755);
+        ensure_directory(&path, mode, false).unwrap();
+        assert!(nested.is_dir());
+        ensure_directory(&path, mode, false).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_dir_entries_skips_dot() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "crun-readdir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a"), b"x").unwrap();
+        fs::write(dir.join("b"), b"y").unwrap();
+        let mut names = read_dir_entries(&dir.to_string_lossy()).unwrap();
+        names.sort();
+        assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
         let _ = fs::remove_dir_all(&dir);
     }
 
