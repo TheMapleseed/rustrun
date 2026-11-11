@@ -100,7 +100,6 @@ fn build_process(opts: &ExecOptions) -> Result<Process> {
 #[cfg(target_os = "linux")]
 fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32> {
     use std::io::{Read, Write};
-    use std::os::fd::OwnedFd;
 
     use crate::status::check_pid_valid;
     use crun_linux::{exec_process_with_annotations, join_process_namespaces};
@@ -216,63 +215,136 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         None
     };
 
-    // Sync pipe: grandchild writes 0 on success (before exec) or 1 on failure.
-    let (sync_r, sync_w): (OwnedFd, OwnedFd) =
-        libcrun_sys::rustix::pipe::pipe_with(libcrun_sys::rustix::pipe::PipeFlags::CLOEXEC)
-            .map_err(|e| Error::Message(format!("exec sync pipe: {e}")))?;
-    let mut sync_r = std::fs::File::from(sync_r);
-    let sync_w = std::fs::File::from(sync_w);
+    // C `libcrun_join_process`: socketpair sync so the parent can apply
+    // execCPUAffinity.initial, join the cgroup, then unblock the grandchild.
+    if !detach {
+        libcrun_sys::set_child_subreaper()
+            .map_err(|e| Error::Message(format!("set child subreaper: {e}")))?;
+    }
+
+    use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    let (parent_sock, child_sock) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| Error::Message(format!("exec sync socketpair: {e}")))?;
+    let mut parent_sock = std::fs::File::from(parent_sock);
+    let child_sock = std::fs::File::from(child_sock);
+
+    let dest_cgroup = if !cgroup_path.is_empty() {
+        let dest = resolve_exec_cgroup(&cgroup_path, sub_cgroup.as_deref(), init_pid);
+        if let Err(e) = crun_cgroup::ensure_not_frozen(&dest) {
+            return Err(Error::Message(e.to_string()));
+        }
+        Some(dest)
+    } else {
+        None
+    };
+
+    let has_exec_cpu_affinity = process.exec_cpu_affinity.as_ref().is_some_and(|a| {
+        a.initial.as_ref().is_some_and(|s| !s.is_empty())
+            || a.final_.as_ref().is_some_and(|s| !s.is_empty())
+    });
+    let process_for_child = process.clone();
 
     match fork().map_err(|e| Error::Message(format!("fork: {e}")))? {
-        ForkResult::Parent(child) => {
-            drop(sync_w);
-            let pid = i64::from(child.as_raw_nonzero().get());
-            if let Some(ref path) = pid_file {
-                std::fs::write(path, format!("{pid}\n"))
-                    .map_err(|e| Error::Message(format!("write pid-file `{path}`: {e}")))?;
-            }
-            if !cgroup_path.is_empty() {
-                let dest = resolve_exec_cgroup(&cgroup_path, sub_cgroup.as_deref(), init_pid);
-                // C `libcrun_cgroup_ensure_not_frozen` before joining a
-                // container-managed sub-cgroup (exec would hang forever).
-                if let Err(e) = crun_cgroup::ensure_not_frozen(&dest) {
-                    let _ = libcrun_sys::rustix::process::kill_process(
-                        child,
-                        libcrun_sys::rustix::process::Signal::KILL,
-                    );
-                    return Err(Error::Message(e.to_string()));
-                }
-                let _ = crun_cgroup::move_process_to_cgroup(pid as i32, &dest, None);
-            }
-            let mut buf = [0_u8; 1];
-            match sync_r.read(&mut buf) {
+        ForkResult::Parent(intermediate) => {
+            drop(child_sock);
+            // Phase 1: intermediate reports grandchild pid (C join_process_parent_helper).
+            let mut status = [0_u8; 1];
+            match parent_sock.read(&mut status) {
                 Ok(0) => {
                     return Err(Error::Message(
                         "exec child exited before signaling ready".into(),
                     ));
                 }
-                Ok(_) if buf[0] == 0 => {}
-                Ok(_) => {
-                    // Child already printed the error; surface a generic failure.
-                    return Err(Error::Message("exec failed".into()));
-                }
-                Err(e) => {
-                    return Err(Error::Message(format!("read exec sync: {e}")));
+                Ok(_) if status[0] == b'0' => {}
+                Ok(_) => return Err(Error::Message("fail startup".into())),
+                Err(e) => return Err(Error::Message(format!("read exec sync: {e}"))),
+            }
+            let mut pid_buf = [0_u8; 4];
+            parent_sock
+                .read_exact(&mut pid_buf)
+                .map_err(|e| Error::Message(format!("read exec pid: {e}")))?;
+            let gpid_i32 = i32::from_ne_bytes(pid_buf);
+
+            // Reparent grandchild onto this subreaper (C waitpid intermediate).
+            let _ = wait_exec_exit(intermediate);
+
+            let gpid = libcrun_sys::rustix::process::Pid::from_raw(gpid_i32)
+                .ok_or_else(|| Error::Message(format!("invalid exec grandchild pid {gpid_i32}")))?;
+
+            if let Some(ref path) = pid_file {
+                std::fs::write(path, format!("{gpid_i32}\n"))
+                    .map_err(|e| Error::Message(format!("write pid-file `{path}`: {e}")))?;
+            }
+
+            let kill_gpid = |msg: String| -> Error {
+                let _ = libcrun_sys::rustix::process::kill_process(
+                    gpid,
+                    libcrun_sys::rustix::process::Signal::KILL,
+                );
+                Error::Message(msg)
+            };
+
+            // C: initial affinity (or reset) before joining the target cgroup.
+            if let Some(ref aff) = process.exec_cpu_affinity {
+                if aff.initial.as_ref().is_some_and(|s| !s.is_empty()) {
+                    crun_linux::set_cpu_affinity_from_string(Some(gpid), aff.initial.as_deref())
+                        .map_err(|e| kill_gpid(e.to_string()))?;
                 }
             }
+            if !has_exec_cpu_affinity {
+                crun_linux::reset_cpu_affinity(Some(gpid)).map_err(|e| kill_gpid(e.to_string()))?;
+            }
+
+            if let Some(ref dest) = dest_cgroup {
+                crun_cgroup::join_process_to_cgroup(gpid_i32, init_pid, dest)
+                    .map_err(|e| kill_gpid(e.to_string()))?;
+            }
+
+            crun_linux::set_scheduler(gpid_i32, &process).map_err(|e| kill_gpid(e.to_string()))?;
+
+            if let Some(ref aff) = process.exec_cpu_affinity {
+                if aff.final_.as_ref().is_some_and(|s| !s.is_empty()) {
+                    crun_linux::set_cpu_affinity_from_string(Some(gpid), aff.final_.as_deref())
+                        .map_err(|e| kill_gpid(e.to_string()))?;
+                }
+            }
+
+            // Unblock grandchild (C writes sizeof(int) status).
+            parent_sock
+                .write_all(&0_i32.to_ne_bytes())
+                .map_err(|e| kill_gpid(format!("unblock exec child: {e}")))?;
+
+            // Phase 3: grandchild signals ready-to-exec (or failure).
+            let mut ready = [0_u8; 1];
+            match parent_sock.read(&mut ready) {
+                Ok(0) => {
+                    return Err(Error::Message(
+                        "exec child exited before signaling ready".into(),
+                    ));
+                }
+                Ok(_) if ready[0] == 0 => {}
+                Ok(_) => return Err(Error::Message("exec failed".into())),
+                Err(e) => return Err(Error::Message(format!("read exec sync: {e}"))),
+            }
+
             if detach {
                 return Ok(0);
             }
-            wait_exec_exit(child)
+            wait_exec_exit(gpid)
         }
         ForkResult::Child => {
-            drop(sync_r);
-            let mut sync_w = Some(sync_w);
+            drop(parent_sock);
+            let process = process_for_child;
+            let mut child_sock = Some(child_sock);
             let child_result = (|| -> Result<()> {
                 // Open the container root before setns(mnt): with userns create
                 // we chroot rather than pivot, so joining mntns alone still
                 // sees the host tree — `/proc/<pid>/root` is the real rootfs.
-                #[cfg(target_os = "linux")]
                 let container_root = {
                     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
                     let path = format!("/proc/{init_pid}/root");
@@ -287,8 +359,6 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                         })?,
                     )
                 };
-                #[cfg(not(target_os = "linux"))]
-                let container_root: Option<()> = None;
 
                 join_process_namespaces(init_pid, &configured_ns)
                     .map_err(|e| Error::Message(e.to_string()))?;
@@ -297,7 +367,6 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     crun_linux::set_id_init(None, None)
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
-                #[cfg(target_os = "linux")]
                 if let Some(root_fd) = container_root {
                     use libcrun_sys::rustix::process::{chdir, fchdir};
                     fchdir(&root_fd)
@@ -308,27 +377,37 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                 }
                 // C `libcrun_reopen_dev_null` after joining the mount namespace.
                 crun_linux::reopen_dev_null().map_err(|e| Error::Message(e.to_string()))?;
-                // Clone before the pidns fork so each process owns a distinct FD
-                // (rustix forbids using an OwnedFd after the other fork sibling closes it).
-                let sync_w_for_exec = sync_w
+                // Distinct FD copies across the pidns fork (OwnedFd is not shared).
+                let sync_for_grandchild = child_sock
                     .as_ref()
                     .map(|w| w.try_clone())
                     .transpose()
                     .map_err(|e| Error::Message(format!("dup exec sync: {e}")))?;
                 match fork().map_err(|e| Error::Message(format!("fork in pidns: {e}")))? {
                     ForkResult::Parent(inner) => {
-                        drop(sync_w.take());
-                        drop(sync_w_for_exec);
-                        if detach {
-                            // Orphan the exec process; parent already waits on sync.
-                            std::process::exit(0);
+                        // C: report grandchild pid then exit so the outer parent
+                        // reparents and finishes cgroup / affinity setup.
+                        drop(sync_for_grandchild);
+                        if let Some(mut sock) = child_sock.take() {
+                            let raw = inner.as_raw_nonzero().get();
+                            let _ = sock.write_all(&[b'0']);
+                            let _ = sock.write_all(&raw.to_ne_bytes());
                         }
-                        let code = wait_exec_exit(inner)?;
-                        std::process::exit(code);
+                        std::process::exit(0);
                     }
                     ForkResult::Child => {
-                        drop(sync_w.take());
-                        let mut sync_w = sync_w_for_exec;
+                        drop(child_sock.take());
+                        let mut sock = sync_for_grandchild
+                            .ok_or_else(|| Error::Message("missing exec sync socket".into()))?;
+                        // Wait for parent affinity + cgroup join (C grandchild read).
+                        let mut unblock = [0_u8; 4];
+                        sock.read_exact(&mut unblock).map_err(|e| {
+                            Error::Message(format!("wait for exec parent setup: {e}"))
+                        })?;
+                        if i32::from_ne_bytes(unblock) < 0 {
+                            return Err(Error::Message("exec parent setup failed".into()));
+                        }
+
                         libcrun_sys::rustix::process::setsid()
                             .map_err(|e| Error::Message(format!("setsid: {e}")))?;
                         if process.terminal == Some(true) && ctx.console_socket.is_none() && detach
@@ -352,33 +431,28 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                         }
                         crun_linux::apply_process_lsm(&process)
                             .map_err(|e| Error::Message(e.to_string()))?;
-                        crun_linux::apply_exec_cpu_affinity_initial(&process)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        // C: parent opened `seccomp.bpf` before setns; load here.
+                        // Affinity already applied by the parent helper.
                         if let Some((ref bpf, ref flags)) = seccomp_bpf {
                             crun_seccomp::load_seccomp_bpf(bpf, flags.as_deref(), None)
                                 .map_err(|e| Error::Message(e.to_string()))?;
                         }
-                        // Probe + signal ready before close_preserved_fds, which
-                        // would otherwise close the sync pipe FD.
                         let args = process
                             .args
                             .as_ref()
                             .filter(|a| !a.is_empty())
                             .ok_or_else(|| Error::Message("process.args is empty".into()))?;
-                        // Re-configure in this process (not across fork).
                         let custom_handler =
                             ctx.configure_handler(annotations.as_ref(), Some(args.as_slice()))?;
-                        // C skips the on-disk executable check when a handler runs.
                         if custom_handler.is_none() && !std::path::Path::new(&args[0]).exists() {
                             return Err(Error::Message(format!(
                                 "executable file `{}` not found",
                                 args[0]
                             )));
                         }
-                        if let Some(mut w) = sync_w.take() {
-                            let _ = w.write_all(&[0]);
-                        }
+                        // Close sync before close_preserved_fds so rustix does
+                        // not see a double-close of this OwnedFd-backed socket.
+                        let _ = sock.write_all(&[0]);
+                        drop(sock);
                         if let Some(ref handler) = custom_handler {
                             let closed = handler
                                 .close_fds(preserve_fds)
@@ -389,8 +463,6 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                 crun_linux::close_preserved_fds(preserve_fds, true)
                                     .map_err(|e| Error::Message(e.to_string()))?;
                             }
-                            crun_linux::apply_exec_cpu_affinity_final(&process)
-                                .map_err(|e| Error::Message(e.to_string()))?;
                             handler.exec(&args[0], args).map_err(|e| {
                                 Error::Message(format!(
                                     "exec container process failed with handler as `{}`: {e}",
@@ -402,8 +474,6 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                 .map_err(|e| Error::Message(e.to_string()))?;
                             crun_linux::close_preserved_fds(preserve_fds, true)
                                 .map_err(|e| Error::Message(e.to_string()))?;
-                            crun_linux::apply_exec_cpu_affinity_final(&process)
-                                .map_err(|e| Error::Message(e.to_string()))?;
                             exec_process_with_annotations(&process, annotations.as_ref())
                                 .map_err(|e| Error::Message(e.to_string()))
                         }
@@ -412,8 +482,8 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
             })();
             if let Err(e) = child_result {
                 eprintln!("crun-rs exec child: {e}");
-                if let Some(mut w) = sync_w.take() {
-                    let _ = w.write_all(&[1]);
+                if let Some(mut w) = child_sock.take() {
+                    let _ = w.write_all(&[b'1']);
                 }
                 std::process::exit(255);
             }

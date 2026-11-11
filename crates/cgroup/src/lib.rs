@@ -22,7 +22,7 @@ pub use enter::{
 };
 pub use freezer::{ensure_not_frozen, is_frozen, pause, pause_unpause, unpause};
 pub use mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode, detect_cgroup_mode};
-pub use move_pid::move_process_to_cgroup;
+pub use move_pid::{join_process_to_cgroup, move_process_to_cgroup};
 pub use pids::read_pids_from_path;
 pub use resources::{convert_shares_to_weight, update_cgroup_resources};
 pub use systemd::{
