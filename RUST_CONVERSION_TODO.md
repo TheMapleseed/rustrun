@@ -462,6 +462,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b13** `reopen_dev_null` fail on fstat/dup2; `mount_flags_from_statfs` for readonly root remount
 - [x] **M3.8.10b14** `get_old_root_fd` for sysfs userns fallback + post-bind `/sys/fs/cgroup` remount
 - [x] **M3.8.10b15** Deferred RDONLY remount queue (`schedule_or_do_remount` / `finalize_mounts`)
+- [x] **M3.8.10b16** `consume_slashes`; `/dev` force-symlink EBUSY umount peel; masked-dir `maskdir_fd` reuse (`is_empty_ro_tmpfs`)
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

@@ -5,6 +5,8 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
@@ -36,13 +38,56 @@ impl From<MountError> for PathsError {
 
 #[cfg(target_os = "linux")]
 fn join_rootfs(rootfs: &Path, rel: &str) -> PathBuf {
-    let rel = rel.trim_start_matches('/');
+    let rel = crun_utils::consume_slashes(rel);
     rootfs.join(rel)
+}
+
+/// C `maskdir_fd` state — reuse one empty RO tmpfs across masked dirs.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct MaskDirState {
+    maskdir_fd: Option<OwnedFd>,
+    move_failed: bool,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Default)]
+pub struct MaskDirState {
+    _private: (),
+}
+
+/// C `is_empty_ro_tmpfs` — safe to show in place of any directory.
+#[cfg(target_os = "linux")]
+fn is_empty_ro_tmpfs(fd: impl std::os::fd::AsFd) -> bool {
+    use libcrun_sys::rustix::fs::{StatVfsMountFlags, fstatfs};
+    let Ok(sfs) = fstatfs(fd) else {
+        return false;
+    };
+    // TMPFS_MAGIC 0x01021994
+    sfs.f_type == 0x0102_1994
+        && sfs.f_flags.contains(StatVfsMountFlags::RDONLY)
+        && sfs.f_files == 1
 }
 
 /// Mask a path inside the container rootfs (tmpfs for dirs, bind `/dev/null` for files).
 #[cfg(target_os = "linux")]
 pub fn mask_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
+    let mut state = MaskDirState::default();
+    mask_path_with_state(rootfs, rel_path, &mut state)
+}
+
+/// Like [`mask_path`], reusing a shared empty RO tmpfs when possible (C `mount_masked_dir`).
+#[cfg(target_os = "linux")]
+pub fn mask_path_with_state(
+    rootfs: &Path,
+    rel_path: &str,
+    state: &mut MaskDirState,
+) -> Result<(), PathsError> {
+    use std::os::fd::AsFd;
+
+    use libcrun_sys::rustix::fs::{Mode, OFlags, fstat, open};
+    use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
+
     if rel_path.is_empty() {
         return Err(PathsError::Message(
             "invalid null path in `maskedPaths`".into(),
@@ -61,20 +106,81 @@ pub fn mask_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
         }
     };
     let dest = target.to_string_lossy();
-    if meta.is_dir() {
-        // C `mount_masked_dir` tmpfs fallback: nr_blocks=1,nr_inodes=1.
-        let opts = ParsedMountOptions {
-            flags: ms::RDONLY,
-            data: vec!["nr_blocks=1".into(), "nr_inodes=1".into()],
-            ..ParsedMountOptions::default()
-        };
-        mount_fs("tmpfs", &dest, "tmpfs", &opts)?;
-    } else {
+    if !meta.is_dir() {
         let opts = ParsedMountOptions {
             flags: ms::BIND | ms::RDONLY | ms::PRIVATE,
             ..ParsedMountOptions::default()
         };
         mount_bind("/dev/null", &dest, &opts)?;
+        return Ok(());
+    }
+
+    let pathfd = open(
+        dest.as_ref(),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| PathsError::Message(format!("open `{dest}`: {e}")))?;
+
+    // C: move the shared empty mount onto this directory when available.
+    if let Some(mask_fd) = state.maskdir_fd.take() {
+        let before = fstat(mask_fd.as_fd())
+            .map_err(|e| PathsError::Message(format!("fstat masked dir `{rel_path}`: {e}")))?;
+        if move_mount(
+            mask_fd.as_fd(),
+            "",
+            pathfd.as_fd(),
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+        .is_ok()
+        {
+            let rel = crun_utils::consume_slashes(rel_path);
+            match crate::mount::get_bind_mount(
+                None,
+                &join_rootfs(rootfs, rel).to_string_lossy(),
+                true,
+                true,
+                false,
+                ms::PRIVATE,
+            ) {
+                Ok(newfd) => {
+                    let after = fstat(newfd.as_fd()).map_err(|e| {
+                        PathsError::Message(format!("fstat masked dir `{rel_path}`: {e}"))
+                    })?;
+                    if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
+                        return Err(PathsError::Message(format!(
+                            "race condition detected remounting masked path `/{rel}`"
+                        )));
+                    }
+                    state.maskdir_fd = Some(newfd);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Move failed — drop the fd and fall through to tmpfs.
+        state.move_failed = true;
+        drop(mask_fd);
+    }
+
+    // C tmpfs fallback: nr_blocks=1,nr_inodes=1, then cache if empty RO.
+    let opts = ParsedMountOptions {
+        flags: ms::RDONLY,
+        data: vec!["nr_blocks=1".into(), "nr_inodes=1".into()],
+        ..ParsedMountOptions::default()
+    };
+    mount_fs("tmpfs", &dest, "tmpfs", &opts)?;
+
+    if !state.move_failed
+        && let Ok(fd) =
+            crate::mount::get_bind_mount(None, dest.as_ref(), true, true, false, ms::PRIVATE)
+    {
+        if is_empty_ro_tmpfs(&fd) {
+            state.maskdir_fd = Some(fd);
+        } else {
+            state.move_failed = true;
+        }
     }
     Ok(())
 }
@@ -82,6 +188,15 @@ pub fn mask_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
 #[cfg(not(target_os = "linux"))]
 pub fn mask_path(_rootfs: &Path, _rel_path: &str) -> Result<(), PathsError> {
     Err(PathsError::Message("maskedPaths requires Linux".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mask_path_with_state(
+    rootfs: &Path,
+    rel_path: &str,
+    _state: &mut MaskDirState,
+) -> Result<(), PathsError> {
+    mask_path(rootfs, rel_path)
 }
 
 /// Remount a path read-only (bind + remount), inheriting parent MS_* flags
@@ -193,12 +308,13 @@ pub fn apply_masked_and_readonly_paths(
     readonly: Option<&[String]>,
 ) -> Result<(), PathsError> {
     if let Some(paths) = masked {
+        let mut mask_state = MaskDirState::default();
         for (i, p) in paths.iter().enumerate() {
             // C `is_duplicate_path` / `same_path` — skip slash/`.` equivalents.
             if crun_utils::is_duplicate_path(paths, i) {
                 continue;
             }
-            mask_path(rootfs, p)?;
+            mask_path_with_state(rootfs, p, &mut mask_state)?;
         }
     }
     if let Some(paths) = readonly {
