@@ -179,20 +179,17 @@ pub fn reopen_dev_null() -> Result<(), PivotError> {
             && minor(st.st_rdev) == 3
     };
 
-    if let Ok(st) = fstat(stdin())
-        && is_null(&st)
-    {
-        let _ = dup2_stdin(&null);
+    let st0 = fstat(stdin()).map_err(|e| PivotError::Message(format!("stat fd `0`: {e}")))?;
+    if is_null(&st0) {
+        dup2_stdin(&null).map_err(|e| PivotError::Message(format!("dup2 `0`: {e}")))?;
     }
-    if let Ok(st) = fstat(stdout())
-        && is_null(&st)
-    {
-        let _ = dup2_stdout(&null);
+    let st1 = fstat(stdout()).map_err(|e| PivotError::Message(format!("stat fd `1`: {e}")))?;
+    if is_null(&st1) {
+        dup2_stdout(&null).map_err(|e| PivotError::Message(format!("dup2 `1`: {e}")))?;
     }
-    if let Ok(st) = fstat(stderr())
-        && is_null(&st)
-    {
-        let _ = dup2_stderr(&null);
+    let st2 = fstat(stderr()).map_err(|e| PivotError::Message(format!("stat fd `2`: {e}")))?;
+    if is_null(&st2) {
+        dup2_stderr(&null).map_err(|e| PivotError::Message(format!("dup2 `2`: {e}")))?;
     }
     Ok(())
 }
