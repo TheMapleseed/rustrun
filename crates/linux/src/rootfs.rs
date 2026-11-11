@@ -696,16 +696,16 @@ pub fn apply_mount_with_opts(
                 let link = fs::read_link(source).map_err(|e| {
                     RootfsError::Message(format!("copy-symlink readlink `{source}`: {e}"))
                 })?;
-                if target.exists() || fs::symlink_metadata(&target).is_ok() {
-                    let _ = fs::remove_file(&target);
-                }
-                std::os::unix::fs::symlink(&link, &target).map_err(|e| {
-                    RootfsError::Message(format!(
-                        "copy-symlink `{}` → `{}`: {e}",
-                        source,
-                        target.display()
-                    ))
-                })?;
+                let link_s = link.to_string_lossy();
+                // C `handle_copy_symlink` → `safe_create_symlink` under rootfs.
+                crun_utils::safe_create_symlink_under(rootfs, link_s.as_ref(), dest_s).map_err(
+                    |e| {
+                        RootfsError::Message(format!(
+                            "copy-symlink `{}` → `{}`: {e}",
+                            source, dest_s
+                        ))
+                    },
+                )?;
                 return Ok(());
             }
         }

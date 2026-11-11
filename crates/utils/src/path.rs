@@ -655,6 +655,85 @@ pub fn safe_create_and_open_ref_under(
     safe_create_and_open_ref_at(&root_fd, root_s.as_ref(), rel, as_dir, mode)
 }
 
+/// C `safe_create_symlink` — create `destination` → `link_target` under rootfs.
+///
+/// Ensures the parent directory via [`safe_create_and_open_ref_at`]. Identical
+/// existing symlink content is treated as success.
+pub fn safe_create_symlink(
+    root_fd: impl AsFd,
+    rootfs: &str,
+    link_target: &str,
+    destination: &str,
+) -> Result<(), PathError> {
+    use libcrun_sys::rustix::fs::symlinkat;
+    use libcrun_sys::rustix::io::Errno;
+
+    if destination.is_empty() {
+        return Err(PathError::Message(format!(
+            "empty destination for symlink `{link_target}`"
+        )));
+    }
+
+    let dest = consume_trailing_slashes(destination);
+    let (parent, name) = match dest.rsplit_once('/') {
+        Some(("", name)) => (".", name),
+        Some((parent, name)) if !name.is_empty() => (parent, name),
+        _ => (".", dest.trim_start_matches('/')),
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(PathError::Message(format!(
+            "invalid symlink destination `{destination}`"
+        )));
+    }
+
+    let parent_rel = parent.trim_start_matches('/');
+    let parent_path = if parent_rel.is_empty() {
+        "."
+    } else {
+        parent_rel
+    };
+    let parent_fd = safe_create_and_open_ref_at(
+        root_fd.as_fd(),
+        rootfs,
+        parent_path,
+        true,
+        Mode::from_bits_truncate(0o755),
+    )?;
+
+    match symlinkat(link_target, &parent_fd, name) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::EXIST => {
+            let existing = safe_readlinkat(&parent_fd, name)?;
+            if existing == link_target {
+                Ok(())
+            } else {
+                Err(PathError::Message(format!(
+                    "symlink `{destination}` already exists with a different content"
+                )))
+            }
+        }
+        Err(e) => Err(PathError::Message(format!(
+            "symlinkat `{link_target}`: {e}"
+        ))),
+    }
+}
+
+/// Convenience: [`safe_create_symlink`] under an absolute rootfs path.
+pub fn safe_create_symlink_under(
+    root: &Path,
+    link_target: &str,
+    destination: &str,
+) -> Result<(), PathError> {
+    let root_fd = fs::open(
+        root,
+        path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    let root_s = root.to_string_lossy();
+    safe_create_symlink(&root_fd, root_s.as_ref(), link_target, destination)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +849,38 @@ mod tests {
         assert!(safe_ensure_directory_under(&tmp, "/etc/cwd", mode).is_err());
         assert!(!tmp.join("cwd").exists());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn safe_create_symlink_idempotent_and_conflict() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("crun-safe-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        safe_create_symlink_under(&tmp, "/etc/hosts", "/link").unwrap();
+        assert_eq!(
+            std::fs::read_link(tmp.join("link")).unwrap(),
+            PathBuf::from("/etc/hosts")
+        );
+        // Same content → ok.
+        safe_create_symlink_under(&tmp, "/etc/hosts", "/link").unwrap();
+        // Nested parent creation.
+        safe_create_symlink_under(&tmp, "../x", "/a/b/c").unwrap();
+        assert!(tmp.join("a/b").is_dir());
+        assert_eq!(
+            std::fs::read_link(tmp.join("a/b/c")).unwrap(),
+            PathBuf::from("../x")
+        );
+        // Different content → error.
+        symlink("/other", tmp.join("diff")).unwrap();
+        let err = safe_create_symlink_under(&tmp, "/etc/hosts", "/diff").unwrap_err();
+        assert!(
+            err.to_string().contains("different content"),
+            "unexpected: {err}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
