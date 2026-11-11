@@ -1,5 +1,10 @@
 //! Small string helpers (C `has_prefix` / `has_suffix` / `str_join_array`).
 
+/// C `is_empty_string` — `None` or empty counts as empty.
+pub fn is_empty_string(s: Option<&str>) -> bool {
+    s.is_none_or(|v| v.is_empty())
+}
+
 /// C `has_prefix`.
 pub fn has_prefix(s: &str, prefix: &str) -> bool {
     s.starts_with(prefix)
@@ -18,6 +23,13 @@ pub fn str_join_array(start: usize, end: usize, items: &[&str], sep: &str) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_string() {
+        assert!(is_empty_string(None));
+        assert!(is_empty_string(Some("")));
+        assert!(!is_empty_string(Some("x")));
+    }
 
     #[test]
     fn prefix_suffix() {
