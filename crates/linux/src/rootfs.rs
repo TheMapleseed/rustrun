@@ -109,93 +109,19 @@ fn move_bind_onto_dest(
     Err(RootfsError::Message("move_mount requires Linux".into()))
 }
 
-/// Lexically collapse `.` / `..` (C `chroot_realpath` subset for relative joins).
-fn lexically_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => {
-                out = PathBuf::from(std::path::Component::RootDir.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(n) => out.push(n),
-        }
-    }
-    out
-}
-
 /// Ensure mount destination exists (directory for most mounts).
 ///
-/// Matches C `crun_safe_create_and_open_ref_at`: when the final component is a
-/// (possibly dangling) symlink, follow it under `rootfs` and create the target
-/// so bind mounts land on the resolved path (see `mount-symlink-not-existing`).
+/// Matches C `crun_safe_create_and_open_ref_at`: dangling symlinks on the way
+/// are resolved within `rootfs` and their targets created.
 fn ensure_dest(rootfs: &Path, path: &Path, is_file_like: bool) -> Result<(), RootfsError> {
-    ensure_dest_inner(rootfs, path, is_file_like, 0)
-}
-
-fn ensure_dest_inner(
-    rootfs: &Path,
-    path: &Path,
-    is_file_like: bool,
-    depth: u32,
-) -> Result<(), RootfsError> {
-    if depth > 40 {
-        return Err(RootfsError::Message(format!(
-            "resolve `{}`: too many symlinks",
-            path.display()
-        )));
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let link = fs::read_link(path)
-                .map_err(|e| RootfsError::Message(format!("readlink `{}`: {e}", path.display())))?;
-            let next = if link.is_absolute() {
-                let rel = Path::new(link.as_os_str())
-                    .strip_prefix("/")
-                    .unwrap_or(&link);
-                rootfs.join(rel)
-            } else {
-                path.parent().unwrap_or(rootfs).join(&link)
-            };
-            let next = lexically_normalize(&next);
-            return ensure_dest_inner(rootfs, &next, is_file_like, depth + 1);
-        }
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(RootfsError::Message(format!(
-                "stat `{}`: {e}",
-                path.display()
-            )));
-        }
-    }
-    // Prefer C `crun_safe_ensure_*_at` under rootfs when `path` is inside it.
     let mode = libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755);
     if let Ok(rel) = path.strip_prefix(rootfs) {
         let rel_s = rel.to_string_lossy();
         if rel_s.is_empty() {
             return Ok(());
         }
-        if is_file_like {
-            let root_fd = libcrun_sys::rustix::fs::open(
-                rootfs,
-                libcrun_sys::rustix::fs::OFlags::RDONLY
-                    | libcrun_sys::rustix::fs::OFlags::DIRECTORY
-                    | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
-                libcrun_sys::rustix::fs::Mode::empty(),
-            )
-            .map_err(|e| RootfsError::Message(format!("open rootfs: {e}")))?;
-            crun_utils::safe_ensure_file_at(&root_fd, &rel_s, mode)
-                .map_err(|e| RootfsError::Message(e.to_string()))?;
-        } else {
-            crun_utils::safe_ensure_directory_under(rootfs, &rel_s, mode)
-                .map_err(|e| RootfsError::Message(e.to_string()))?;
-        }
+        let _ = crun_utils::safe_create_and_open_ref_under(rootfs, &rel_s, !is_file_like, mode)
+            .map_err(|e| RootfsError::Message(e.to_string()))?;
         return Ok(());
     }
     if is_file_like {

@@ -408,25 +408,12 @@ pub fn do_bind_mount(
         join_under(rootfs, rel).map_err(|e| MountError::Message(e.to_string()))?
     };
 
-    // C `crun_safe_ensure_{directory,file}_at` under rootfs (O_NOFOLLOW walk).
+    // C `crun_safe_create_and_open_ref_at` (follow dangling symlinks for mounts).
     let mode = libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755);
     let src_is_file = Path::new(source).is_file();
     if !dest.is_empty() {
-        if src_is_file {
-            let root_fd = libcrun_sys::rustix::fs::open(
-                rootfs,
-                libcrun_sys::rustix::fs::OFlags::RDONLY
-                    | libcrun_sys::rustix::fs::OFlags::DIRECTORY
-                    | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
-                libcrun_sys::rustix::fs::Mode::empty(),
-            )
-            .map_err(|e| MountError::Message(format!("open rootfs: {e}")))?;
-            crun_utils::safe_ensure_file_at(&root_fd, dest, mode)
-                .map_err(|e| MountError::Message(e.to_string()))?;
-        } else {
-            crun_utils::safe_ensure_directory_under(rootfs, dest, mode)
-                .map_err(|e| MountError::Message(e.to_string()))?;
-        }
+        let _ = crun_utils::safe_create_and_open_ref_under(rootfs, dest, !src_is_file, mode)
+            .map_err(|e| MountError::Message(e.to_string()))?;
     }
 
     let mut parsed = parse_mount_options(options);

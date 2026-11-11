@@ -29,6 +29,16 @@ impl From<libcrun_sys::rustix::io::Errno> for PathError {
     }
 }
 
+impl PathError {
+    /// Raw errno when this is an I/O failure.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            PathError::Io(e) => Some(e.raw_os_error()),
+            PathError::Message(_) => None,
+        }
+    }
+}
+
 /// Reject absolute paths and `..` components in untrusted relative names.
 pub fn validate_relative_components(path: &Path) -> Result<(), PathError> {
     if path.is_absolute() {
@@ -299,55 +309,168 @@ pub fn consume_trailing_slashes(path: &str) -> &str {
     if trimmed.is_empty() { "/" } else { trimmed }
 }
 
+/// C `MAX_READLINKS`.
+const MAX_READLINKS: i32 = 32;
+
 /// Ensure `path` exists as a directory under `root_fd` (C `crun_safe_ensure_directory_at`).
 ///
-/// Walks components with `mkdirat` + `openat(…|NOFOLLOW|DIRECTORY)`. Does **not**
-/// follow dangling symlinks (cwd path). `..` is bounded by `root_fd`.
+/// Does **not** create through dangling symlinks (cwd path).
 pub fn safe_ensure_directory_at(
     root_fd: impl AsFd,
+    rootfs: &str,
     path: &str,
     mode: Mode,
 ) -> Result<(), PathError> {
-    safe_ensure_at(root_fd, path, mode, true)
+    safe_ensure_at(
+        false,
+        true,
+        false,
+        root_fd.as_fd(),
+        rootfs,
+        path,
+        mode,
+        MAX_READLINKS,
+    )
+    .map(|_| ())
 }
 
 /// Ensure `path` exists as a file under `root_fd` (C `crun_safe_ensure_file_at`).
 ///
-/// Intermediate components are created as directories; the final component is created
-/// with `O_CREAT|O_NOFOLLOW` when missing.
-pub fn safe_ensure_file_at(root_fd: impl AsFd, path: &str, mode: Mode) -> Result<(), PathError> {
-    safe_ensure_at(root_fd, path, mode, false)
-}
-
-fn safe_ensure_at(
+/// Does **not** create through dangling symlinks.
+pub fn safe_ensure_file_at(
     root_fd: impl AsFd,
+    rootfs: &str,
     path: &str,
     mode: Mode,
-    as_dir: bool,
 ) -> Result<(), PathError> {
+    safe_ensure_at(
+        false,
+        false,
+        false,
+        root_fd.as_fd(),
+        rootfs,
+        path,
+        mode,
+        MAX_READLINKS,
+    )
+    .map(|_| ())
+}
+
+/// C `crun_safe_create_and_open_ref_at` — open existing, else create following
+/// dangling symlinks within the root (mount destinations).
+pub fn safe_create_and_open_ref_at(
+    root_fd: impl AsFd,
+    rootfs: &str,
+    path: &str,
+    as_dir: bool,
+    mode: Mode,
+) -> Result<OwnedFd, PathError> {
+    match safe_openat(
+        root_fd.as_fd(),
+        Some(rootfs),
+        path,
+        path_open_flags() | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => return Ok(fd),
+        Err(_) => {}
+    }
+    safe_ensure_at(
+        true,
+        as_dir,
+        true,
+        root_fd.as_fd(),
+        rootfs,
+        path,
+        mode,
+        MAX_READLINKS,
+    )?
+    .ok_or_else(|| PathError::Message(format!("create `{path}`: no fd")))
+}
+
+fn safe_readlinkat(dirfd: impl AsFd, name: &str) -> Result<String, PathError> {
+    let c = fs::readlinkat(dirfd.as_fd(), name, Vec::new())
+        .map_err(|e| PathError::Message(format!("readlink `{name}`: {e}")))?;
+    Ok(c.to_string_lossy().into_owned())
+}
+
+fn is_symlink_at(dirfd: impl AsFd, name: &str) -> bool {
+    use libcrun_sys::rustix::fs::{AtFlags, FileType, statat};
+    match statat(dirfd.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => FileType::from_raw_mode(st.st_mode).is_symlink(),
+        Err(_) => false,
+    }
+}
+
+fn file_type_fd(fd: impl AsFd) -> Result<libcrun_sys::rustix::fs::FileType, PathError> {
+    use libcrun_sys::rustix::fs::{FileType, fstat};
+    let st = fstat(fd.as_fd()).map_err(PathError::Io)?;
+    Ok(FileType::from_raw_mode(st.st_mode))
+}
+
+/// C `crun_safe_ensure_at`.
+fn safe_ensure_at(
+    do_open: bool,
+    as_dir: bool,
+    follow_symlinks: bool,
+    root_fd: std::os::fd::BorrowedFd<'_>,
+    rootfs: &str,
+    path: &str,
+    mode: Mode,
+    max_readlinks: i32,
+) -> Result<Option<OwnedFd>, PathError> {
     use libcrun_sys::rustix::io::Errno;
+
+    if max_readlinks <= 0 {
+        return Err(PathError::Io(Errno::LOOP));
+    }
 
     let path = path.trim_start_matches('/');
     if path.is_empty() {
-        return Ok(());
+        if do_open {
+            let fd = fs::open(
+                if rootfs.is_empty() { "/" } else { rootfs },
+                path_open_flags() | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| PathError::Message(format!("open `{rootfs}`: {e}")))?;
+            return Ok(Some(fd));
+        }
+        return Ok(None);
     }
 
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    let mut stack: Vec<OwnedFd> = Vec::new();
+    let mut prefix = String::new();
+    let mut depth: usize = 0;
+    let mut held: Option<OwnedFd> = None;
 
     for (i, part) in parts.iter().enumerate() {
+        let is_last = i + 1 == parts.len();
         if *part == "." {
             continue;
         }
         if *part == ".." {
-            let _ = stack.pop();
+            if depth > 0 {
+                depth -= 1;
+                if let Some(slash) = prefix.rfind('/') {
+                    prefix.truncate(slash);
+                } else {
+                    prefix.clear();
+                }
+                held = None;
+            } else {
+                held = None;
+            }
             continue;
         }
-        let parent = stack
-            .last()
-            .map(AsFd::as_fd)
-            .unwrap_or_else(|| root_fd.as_fd());
-        let is_last = i + 1 == parts.len();
+        depth += 1;
+
+        let parent = held.as_ref().map(AsFd::as_fd).unwrap_or(root_fd);
+        let npath = if prefix.is_empty() {
+            (*part).to_string()
+        } else {
+            format!("{prefix}/{part}")
+        };
 
         if is_last && !as_dir {
             match fs::openat(
@@ -360,41 +483,125 @@ fn safe_ensure_at(
                     | OFlags::NONBLOCK,
                 Mode::from_bits_truncate(0o700),
             ) {
-                Ok(_fd) => return Ok(()),
-                Err(e) if e == Errno::LOOP || e == Errno::EXIST || e == Errno::ISDIR => {
-                    // Already present: confirm with NOFOLLOW open.
-                    let _ = fs::openat(
+                Ok(fd) => {
+                    if do_open {
+                        return Ok(Some(fd));
+                    }
+                    return Ok(None);
+                }
+                Err(e) if e == Errno::LOOP => {
+                    // Final component is a symlink — resolve inside the root.
+                    let target = safe_readlinkat(parent, part)?;
+                    let new_path = if target.starts_with('/') {
+                        target
+                    } else if prefix.is_empty() {
+                        target
+                    } else {
+                        format!("{prefix}/{target}")
+                    };
+                    return safe_ensure_at(
+                        do_open,
+                        as_dir,
+                        follow_symlinks,
+                        root_fd,
+                        rootfs,
+                        &new_path,
+                        mode,
+                        max_readlinks - 1,
+                    );
+                }
+                Err(_) => {
+                    // Existing node (incl. FIFO): O_PATH|NOFOLLOW must not block.
+                    let fd = fs::openat(
                         parent,
                         *part,
                         path_open_flags() | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                         Mode::empty(),
-                    )?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    return Err(PathError::Message(format!("open `{path}`: {e}")));
+                    )
+                    .map_err(|e| PathError::Message(format!("open `{rootfs}/{npath}`: {e}")))?;
+                    if do_open {
+                        return Ok(Some(fd));
+                    }
+                    return Ok(None);
                 }
             }
         }
 
         match fs::mkdirat(parent, *part, mode) {
             Ok(()) => {}
-            Err(e) if e == Errno::EXIST => {}
+            Err(e) if e == Errno::EXIST => {
+                if follow_symlinks && is_symlink_at(parent, part) {
+                    let target = safe_readlinkat(parent, part)?;
+                    let rest = if is_last {
+                        None
+                    } else {
+                        Some(parts[i + 1..].join("/"))
+                    };
+                    let new_path = if target.starts_with('/') {
+                        match rest {
+                            Some(r) if !r.is_empty() => {
+                                format!("{}/{r}", target.trim_end_matches('/'))
+                            }
+                            _ => target,
+                        }
+                    } else {
+                        let base = if prefix.is_empty() {
+                            target
+                        } else {
+                            format!("{prefix}/{target}")
+                        };
+                        match rest {
+                            Some(r) if !r.is_empty() => format!("{base}/{r}"),
+                            _ => base,
+                        }
+                    };
+                    return safe_ensure_at(
+                        do_open,
+                        as_dir,
+                        follow_symlinks,
+                        root_fd,
+                        rootfs,
+                        &new_path,
+                        mode,
+                        max_readlinks - 1,
+                    );
+                }
+            }
             Err(e) => {
-                return Err(PathError::Message(format!("mkdir `{path}`: {e}")));
+                return Err(PathError::Message(format!("mkdir `/{npath}`: {e}")));
             }
         }
 
-        let next = fs::openat(
-            parent,
-            *part,
-            path_open_flags() | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        // O_PATH so a FIFO/device on the path does not block or open the device.
+        let next = safe_openat(
+            root_fd,
+            Some(rootfs),
+            &npath,
+            path_open_flags() | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| PathError::Message(format!("open dir `{path}`: {e}")))?;
-        stack.push(next);
+        .map_err(|e| PathError::Message(format!("creating `/{path}`: {e}")))?;
+
+        if !is_last {
+            let ft = file_type_fd(&next)?;
+            if !ft.is_dir() {
+                return Err(PathError::Io(Errno::NOTDIR));
+            }
+        }
+
+        prefix = npath;
+        held = Some(next);
     }
-    Ok(())
+
+    if do_open {
+        if let Some(fd) = held {
+            return Ok(Some(fd));
+        }
+        let fd = libcrun_sys::rustix::io::dup(root_fd)
+            .map_err(|e| PathError::Message(format!("dup `{rootfs}`: {e}")))?;
+        return Ok(Some(fd));
+    }
+    Ok(None)
 }
 
 /// `O_PATH` on Linux; plain `RDONLY` elsewhere (no `O_PATH`).
@@ -409,7 +616,7 @@ fn path_open_flags() -> OFlags {
     }
 }
 
-/// Open `root` and ensure a relative directory beneath it (ignore-errors helper).
+/// Open `root` and ensure a relative directory beneath it.
 pub fn safe_ensure_directory_under(root: &Path, rel: &str, mode: Mode) -> Result<(), PathError> {
     let root_fd = fs::open(
         root,
@@ -417,7 +624,37 @@ pub fn safe_ensure_directory_under(root: &Path, rel: &str, mode: Mode) -> Result
         Mode::empty(),
     )
     .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
-    safe_ensure_directory_at(root_fd, rel, mode)
+    let root_s = root.to_string_lossy();
+    safe_ensure_directory_at(&root_fd, root_s.as_ref(), rel, mode)
+}
+
+/// Open `root` and ensure a relative file beneath it.
+pub fn safe_ensure_file_under(root: &Path, rel: &str, mode: Mode) -> Result<(), PathError> {
+    let root_fd = fs::open(
+        root,
+        path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    let root_s = root.to_string_lossy();
+    safe_ensure_file_at(&root_fd, root_s.as_ref(), rel, mode)
+}
+
+/// Create (following dangling symlinks) and open a path under `root`.
+pub fn safe_create_and_open_ref_under(
+    root: &Path,
+    rel: &str,
+    as_dir: bool,
+    mode: Mode,
+) -> Result<OwnedFd, PathError> {
+    let root_fd = fs::open(
+        root,
+        path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    let root_s = root.to_string_lossy();
+    safe_create_and_open_ref_at(&root_fd, root_s.as_ref(), rel, as_dir, mode)
 }
 
 #[cfg(test)]
@@ -506,6 +743,92 @@ mod tests {
         // `..` bounded by root.
         safe_ensure_directory_under(&tmp, "a/../d", Mode::from_bits_truncate(0o755)).unwrap();
         assert!(tmp.join("d").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn safe_create_through_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!("crun-safe-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mode = Mode::from_bits_truncate(0o755);
+        std::fs::create_dir(tmp.join("etc")).unwrap();
+        symlink("/abs/x", tmp.join("jump")).unwrap();
+        symlink("/jump/y/file", tmp.join("etc/abs")).unwrap();
+        symlink("sub/file", tmp.join("etc/rel")).unwrap();
+        symlink("../up/dir", tmp.join("etc/up")).unwrap();
+
+        let _ = safe_create_and_open_ref_under(&tmp, "/etc/abs", false, mode).unwrap();
+        assert!(tmp.join("abs/x/y/file").is_file() || tmp.join("abs/x/y/file").exists());
+        let _ = safe_create_and_open_ref_under(&tmp, "/etc/rel", false, mode).unwrap();
+        assert!(tmp.join("etc/sub/file").exists());
+        let _ = safe_create_and_open_ref_under(&tmp, "/etc/up", true, mode).unwrap();
+        assert!(tmp.join("up/dir").is_dir());
+
+        // cwd path does not create through dangling symlinks.
+        symlink("/cwd/dir", tmp.join("etc/cwd")).unwrap();
+        assert!(safe_ensure_directory_under(&tmp, "/etc/cwd", mode).is_err());
+        assert!(!tmp.join("cwd").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn safe_create_symlink_not_followed_from_host() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("crun-safe-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let outside = base.join("outside");
+        let root = base.join("root");
+        std::fs::write(&outside, b"x").unwrap();
+        std::fs::create_dir(&root).unwrap();
+
+        // First component of absolute outside path as a file inside root.
+        let first = outside
+            .strip_prefix("/")
+            .unwrap_or(outside.as_path())
+            .components()
+            .next()
+            .unwrap()
+            .as_os_str();
+        std::fs::write(root.join(first), b"block").unwrap();
+        symlink(&outside, root.join("target")).unwrap();
+
+        let mode = Mode::from_bits_truncate(0o755);
+        assert!(safe_create_and_open_ref_under(&root, "/target", false, mode).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn safe_ensure_does_not_block_on_fifo() {
+        use libcrun_sys::rustix::fs::{CWD, FileType, mknodat};
+        use libcrun_sys::rustix::io::Errno;
+
+        let tmp = std::env::temp_dir().join(format!("crun-safe-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mode = Mode::from_bits_truncate(0o755);
+        mknodat(
+            CWD,
+            tmp.join("fifo").as_os_str(),
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o700),
+            0,
+        )
+        .unwrap();
+
+        let err = safe_create_and_open_ref_under(&tmp, "/fifo/file", false, mode).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(Errno::NOTDIR.raw_os_error()));
+        let err = safe_ensure_directory_under(&tmp, "/fifo/dir", mode).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(Errno::NOTDIR.raw_os_error()));
+        // FIFO in place of the file is accepted (O_PATH|NOFOLLOW).
+        safe_ensure_file_under(&tmp, "/fifo", mode).unwrap();
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

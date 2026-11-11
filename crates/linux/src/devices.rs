@@ -189,7 +189,8 @@ fn create_one(rootfs: &Path, spec: &DeviceSpec<'_>) -> Result<(), DeviceError> {
                     Mode::empty(),
                 )
                 .map_err(|e| DeviceError::Message(format!("open rootfs: {e}")))?;
-                crun_utils::safe_ensure_file_at(&root_fd, rel, mode0755)
+                let root_s = rootfs.to_string_lossy();
+                crun_utils::safe_ensure_file_at(&root_fd, root_s.as_ref(), rel, mode0755)
                     .map_err(|e| DeviceError::Message(e.to_string()))?;
             }
             let opts = ParsedMountOptions {
@@ -217,7 +218,9 @@ fn create_one(rootfs: &Path, spec: &DeviceSpec<'_>) -> Result<(), DeviceError> {
                         Mode::empty(),
                     )
                     .map_err(|e| DeviceError::Message(format!("open rootfs: {e}")))?;
-                    let _ = crun_utils::safe_ensure_file_at(&root_fd, rel, mode0755);
+                    let root_s = rootfs.to_string_lossy();
+                    let _ =
+                        crun_utils::safe_ensure_file_at(&root_fd, root_s.as_ref(), rel, mode0755);
                 }
             }
             let opts = ParsedMountOptions {
