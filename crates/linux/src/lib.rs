@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod caps;
+mod channel_fd_pair;
 mod chdir;
 mod descriptors;
 mod devices;
@@ -36,6 +37,7 @@ mod timens;
 mod userns;
 
 pub use caps::{CapsError, apply_capabilities, apply_process_security};
+pub use channel_fd_pair::{ChannelError, ChannelFdPair};
 pub use chdir::{ChdirError, safe_chdir};
 pub use descriptors::{
     DescriptorsError, maybe_chown_std_streams, parse_external_descriptors,
