@@ -61,6 +61,10 @@ pub fn wait_with_terminal_proxy(
     let mut from_terminal = RingBuffer::new(8192);
     let mut to_terminal = RingBuffer::new(8192);
     let mut master_open = true;
+    // C channel_fd_pair: when output returns EAGAIN, stop polling IN on the
+    // input until the output is writable again (avoids busy-spin).
+    let mut from_out_eagain = false;
+    let mut to_out_eagain = false;
     let timeout = Timespec {
         tv_sec: 0,
         tv_nsec: 50_000_000,
@@ -74,11 +78,11 @@ pub fn wait_with_terminal_proxy(
 
         // Move whatever is immediately available (C channel_fd_pair_process).
         if master_open {
-            pump_channel(&mut from_terminal, master.as_fd(), stdout_fd)?;
+            from_out_eagain = pump_channel(&mut from_terminal, master.as_fd(), stdout_fd)?;
         }
         if stdin_fwd && master_open {
             match pump_channel(&mut to_terminal, stdin_fd, master.as_fd()) {
-                Ok(()) => {}
+                Ok(eagain) => to_out_eagain = eagain,
                 Err(_) => stdin_fwd = false,
             }
         }
@@ -89,7 +93,7 @@ pub fn wait_with_terminal_proxy(
         let mut master_idx = None;
         if master_open {
             let mut ev = PollFlags::empty();
-            if from_terminal.space_available() > 0 {
+            if from_terminal.space_available() > 0 && !from_out_eagain {
                 ev |= PollFlags::IN;
             }
             if to_terminal.data_available() > 0 {
@@ -100,7 +104,7 @@ pub fn wait_with_terminal_proxy(
                 fds.push(PollFd::new(&master, ev));
             }
         }
-        if stdin_fwd && master_open && to_terminal.space_available() > 0 {
+        if stdin_fwd && master_open && to_terminal.space_available() > 0 && !to_out_eagain {
             fds.push(PollFd::new(&stdin_fd, PollFlags::IN));
         }
         if from_terminal.data_available() > 0 {
@@ -180,12 +184,14 @@ pub fn wait_with_terminal_proxy(_child: i32, _master: OwnedFd) -> Result<i32, Pr
     Err(ProxyError::Message("terminal proxy requires Linux".into()))
 }
 
+/// Pump until idle. Returns `true` when the last write hit EAGAIN (output blocked).
 #[cfg(target_os = "linux")]
 fn pump_channel(
     rb: &mut crun_utils::RingBuffer,
     from: impl std::os::fd::AsFd,
     to: impl std::os::fd::AsFd,
-) -> Result<(), ProxyError> {
+) -> Result<bool, ProxyError> {
+    let mut out_eagain = false;
     for _ in 0..64 {
         let mut progressed = false;
         if rb.space_available() > 0 {
@@ -197,16 +203,22 @@ fn pump_channel(
         }
         if rb.data_available() > 0 {
             match rb.write_to(&to) {
-                Ok((n, _)) if n > 0 => progressed = true,
-                Ok(_) => {}
+                Ok((n, eagain)) => {
+                    out_eagain = eagain;
+                    if n > 0 {
+                        progressed = true;
+                    }
+                }
                 Err(e) => return Err(ProxyError::Message(format!("channel write: {e}"))),
             }
+        } else {
+            out_eagain = false;
         }
         if !progressed {
             break;
         }
     }
-    Ok(())
+    Ok(out_eagain)
 }
 
 #[cfg(target_os = "linux")]
