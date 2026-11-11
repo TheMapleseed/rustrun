@@ -401,6 +401,31 @@ pub fn prepare_userns_bind_mount_fds(
     mounts.iter().map(|_| None).collect()
 }
 
+/// Remount `path` read-only, inheriting lockable flags from `statfs` (C readonly root).
+#[cfg(target_os = "linux")]
+pub fn remount_path_readonly(path: &str) -> Result<(), MountError> {
+    use libcrun_sys::rustix::fs::statfs;
+
+    let mut flags = ms::BIND | ms::REMOUNT | ms::RDONLY;
+    if let Ok(sfs) = statfs(path) {
+        flags |= crate::mount_flags::mount_flags_from_statfs(sfs.f_flags as u64);
+        flags |= ms::RDONLY;
+    }
+    let opts = ParsedMountOptions {
+        flags,
+        has_flag_options: true,
+        ..Default::default()
+    };
+    mount_bind(path, path, &opts)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn remount_path_readonly(_path: &str) -> Result<(), MountError> {
+    Err(MountError::Message(
+        "remount_path_readonly requires Linux".into(),
+    ))
+}
+
 /// Bind-mount `source` onto `destination` under `rootfs` (C `libcrun_container_do_bind_mount`).
 ///
 /// Used by handlers/plugins and by the create path for ad-hoc binds.

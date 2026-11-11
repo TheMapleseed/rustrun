@@ -1527,14 +1527,8 @@ fn create_linux(
                         == Some(true);
                     if root_readonly && host_mntns {
                         let root = rootfs_path.to_string_lossy();
-                        let ro = crun_linux::ParsedMountOptions {
-                            flags: crun_linux::ms::BIND
-                                | crun_linux::ms::REMOUNT
-                                | crun_linux::ms::RDONLY
-                                | crun_linux::ms::REC,
-                            ..crun_linux::ParsedMountOptions::default()
-                        };
-                        let _ = crun_linux::mount_bind(root.as_ref(), root.as_ref(), &ro);
+                        // C inherits nosuid/nodev/… via mount_flags_from_statfs.
+                        let _ = crun_linux::remount_path_readonly(root.as_ref());
                     }
                     // createContainer hooks run after mounts, before pivot (OCI /
                     // C libcrun_finalize_mounts deferred-pivot path).
@@ -1696,14 +1690,7 @@ fn create_linux(
                         .and_then(|r| r.readonly)
                         == Some(true)
                 {
-                    let ro = crun_linux::ParsedMountOptions {
-                        flags: crun_linux::ms::BIND
-                            | crun_linux::ms::REMOUNT
-                            | crun_linux::ms::RDONLY
-                            | crun_linux::ms::REC,
-                        ..crun_linux::ParsedMountOptions::default()
-                    };
-                    let _ = crun_linux::mount_bind("/", "/", &ro);
+                    let _ = crun_linux::remount_path_readonly("/");
                 }
 
                 if let Some(ref hostname) = prepared.container.spec.hostname {

@@ -166,6 +166,43 @@ pub fn cleared_mount_flags(options: &[String]) -> u64 {
     cleared
 }
 
+/// C `mount_flags_from_statfs` — map `statfs`/`statvfs` mount flags to `MS_*`.
+///
+/// When neither `noatime` nor `relatime` is set, adds `MS_STRICTATIME` (C).
+pub fn mount_flags_from_statfs(f_flags: u64) -> u64 {
+    // ST_* values match MS_* for these bits on Linux.
+    let mut flags = 0u64;
+    if f_flags & ms::RDONLY != 0 {
+        flags |= ms::RDONLY;
+    }
+    if f_flags & ms::NOSUID != 0 {
+        flags |= ms::NOSUID;
+    }
+    if f_flags & ms::NODEV != 0 {
+        flags |= ms::NODEV;
+    }
+    if f_flags & ms::NOEXEC != 0 {
+        flags |= ms::NOEXEC;
+    }
+    // MS_NOSYMFOLLOW == 256
+    if f_flags & 256 != 0 {
+        flags |= 256;
+    }
+    if f_flags & ms::NOATIME != 0 {
+        flags |= ms::NOATIME;
+    }
+    if f_flags & ms::NODIRATIME != 0 {
+        flags |= ms::NODIRATIME;
+    }
+    if f_flags & ms::RELATIME != 0 {
+        flags |= ms::RELATIME;
+    }
+    if flags & (ms::NOATIME | ms::RELATIME) == 0 {
+        flags |= ms::STRICTATIME;
+    }
+    flags
+}
+
 /// C `get_bind_mount_locked_flags` — in a userns, keep source `ro/nosuid/nodev/noexec`
 /// that the mount options did not clear (kernel forbids dropping them on inherited mounts).
 #[cfg(target_os = "linux")]
@@ -233,6 +270,16 @@ pub fn parse_mount_options(options: &[String]) -> ParsedMountOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_flags_from_statfs_strictatime() {
+        let only_nosuid = mount_flags_from_statfs(ms::NOSUID);
+        assert_eq!(only_nosuid & ms::NOSUID, ms::NOSUID);
+        assert_eq!(only_nosuid & ms::STRICTATIME, ms::STRICTATIME);
+        let with_relatime = mount_flags_from_statfs(ms::NOSUID | ms::RELATIME);
+        assert_eq!(with_relatime & ms::STRICTATIME, 0);
+        assert_eq!(with_relatime & ms::RELATIME, ms::RELATIME);
+    }
 
     #[test]
     fn parses_bind_ro() {
