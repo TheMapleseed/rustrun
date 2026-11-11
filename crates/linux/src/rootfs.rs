@@ -54,6 +54,11 @@ pub struct ApplyMountsOpts<'a> {
     pub unified_cgroup_path: Option<&'a str>,
     /// Container unshares a cgroup namespace — use `unified_cgroup_path` as bind src.
     pub has_cgroup_ns: bool,
+    /// Host is legacy/hybrid cgroup (not unified). Selects C `do_mount_cgroup_v1`.
+    pub cgroup_legacy: bool,
+    /// OCI mount destinations that already cover a v1 subsystem
+    /// (C `find_mount_for` skip list, e.g. `/sys/fs/cgroup/memory`).
+    pub cgroup_subsystem_mounts: &'a [&'a str],
 }
 
 /// Mounts held back by [`apply_mounts_with_opts`] for a later phase.
@@ -529,6 +534,163 @@ fn mount_cgroup_systemd_v1(
     Err(RootfsError::Message("cgroup mount requires Linux".into()))
 }
 
+/// C `libcrun_cgroups_create_symlinks`.
+#[cfg(target_os = "linux")]
+fn cgroups_create_symlinks(target: &Path) -> Result<(), RootfsError> {
+    use std::os::unix::fs::symlink;
+    const PAIRS: &[(&str, &str)] = &[
+        ("cpu", "cpu,cpuacct"),
+        ("cpuacct", "cpu,cpuacct"),
+        ("net_cls", "net_cls,net_prio"),
+        ("net_prio", "net_cls,net_prio"),
+    ];
+    for &(name, dest) in PAIRS {
+        let link = target.join(name);
+        match symlink(dest, &link) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(RootfsError::Message(format!(
+                    "symlinkat `{}`: {e}",
+                    link.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// C `do_mount_cgroup_v1` — tmpfs at target, then per-controller mounts.
+#[cfg(target_os = "linux")]
+fn mount_oci_cgroup_v1(
+    target: &str,
+    options: &crate::mount_flags::ParsedMountOptions,
+    opts: &ApplyMountsOpts<'_>,
+) -> Result<(), RootfsError> {
+    use std::os::fd::AsFd;
+
+    use libcrun_sys::rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+
+    let flags = options.flags & !ms::RDONLY;
+    let mut tmpfs_data = vec!["size=1024k".into()];
+    // C LABEL_MOUNT on the tmpfs — `options.data` already has the context=.
+    tmpfs_data.extend(options.data.iter().cloned());
+    let tmpfs = crate::mount_flags::ParsedMountOptions {
+        flags,
+        data: tmpfs_data,
+        ..Default::default()
+    };
+    mount_fs("tmpfs", target, "tmpfs", &tmpfs)?;
+
+    let target_fd = open(
+        target,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| RootfsError::Message(format!("open `{target}`: {e}")))?;
+
+    let content = fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| RootfsError::Message(format!("read `/proc/self/cgroup`: {e}")))?;
+    if content.is_empty() {
+        return Err(RootfsError::Message(
+            "invalid content from `/proc/self/cgroup`".into(),
+        ));
+    }
+
+    for line in content.lines() {
+        let Some((_id, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((mut subsystem, subpath)) = rest.split_once(':') else {
+            continue;
+        };
+        if subsystem.is_empty() {
+            continue;
+        }
+        let subsystem_fqn = subsystem;
+        if let Some(stripped) = subsystem.strip_prefix("name=") {
+            subsystem = stripped;
+        }
+        let subsystem = match subsystem {
+            "net_prio,net_cls" => "net_cls,net_prio",
+            "cpuacct,cpu" => "cpu,cpuacct",
+            other => other,
+        };
+        let source_subsystem = format!("/sys/fs/cgroup/{subsystem}");
+        if opts
+            .cgroup_subsystem_mounts
+            .iter()
+            .any(|d| *d == source_subsystem)
+        {
+            continue;
+        }
+        let source_path = format!("{source_subsystem}{subpath}");
+        mkdirat(&target_fd, subsystem, Mode::from_bits_truncate(0o755))
+            .map_err(|e| RootfsError::Message(format!("mkdirat `{target}/{subsystem}`: {e}")))?;
+        let subsystem_fd = openat(
+            &target_fd,
+            subsystem,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| RootfsError::Message(format!("open `{target}/{subsystem}`: {e}")))?;
+        let subsystem_path = format!("{target}/{subsystem}");
+        let mounted = if opts.has_cgroup_ns {
+            let cg = crate::mount_flags::ParsedMountOptions {
+                flags: options.flags & !ms::BIND,
+                data: vec![subsystem_fqn.to_string()],
+                ..Default::default()
+            };
+            match mount_fs(&source_path, &subsystem_path, "cgroup", &cg) {
+                Ok(()) => true,
+                Err(e) => {
+                    let s = e.to_string();
+                    if s.contains("os error 2")
+                        || s.contains("No such file")
+                        || s.contains("os error 19")
+                        || s.contains("No such device")
+                    {
+                        false
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            }
+        } else {
+            let bind = crate::mount_flags::ParsedMountOptions {
+                flags: ms::BIND | (options.flags & !ms::BIND),
+                ..Default::default()
+            };
+            match mount_bind(&source_path, &subsystem_path, &bind) {
+                Ok(()) => true,
+                Err(_) => {
+                    // Nested container: bind the subsystem root.
+                    match mount_bind(&source_subsystem, &subsystem_path, &bind) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            let s = e.to_string();
+                            if s.contains("os error 2") || s.contains("No such file") {
+                                false
+                            } else {
+                                return Err(e.into());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if mounted {
+            // Keep subsystem_fd alive until after mount (dirent pin).
+            let _ = subsystem_fd.as_fd();
+        }
+    }
+
+    cgroups_create_symlinks(Path::new(target))?;
+    let _ = target_fd;
+    Ok(())
+}
+
 /// OCI `type=cgroup` / `cgroup2` (C `do_mount_cgroup` / `do_mount_cgroup_v2`).
 ///
 /// Prefer a fresh `cgroup2` mount (correct after `enter_cgroup_ns`). On
@@ -538,9 +700,19 @@ fn mount_cgroup_systemd_v1(
 fn mount_oci_cgroup_from(
     target: &str,
     options: &crate::mount_flags::ParsedMountOptions,
-    src_cgroup: Option<&str>,
+    opts: &ApplyMountsOpts<'_>,
 ) -> Result<(), RootfsError> {
     use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
+
+    if opts.cgroup_legacy {
+        return mount_oci_cgroup_v1(target, options, opts);
+    }
+
+    let src_cgroup = if opts.has_cgroup_ns {
+        opts.unified_cgroup_path
+    } else {
+        None
+    };
 
     let flags = options.flags & !ms::BIND;
     let cg2 = crate::mount_flags::ParsedMountOptions {
@@ -662,15 +834,35 @@ fn mount_oci_cgroup_from(
         flags: ms::BIND | ms::REC,
         ..Default::default()
     };
-    mount_bind(src, target, &bind)?;
-    Ok(())
+    match mount_bind(src, target, &bind) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // C `diagnose_mount_failure`: umask-blocked current cgroup.
+            if let Some(path) = opts.unified_cgroup_path {
+                let denied = match fs::metadata(path) {
+                    Err(err) if err.raw_os_error() == Some(13) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => true,
+                    Ok(_) => fs::File::open(path)
+                        .err()
+                        .is_some_and(|err| err.raw_os_error() == Some(13)),
+                    Err(_) => false,
+                };
+                if denied {
+                    return Err(RootfsError::Message(format!(
+                        "mount `{src}` to `{target}`: {e}: the current cgroup is not accessible (too restrictive umask?)"
+                    )));
+                }
+            }
+            Err(e.into())
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn mount_oci_cgroup_from(
     _target: &str,
     _options: &crate::mount_flags::ParsedMountOptions,
-    _src_cgroup: Option<&str>,
+    _opts: &ApplyMountsOpts<'_>,
 ) -> Result<(), RootfsError> {
     Err(RootfsError::Message("cgroup mount requires Linux".into()))
 }
@@ -992,14 +1184,9 @@ pub fn apply_mount_with_opts(
 
     match fstype {
         "cgroup" | "cgroup2" => {
-            // C `do_mount_cgroup_v2`: with cgroupns, bind the captured process
-            // cgroup; otherwise fall back to `CGROUP_ROOT`.
-            let src = if opts.has_cgroup_ns {
-                opts.unified_cgroup_path
-            } else {
-                None
-            };
-            return mount_oci_cgroup_from(&target.to_string_lossy(), &options, src);
+            // C `do_mount_cgroup` → v1/v2 by host mode; v2 bind uses
+            // `unified_cgroup_path` when cgroupns is set.
+            return mount_oci_cgroup_from(&target.to_string_lossy(), &options, opts);
         }
         "proc" | "sysfs" | "tmpfs" | "devpts" | "mqueue" => {
             let src = if source.is_empty() { fstype } else { source };
@@ -1236,5 +1423,21 @@ mod tests {
         .unwrap();
         let err = check_valid_no_follow_file_system(&fd, "proc").unwrap_err();
         assert!(err.to_string().contains("not allowed"), "unexpected: {err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroups_symlinks_idempotent() {
+        let tmp = std::env::temp_dir().join(format!("crun-cg-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Targets must exist for relative symlinks on some FS; create dirs.
+        fs::create_dir(tmp.join("cpu,cpuacct")).unwrap();
+        fs::create_dir(tmp.join("net_cls,net_prio")).unwrap();
+        cgroups_create_symlinks(&tmp).unwrap();
+        cgroups_create_symlinks(&tmp).unwrap(); // EEXIST ignored
+        assert!(tmp.join("cpu").is_symlink());
+        assert!(tmp.join("cpuacct").is_symlink());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

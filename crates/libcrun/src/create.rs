@@ -1319,6 +1319,26 @@ fn create_linux(
                 // the container's cgroup, not the host tree.
                 let defer_cgroup = want_cgroupns;
                 let mut deferred = DeferredMounts::default();
+                let cgroup_legacy = matches!(
+                    crun_cgroup::cgroup_mode().ok(),
+                    Some(crun_cgroup::CgroupMode::Legacy | crun_cgroup::CgroupMode::Hybrid)
+                );
+                let cgroup_subsystem_mounts: Vec<&str> = prepared
+                    .container
+                    .spec
+                    .mounts
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|m| {
+                        let d = m.destination.as_deref()?;
+                        if d.starts_with("/sys/fs/cgroup/") && d != "/sys/fs/cgroup" {
+                            Some(d)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 let mount_opts = {
                     let ann = prepared.container.spec.annotations.as_ref();
                     let linux = prepared.container.spec.linux.as_ref();
@@ -1333,6 +1353,8 @@ fn create_linux(
                         // Filled after `enter_cgroup_ns` for deferred cgroup mounts.
                         unified_cgroup_path: None,
                         has_cgroup_ns: false,
+                        cgroup_legacy,
+                        cgroup_subsystem_mounts: &cgroup_subsystem_mounts,
                     }
                 };
                 if has_mnt {
