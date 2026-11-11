@@ -628,6 +628,13 @@ pub fn apply_mount_with_opts(
     let has_mount_maps = m.uid_mappings.as_ref().is_some_and(|v| !v.is_empty())
         || m.gid_mappings.as_ref().is_some_and(|v| !v.is_empty());
     let dest_nofollow = options.extra.contains(ExtraMountFlags::DEST_NOFOLLOW);
+    let copy_symlink = options.extra.contains(ExtraMountFlags::COPY_SYMLINK);
+    // C: `copy-symlink` is mutually exclusive with `src-nofollow` / `dest-nofollow`.
+    if copy_symlink && (src_nofollow || dest_nofollow) {
+        return Err(RootfsError::Message(
+            "`copy-symlink` is mutually exclusive with `src-nofollow` and `dest-nofollow`".into(),
+        ));
+    }
     // C: ensure a file destination when the bind source is a non-directory.
     // With a preopened source fd, probe via `/proc/self/fd` (path may be mode 000).
     // `src-nofollow` treats a symlink source as a non-directory (bind the link).
@@ -678,22 +685,29 @@ pub fn apply_mount_with_opts(
     }
 
     if bind {
-        if options.extra.contains(ExtraMountFlags::COPY_SYMLINK) {
-            // C: materialize symlink contents at destination instead of bind-mounting.
-            let link = fs::read_link(source).map_err(|e| {
-                RootfsError::Message(format!("copy-symlink readlink `{source}`: {e}"))
-            })?;
-            if target.exists() || fs::symlink_metadata(&target).is_ok() {
-                let _ = fs::remove_file(&target);
+        // C: only materialize when the source is a symlink (`S_ISLNK`); otherwise
+        // fall through to a normal bind mount.
+        if copy_symlink {
+            let mode = crun_utils::get_file_type(true, source)
+                .map_err(|e| RootfsError::Message(format!("cannot stat `{source}`: {e}")))?;
+            if libcrun_sys::rustix::fs::FileType::from_raw_mode(mode)
+                == libcrun_sys::rustix::fs::FileType::Symlink
+            {
+                let link = fs::read_link(source).map_err(|e| {
+                    RootfsError::Message(format!("copy-symlink readlink `{source}`: {e}"))
+                })?;
+                if target.exists() || fs::symlink_metadata(&target).is_ok() {
+                    let _ = fs::remove_file(&target);
+                }
+                std::os::unix::fs::symlink(&link, &target).map_err(|e| {
+                    RootfsError::Message(format!(
+                        "copy-symlink `{}` → `{}`: {e}",
+                        source,
+                        target.display()
+                    ))
+                })?;
+                return Ok(());
             }
-            std::os::unix::fs::symlink(&link, &target).map_err(|e| {
-                RootfsError::Message(format!(
-                    "copy-symlink `{}` → `{}`: {e}",
-                    source,
-                    target.display()
-                ))
-            })?;
-            return Ok(());
         }
         if source.is_empty() {
             return Err(RootfsError::Message(format!(

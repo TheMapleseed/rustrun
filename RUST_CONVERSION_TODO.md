@@ -450,6 +450,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b** Annotations wired: systemd.subgroup, seccomp_fail_unknown, force_cgroup_v1, mount_context_type, delegate-cgroup; still open: `run.oci.handler` (M4)
 - [x] **M3.8.10b2** `add_selinux_mount_label` + `is_selinux_enabled` (gate classic mount data and fsopen context)
 - [x] **M3.8.10b3** AppArmor init + `set_apparmor_profile` NNP/`stack`/`exec`/`changeprofile` + handler `now=true` re-apply
+- [x] **M3.8.10b4** `get_file_type` / `get_file_type_fd`; `copy-symlink` only when source is `S_ISLNK` + mutual exclusion with nofollow
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

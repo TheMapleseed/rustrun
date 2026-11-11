@@ -50,6 +50,19 @@ pub fn get_file_type_at(
     Ok(st.st_mode)
 }
 
+/// C `get_file_type` — `get_file_type_at(AT_FDCWD, ...)`.
+pub fn get_file_type(nofollow: bool, path: &str) -> Result<RawMode, PathError> {
+    use libcrun_sys::rustix::fs::CWD;
+    get_file_type_at(CWD, nofollow, path)
+}
+
+/// C `get_file_type_fd` — `fstat` mode bits.
+pub fn get_file_type_fd(fd: impl AsFd) -> Result<RawMode, PathError> {
+    use libcrun_sys::rustix::fs::fstat;
+    let st = fstat(fd.as_fd()).map_err(|e| PathError::Message(format!("fstat: {e}")))?;
+    Ok(st.st_mode)
+}
+
 /// C `create_file_if_missing_at` — create with `O_NOFOLLOW|O_NONBLOCK`; existing
 /// regular files succeed, FIFOs/symlinks/etc. fail with the create errno.
 pub fn create_file_if_missing_at(
@@ -161,8 +174,7 @@ pub fn read_dir_entries(path: &str) -> Result<Vec<String>, PathError> {
     let rd = std::fs::read_dir(path)
         .map_err(|e| PathError::Message(format!("opendir `{path}`: {e}")))?;
     for ent in rd {
-        let ent =
-            ent.map_err(|e| PathError::Message(format!("readdir `{path}`: {e}")))?;
+        let ent = ent.map_err(|e| PathError::Message(format!("readdir `{path}`: {e}")))?;
         let name = ent.file_name();
         let name = name.to_string_lossy();
         if name == "." || name == ".." {
@@ -187,19 +199,17 @@ pub fn get_realpath_to_file(dirfd: impl AsFd, path_name: &str) -> Result<String,
     )
     .map_err(|e| PathError::Message(format!("open `{path_name}`: {e}")))?;
     let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    std::fs::read_link(&proc).map_err(|e| {
-        PathError::Message(format!(
-            "error unable to provide absolute path to file `{path_name}`: {e}"
-        ))
-    })
-    .map(|p| p.to_string_lossy().into_owned())
+    std::fs::read_link(&proc)
+        .map_err(|e| {
+            PathError::Message(format!(
+                "error unable to provide absolute path to file `{path_name}`: {e}"
+            ))
+        })
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn get_realpath_to_file(
-    _dirfd: impl AsFd,
-    path_name: &str,
-) -> Result<String, PathError> {
+pub fn get_realpath_to_file(_dirfd: impl AsFd, path_name: &str) -> Result<String, PathError> {
     Err(PathError::Message(format!(
         "get_realpath_to_file `{path_name}` requires Linux"
     )))
@@ -232,19 +242,28 @@ mod tests {
     }
 
     #[test]
+    fn get_file_type_regular_and_missing() {
+        if path_exists("/dev/null").unwrap_or(false) {
+            let mode = get_file_type(false, "/dev/null").unwrap();
+            assert_eq!(FileType::from_raw_mode(mode), FileType::CharacterDevice);
+        }
+        assert!(get_file_type(false, "/hopefully/does/not/really/exist").is_err());
+    }
+
+    #[test]
     fn create_file_if_missing_creates_and_is_idempotent() {
         use libcrun_sys::rustix::fs::{Mode, OFlags, open};
         use std::fs;
 
-        let dir = std::env::temp_dir().join(format!(
-            "crun-create-missing-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-create-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let dirfd =
-            open(&dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-                .unwrap();
+        let dirfd = open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
         let mode = Mode::from_bits_truncate(0o600);
         create_file_if_missing_at(&dirfd, "f", mode).unwrap();
         create_file_if_missing_at(&dirfd, "f", mode).unwrap();
@@ -257,10 +276,7 @@ mod tests {
         use libcrun_sys::rustix::fs::Mode;
         use std::fs;
 
-        let dir = std::env::temp_dir().join(format!(
-            "crun-ensure-dir-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-ensure-dir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let nested = dir.join("subdir");
@@ -276,10 +292,7 @@ mod tests {
     fn read_dir_entries_skips_dot() {
         use std::fs;
 
-        let dir = std::env::temp_dir().join(format!(
-            "crun-readdir-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-readdir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a"), b"x").unwrap();
@@ -296,15 +309,16 @@ mod tests {
         use libcrun_sys::rustix::fs::{FileType, Mode, OFlags, mknodat, open};
         use std::fs;
 
-        let dir = std::env::temp_dir().join(format!(
-            "crun-create-missing-fifo-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("crun-create-missing-fifo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let dirfd =
-            open(&dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-                .unwrap();
+        let dirfd = open(
+            &dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
         mknodat(
             &dirfd,
             "fifo",
@@ -313,8 +327,8 @@ mod tests {
             0,
         )
         .unwrap();
-        let err = create_file_if_missing_at(&dirfd, "fifo", Mode::from_bits_truncate(0o700))
-            .unwrap_err();
+        let err =
+            create_file_if_missing_at(&dirfd, "fifo", Mode::from_bits_truncate(0o700)).unwrap_err();
         assert!(
             err.to_string().contains("create file `fifo`"),
             "unexpected: {err}"
