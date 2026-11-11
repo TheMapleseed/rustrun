@@ -241,7 +241,7 @@ fn wait_for_file_opts(
         if path.exists() {
             return Ok(());
         }
-        match libcrun_sys::rustix::process::waitpid(
+        match libcrun_sys::waitpid_ignore_stopped(
             Some(child),
             libcrun_sys::rustix::process::WaitOptions::NOHANG,
         ) {
@@ -1869,25 +1869,42 @@ fn wait_container_exit(pid: i64) -> Result<i32> {
     )
 }
 
-/// Non-blocking waitpid for `child`; `None` if still running.
+/// C `get_process_exit_status`.
 #[cfg(target_os = "linux")]
-fn try_reap_container(child: libcrun_sys::rustix::process::Pid) -> Result<Option<i32>> {
+fn get_process_exit_status(status: libcrun_sys::rustix::process::WaitStatus) -> i32 {
+    if let Some(code) = status.exit_status() {
+        return code as i32;
+    }
+    if let Some(sig) = status.terminating_signal() {
+        return 128 + sig as i32;
+    }
+    -1
+}
+
+/// C `reap_subprocesses`: drain all exited children (subreaper), record main exit.
+///
+/// Returns `true` when there are no remaining children (`ECHILD` / last process).
+#[cfg(target_os = "linux")]
+fn reap_subprocesses(
+    main: &mut Option<libcrun_sys::rustix::process::Pid>,
+    main_exit: &mut i32,
+) -> Result<bool> {
     use libcrun_sys::rustix::process::WaitOptions;
 
-    match libcrun_sys::waitpid_ignore_stopped(Some(child), WaitOptions::NOHANG) {
-        Ok(Some((_pid, status))) => {
-            if let Some(code) = status.exit_status() {
-                return Ok(Some(code));
+    loop {
+        match libcrun_sys::waitpid_ignore_stopped(None, WaitOptions::NOHANG) {
+            Ok(None) => return Ok(false),
+            Ok(Some((pid, status))) => {
+                if main.is_some_and(|m| m == pid) {
+                    *main_exit = get_process_exit_status(status);
+                    // Once reaped, the pid can be reused by an unrelated process.
+                    *main = None;
+                }
             }
-            if let Some(sig) = status.terminating_signal() {
-                return Ok(Some(128 + sig as i32));
-            }
-            Ok(Some(0))
+            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
+            Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => return Ok(true),
+            Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
         }
-        Ok(None) => Ok(None),
-        Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => Ok(None),
-        Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => Ok(Some(0)),
-        Err(e) => Err(Error::Message(format!("waitpid: {e}"))),
     }
 }
 
@@ -1920,6 +1937,8 @@ fn wait_for_process(
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
+    let mut main = Some(child);
+    let mut exit_code = 0i32;
 
     libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
     let sfd =
@@ -1966,8 +1985,9 @@ fn wait_for_process(
         .map_err(|e| Error::Message(format!("epoll_ctl seccomp: {e}")))?;
     }
 
-    if !detach && let Some(code) = try_reap_container(child)? {
-        return Ok(code);
+    // C: initial reap before entering the epoll loop.
+    if reap_subprocesses(&mut main, &mut exit_code)? {
+        return Ok(exit_code);
     }
 
     let mut event_list = Vec::with_capacity(4);
@@ -1983,13 +2003,13 @@ fn wait_for_process(
                         continue;
                     };
                     if sig == Signal::CHILD {
-                        if !detach && let Some(code) = try_reap_container(child)? {
-                            return Ok(code);
+                        if reap_subprocesses(&mut main, &mut exit_code)? {
+                            return Ok(exit_code);
                         }
                     } else if sig == Signal::WINCH {
                         // Terminal resize handled when a pty is present.
-                    } else if pid > 0 {
-                        let _ = kill_process(child, sig);
+                    } else if let Some(target) = main {
+                        let _ = kill_process(target, sig);
                     }
                 }
                 EV_NOTIFY => {
