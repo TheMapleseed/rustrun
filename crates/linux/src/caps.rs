@@ -267,6 +267,42 @@ pub fn apply_process_security(_process: &Process) -> Result<(), CapsError> {
     Ok(())
 }
 
+/// C `has_cap_sys_ptrace` — effective `CAP_SYS_PTRACE` in the current userns.
+///
+/// On `capget` failure C returns true (assume present).
+#[cfg(target_os = "linux")]
+pub fn host_has_cap_sys_ptrace() -> bool {
+    use libcrun_sys::rustix::thread::{CapabilitySet, capabilities};
+
+    match capabilities(None) {
+        Ok(sets) => sets.effective.contains(CapabilitySet::SYS_PTRACE),
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn host_has_cap_sys_ptrace() -> bool {
+    false
+}
+
+/// C `set_init_non_dumpable` — `PR_SET_DUMPABLE=0` when host has CAP_SYS_PTRACE.
+///
+/// Call in the init child before joining any namespaces so a joined PID
+/// namespace does not briefly expose a dumpable process.
+#[cfg(target_os = "linux")]
+pub fn set_init_non_dumpable() -> Result<(), CapsError> {
+    if !host_has_cap_sys_ptrace() {
+        return Ok(());
+    }
+    libcrun_sys::set_dumpable(false)
+        .map_err(|e| CapsError::Message(format!("prctl (PR_SET_DUMPABLE): {e}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_init_non_dumpable() -> Result<(), CapsError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]

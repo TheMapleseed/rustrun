@@ -1078,6 +1078,9 @@ fn create_linux(
                 // C entrypoint `unblock_signals` once the init process is running.
                 libcrun_sys::unblock_all_signals()
                     .map_err(|e| Error::Message(format!("unblock signals: {e}")))?;
+                // C `set_init_non_dumpable` before joining any namespace.
+                crun_linux::set_init_non_dumpable()
+                    .map_err(|e| Error::Message(e.to_string()))?;
                 drop(mount_fd_parent);
                 // Prefer a stable absolute path for bind/propagation. Using
                 // `.` after fchdir makes `mount(MS_PRIVATE)` return EINVAL on
@@ -1173,83 +1176,26 @@ fn create_linux(
                     None
                 };
 
-                // C `open_proc_mounts_in_pidns`: before NEWUSER, fork into the
-                // joined pidns and fsopen proc mounts. move_mount after pivot.
-                let mut preopened_proc: Vec<std::os::fd::OwnedFd> = Vec::new();
+                // C `open_proc_mounts_in_pidns`: chroot into rootfs, short-lived
+                // child in the joined pidns fsopens proc mounts (indexed SCM).
+                // Fds merge into `preopened_mounts` and apply under rootfs before
+                // pivot (C `mount_fds`).
+                let mut pidns_proc_fds: Vec<(usize, std::os::fd::OwnedFd)> = Vec::new();
                 if need_userns && pidns_path.is_some() && !delay_pidns_join {
-                    let proc_mounts: Vec<_> = prepared
-                        .container
-                        .spec
-                        .mounts
-                        .as_ref()
-                        .map(|ms| {
-                            ms.iter()
-                                .filter(|m| crun_linux::is_proc_mount(m))
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !proc_mounts.is_empty() {
-                        use std::os::fd::{AsFd, AsRawFd};
-
-                        use libcrun_sys::rustix::net::{
-                            AddressFamily, SocketFlags, SocketType, socketpair,
-                        };
-                        use libcrun_sys::rustix::process::WaitOptions;
-
-                        let (parent_sock, child_sock) = socketpair(
-                            AddressFamily::UNIX,
-                            SocketType::SEQPACKET,
-                            SocketFlags::CLOEXEC,
-                            None,
-                        )
-                        .map_err(|e| Error::Message(format!("proc fsopen socketpair: {e}")))?;
-                        match fork()
-                            .map_err(|e| Error::Message(format!("proc fsopen fork: {e}")))?
-                        {
-                            ForkResult::Parent(helper) => {
-                                drop(child_sock);
-                                for _ in &proc_mounts {
-                                    let fd =
-                                        libcrun_sys::recv_fd(parent_sock.as_fd()).map_err(|e| {
-                                            Error::Message(format!("recv proc mount fd: {e}"))
-                                        })?;
-                                    preopened_proc.push(fd);
-                                }
-                                let _ = libcrun_sys::waitpid_ignore_stopped(
-                                    Some(helper),
-                                    WaitOptions::empty(),
-                                );
-                            }
-                            ForkResult::Child => {
-                                drop(parent_sock);
-                                let mut ok = true;
-                                for m in &proc_mounts {
-                                    let fstype = m.r#type.as_deref().unwrap_or("proc");
-                                    let src = m.source.as_deref().unwrap_or(fstype);
-                                    match libcrun_sys::fsopen_mount(fstype, Some(src), None, None) {
-                                        Ok(fd) => {
-                                            if libcrun_sys::send_fd(
-                                                child_sock.as_fd(),
-                                                fd.as_raw_fd(),
-                                                &[],
-                                            )
-                                            .is_err()
-                                            {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                        Err(_) => {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                std::process::exit(if ok { 0 } else { 1 });
-                            }
-                        }
-                    }
+                    let mounts = prepared.container.spec.mounts.as_deref().unwrap_or(&[]);
+                    let linux = prepared.container.spec.linux.as_ref();
+                    let opened = crun_linux::open_proc_mounts_in_pidns(
+                        &rootfs_path,
+                        mounts,
+                        need_userns,
+                        linux.and_then(|l| l.mount_label.as_deref()),
+                        crate::annotations::mount_context_type(
+                            prepared.container.spec.annotations.as_ref(),
+                        ),
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))?;
+                    pidns_proc_fds = opened.fds;
+                    let _ = opened.all_opened; // delayed-fork gate lands with b38+
                 }
 
                 let mut flags = unshare_flags;
@@ -1289,6 +1235,17 @@ fn create_linux(
                         prepared.container.spec.process.as_ref(),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
+                }
+                // C `libcrun_set_oom` during init (before remaining mounts).
+                if let Some(score) = prepared
+                    .container
+                    .spec
+                    .process
+                    .as_ref()
+                    .and_then(|p| p.oom_score_adj)
+                {
+                    crun_linux::set_oom_score_adj(score)
+                        .map_err(|e| Error::Message(e.to_string()))?;
                 }
                 // Receive parent-prepared bind mount fds (C `receive_mounts`).
                 let mut preopened_mounts: Vec<Option<OwnedFd>> = Vec::new();
@@ -1415,10 +1372,10 @@ fn create_linux(
                         .iter()
                         .any(|s| s.type_name == "mount" && s.path.is_none());
                 let host_mntns = has_mnt && !want_newns;
-                // C `do_mounts` + `open_proc_mounts_in_pidns`: preopened fds are
-                // move_mount'ed after pivot; otherwise mount as pid 1 after the
-                // early pidns fork above.
-                let defer_proc = !preopened_proc.is_empty();
+                // C `do_mounts` + `open_proc_mounts_in_pidns`: indexed fds merge
+                // into `preopened_mounts` and apply under rootfs (config dest).
+                // Other proc mounts without fds still defer until after pidns fork.
+                let defer_proc = !pidns_proc_fds.is_empty();
                 // C mounts cgroup after enter_cgroup_ns so the hierarchy root is
                 // the container's cgroup, not the host tree.
                 let defer_cgroup = want_cgroupns;
@@ -1535,12 +1492,18 @@ fn create_linux(
                         if preopened_mounts.len() < mounts.len() {
                             preopened_mounts.resize_with(mounts.len(), || None);
                         }
+                        // Merge chroot-isolated pidns proc fds (C `mount_fds`).
+                        for (i, fd) in pidns_proc_fds.drain(..) {
+                            if i < preopened_mounts.len() {
+                                preopened_mounts[i] = Some(fd);
+                            }
+                        }
                         crun_linux::premount_fill_fds(
                             &rootfs_path,
                             mounts,
                             &mut preopened_mounts,
                         );
-                        // C: fsopen proc into mount_fds so move_mount keeps
+                        // C: fsopen remaining proc holes so move_mount keeps
                         // config order under delayed pidns / userns.
                         crun_linux::premount_proc_fds(mounts, &mut preopened_mounts);
                         deferred = apply_mounts_with_opts(
@@ -1604,10 +1567,13 @@ fn create_linux(
                     }
                     // Masked/readonly for non-proc paths before pivot; /proc/*
                     // reapplied after deferred proc mounts below.
+                    // C `get_shared_empty_dir_cached` uses `<run_dir>/.empty-directory`.
+                    let shared_empty = ctx.store().ensure_shared_empty_directory().ok();
                     apply_masked_and_readonly_paths(
                         &rootfs_path,
                         linux.and_then(|l| l.masked_paths.as_deref()),
                         linux.and_then(|l| l.readonly_paths.as_deref()),
+                        shared_empty.as_deref(),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                     // C `do_finalize_notify_socket`: open_tree host notify dir,
@@ -1769,24 +1735,12 @@ fn create_linux(
                     }
                 }
 
-                // Proc mounts opened/moved after the process is in the target pidns.
+                // Proc mounts deferred without a preopened fd (no pidns helper).
                 // Must run before the root is remounted read-only so ensure_dest can
                 // mkdir `/proc` when the bundle rootfs omitted it (null-config test).
-                if !preopened_proc.is_empty() {
-                    // C: move_mount pre-opened proc fds after pivot.
-                    let _ = fs::create_dir_all("/proc");
-                    for fd in preopened_proc {
-                        crun_linux::move_mount_fd_to_path(fd, "/proc")
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                    }
-                    let linux = prepared.container.spec.linux.as_ref();
-                    apply_masked_and_readonly_paths(
-                        std::path::Path::new("/"),
-                        linux.and_then(|l| l.masked_paths.as_deref()),
-                        linux.and_then(|l| l.readonly_paths.as_deref()),
-                    )
-                    .map_err(|e| Error::Message(e.to_string()))?;
-                } else if !deferred.proc.is_empty() {
+                // When `pidns_proc_fds` were merged into `preopened_mounts`, they
+                // already applied under rootfs before pivot (C `mount_fds`).
+                if !deferred.proc.is_empty() {
                     let mut proc_opts = mount_opts.clone();
                     proc_opts.defer_proc = false;
                     proc_opts.prefer_fsopen = true;
@@ -1799,10 +1753,12 @@ fn create_linux(
                     // Re-apply masked/readonly now that /proc is visible (C order:
                     // mounts including proc, then maskedPaths).
                     let linux = prepared.container.spec.linux.as_ref();
+                    let shared_empty = ctx.store().ensure_shared_empty_directory().ok();
                     apply_masked_and_readonly_paths(
                         std::path::Path::new("/"),
                         linux.and_then(|l| l.masked_paths.as_deref()),
                         linux.and_then(|l| l.readonly_paths.as_deref()),
+                        shared_empty.as_deref(),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                 }

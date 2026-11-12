@@ -301,16 +301,54 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> Result<(), Errno> {
     if ret < 0 { Err(errno_last()) } else { Ok(()) }
 }
 
+/// C `open_proc` — detached `fsopen("proc")` when available, else `open(/proc)`.
+pub fn open_proc() -> Result<std::os::fd::OwnedFd, Errno> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    if let Ok(fd) = crate::fsopen_mount("proc", None, None, None) {
+        return Ok(fd);
+    }
+    open(
+        "/proc",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// C `check_proc_super_magic` — ensure `fd` is on procfs.
+pub fn check_proc_super_magic(fd: impl std::os::fd::AsFd) -> Result<(), Errno> {
+    use rustix::fs::{PROC_SUPER_MAGIC, fstatfs};
+
+    let sfs = fstatfs(fd)?;
+    if sfs.f_type != i64::from(PROC_SUPER_MAGIC) {
+        // C: errno 0 + "not on a procfs"; map to INVAL for Result<(), Errno>.
+        return Err(Errno::INVAL);
+    }
+    Ok(())
+}
+
+/// C `libcrun_open_proc_file` without a cached container proc fd.
+pub fn open_proc_file(path: &str, flags: rustix::fs::OFlags) -> Result<std::os::fd::OwnedFd, Errno> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let proc_fd = open_proc()?;
+    openat(&proc_fd, path, flags | OFlags::CLOEXEC, Mode::empty())
+}
+
 /// Close (or mark CLOEXEC) all fds ≥ `n` (C `mark_or_close_fds_ge_than`).
 ///
-/// Prefers `close_range`; falls back to scanning `/proc/self/fd`.
+/// Prefers `close_range`; falls back to scanning `self/fd` via a verified
+/// procfs root (C `libcrun_open_proc_file` + `check_proc_super_magic`).
 ///
 /// Under a seccomp filter that rejects `close_range` (common with the OCI
 /// default profile), the fallback must not close the directory fd while a
-/// `DIR*` / `ReadDir` still owns it — Rust's `closedir` then sees `EBADF` and
-/// panics. C skips `dirfd(dir)`; we snapshot names, drop the handle, then
-/// only act on fds that `F_GETFD` still reports as open.
+/// `DIR*` still owns it — Rust's `closedir` then sees `EBADF` and panics.
+/// C skips `dirfd(dir)`; we snapshot names first, then act.
 pub fn mark_or_close_fds_ge(n: i32, close_now: bool) -> Result<(), Errno> {
+    use std::os::fd::AsRawFd;
+
+    use rustix::fs::{Dir, OFlags};
+
     let flags = if close_now { 0 } else { CLOSE_RANGE_CLOEXEC };
     match close_range(n as u32, u32::MAX, flags) {
         Ok(()) => return Ok(()),
@@ -318,47 +356,51 @@ pub fn mark_or_close_fds_ge(n: i32, close_now: bool) -> Result<(), Errno> {
         Err(e) => return Err(e),
     }
 
+    // C: openat(proc, "self/fd") then verify PROC_SUPER_MAGIC, then fdopendir.
+    let dir_owned = open_proc_file("self/fd", OFlags::RDONLY | OFlags::DIRECTORY)?;
+    check_proc_super_magic(&dir_owned)?;
+    let dir = Dir::new(dir_owned)?;
+    let dir_fd = dir.fd()?.as_raw_fd();
+
     let mut fds = Vec::new();
-    {
-        let dir = std::fs::read_dir("/proc/self/fd").map_err(|_| errno_last())?;
-        for entry in dir.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else {
-                continue;
-            };
-            if s.starts_with('.') {
-                continue;
-            }
-            let Ok(fd) = s.parse::<i32>() else {
-                continue;
-            };
-            if fd >= n {
-                fds.push(fd);
-            }
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Ok(s) = std::str::from_utf8(name.to_bytes()) else {
+            continue;
+        };
+        if s.starts_with('.') {
+            continue;
+        }
+        let Ok(fd) = s.parse::<i32>() else {
+            continue;
+        };
+        if fd >= n && fd != dir_fd {
+            fds.push(fd);
         }
     }
-    // Directory handle dropped — its former fd number is gone; skip it (C
-    // `val == fd`) and any other fd that disappeared in the meantime.
-    fds.retain(|fd| {
-        // SAFETY: F_GETFD probes whether `fd` is still open in this process.
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::fcntl(*fd, libc::F_GETFD) >= 0
-        }
-    });
+    // `Dir` dropped — its dirfd is closed (C closedir).
 
     for fd in fds {
+        // Re-check still open (fd numbers can be reused after Dir drop).
+        // SAFETY: F_GETFD probes whether `fd` is still open in this process.
+        #[allow(unsafe_code)]
+        let still_open = unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 };
+        if !still_open {
+            continue;
+        }
         if close_now {
-            // SAFETY: close an fd we found in /proc/self/fd (best-effort).
+            // SAFETY: close an fd we found under verified procfs self/fd.
             #[allow(unsafe_code)]
-            unsafe {
-                libc::close(fd);
+            let ret = unsafe { libc::close(fd) };
+            if ret < 0 {
+                return Err(errno_last());
             }
         } else {
             // SAFETY: F_SETFD CLOEXEC on that fd.
             #[allow(unsafe_code)]
-            unsafe {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let ret = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            if ret < 0 {
+                return Err(errno_last());
             }
         }
     }

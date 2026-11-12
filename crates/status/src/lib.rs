@@ -169,6 +169,25 @@ pub fn container_status_path(run_dir: &Path, id: &str) -> PathBuf {
     run_dir.join(id).join("status")
 }
 
+/// C `get_shared_empty_directory_path` path component under the run dir.
+pub fn shared_empty_directory_path(run_dir: &Path) -> PathBuf {
+    run_dir.join(".empty-directory")
+}
+
+/// Ensure `<run_dir>/.empty-directory` exists at mode `0555` (C
+/// `get_shared_empty_directory_path`).
+pub fn ensure_shared_empty_directory(run_dir: &Path) -> Result<PathBuf, StatusError> {
+    let path = shared_empty_directory_path(run_dir);
+    let s = path.to_string_lossy();
+    crun_utils::ensure_directory(
+        s.as_ref(),
+        libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o555),
+        false,
+    )
+    .map_err(|e| StatusError::Message(e.to_string()))?;
+    Ok(path)
+}
+
 /// State root + helpers for one runtime instance.
 #[derive(Debug, Clone)]
 pub struct StatusStore {
@@ -192,6 +211,11 @@ impl StatusStore {
         )
         .map_err(|e| StatusError::Message(e.to_string()))?;
         Ok(())
+    }
+
+    /// C `get_shared_empty_directory_path` using this store's run dir.
+    pub fn ensure_shared_empty_directory(&self) -> Result<PathBuf, StatusError> {
+        ensure_shared_empty_directory(&self.run_dir)
     }
 
     pub fn state_dir(&self, id: &str) -> Result<PathBuf, StatusError> {
@@ -665,6 +689,23 @@ mod tests {
             default_run_directory(Some("/run/user/1000")),
             "/run/user/1000/crun"
         );
+    }
+
+    #[test]
+    fn shared_empty_directory_under_run_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "crun-empty-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let empty = ensure_shared_empty_directory(&dir).expect("create");
+        assert_eq!(empty, dir.join(".empty-directory"));
+        assert!(empty.is_dir());
+        // Idempotent.
+        let again = ensure_shared_empty_directory(&dir).expect("again");
+        assert_eq!(again, empty);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

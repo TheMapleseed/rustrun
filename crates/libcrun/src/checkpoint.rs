@@ -537,12 +537,8 @@ fn append_masked_path_mounts_for_dump(
         };
         if meta.is_dir() {
             if empty_dir.is_none() {
-                let dir = store.run_dir.join(".empty-directory");
-                fs::create_dir_all(&dir).map_err(|e| {
-                    Error::Message(format!(
-                        "create shared empty directory `{}`: {e}",
-                        dir.display()
-                    ))
+                let dir = store.ensure_shared_empty_directory().map_err(|e| {
+                    Error::Message(format!("create shared empty directory: {e}"))
                 })?;
                 let s = dir.to_string_lossy().into_owned();
                 out.push((s.clone(), s.clone()));
@@ -645,12 +641,8 @@ fn append_masked_path_mounts(
         };
         if meta.is_dir() {
             if empty_dir.is_none() {
-                let dir = store.run_dir.join(".empty-directory");
-                fs::create_dir_all(&dir).map_err(|e| {
-                    Error::Message(format!(
-                        "create shared empty directory `{}`: {e}",
-                        dir.display()
-                    ))
+                let dir = store.ensure_shared_empty_directory().map_err(|e| {
+                    Error::Message(format!("create shared empty directory: {e}"))
                 })?;
                 let s = dir.to_string_lossy().into_owned();
                 // Register the empty dir as its own external mount once (C).

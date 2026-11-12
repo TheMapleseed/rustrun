@@ -479,6 +479,11 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b30** Idmap staging: no-cross-mount `std::fs` copy (avoid OwnedFd double-close / `/tmp` self-walk); parent prepare uses `/proc/<init>/ns/user` (not host self) so `ridmap` succeeds
 - [x] **M3.8.10b31** Harness `mount --make-rshared /`; open_tree propagation=0 when mount asks shared/slave/unbindable (C #2122); suite **539 ok / 1 not_ok** — only `masked-dir-nlink` (no `/proc/acpi` in Docker/OrbStack)
 - [x] **M3.8.10b32** Rootfs mount path: prefer absolute / `/proc/self/fd/N` (not `.` after fchdir) + rprivate self-bind; unblocks OCI create/state; docker OCI validation harness added
+- [x] **M3.8.10b33** Shared empty dir maskdir: `get_shared_empty_directory_path` / `get_shared_empty_dir_cached` pre-warm; `maskdir_bind_failed` + one-shot tmpfs warning; file masks via `ensure_dev_null` + O_PATH `/dev/null` open_tree
+- [x] **M3.8.10b34** `do_mount_setattr` (MS_*→MOUNT_ATTR_* + atime rewrite); `readonly_path` applies inherited flags before `move_mount` (C keep_flags)
+- [x] **M3.8.10b35** `mark_or_close_fds_ge` fallback: `open_proc` (fsopen)+`open_proc_file`+`check_proc_super_magic`; fail on close/fcntl like C
+- [x] **M3.8.10b36** Init child: `set_init_non_dumpable` (CAP_SYS_PTRACE gate) before ns join; create-time `libcrun_set_oom` / `oomScoreAdj`
+- [x] **M3.8.10b37** Chroot-isolated `open_proc_mounts_in_pidns` (save/restore `/`, child `unshare(NEWNS)`, indexed SCM fds into `preopened_mounts`); deferred full delayed-fork sync
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

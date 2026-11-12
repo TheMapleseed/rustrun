@@ -73,9 +73,12 @@ impl RemountQueue {
     }
 }
 
-/// C `ms_flags_to_mount_attr` (subset used for remount).
+const ALL_PROPAGATIONS_NO_REC: u64 = ms::SHARED | ms::PRIVATE | ms::SLAVE | ms::UNBINDABLE;
+const ALL_PROPAGATIONS: u64 = ms::REC | ALL_PROPAGATIONS_NO_REC;
+
+/// C `ms_flags_to_mount_attr`.
 #[cfg(target_os = "linux")]
-fn ms_flags_to_mount_attr(ms_flags: u64) -> u64 {
+pub(crate) fn ms_flags_to_mount_attr(ms_flags: u64) -> u64 {
     use libcrun_sys::{
         MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NODIRATIME, MOUNT_ATTR_NOEXEC,
         MOUNT_ATTR_NOSUID, MOUNT_ATTR_NOSYMFOLLOW, MOUNT_ATTR_RDONLY, MOUNT_ATTR_STRICTATIME,
@@ -109,6 +112,67 @@ fn ms_flags_to_mount_attr(ms_flags: u64) -> u64 {
     attr
 }
 
+/// C `do_mount_setattr` — apply MS_* via `mount_setattr` on an open_tree fd.
+#[cfg(target_os = "linux")]
+pub fn do_mount_setattr(
+    recursive: bool,
+    target: &str,
+    target_fd: impl std::os::fd::AsFd,
+    clear: u64,
+    set: u64,
+) -> Result<(), MountError> {
+    use libcrun_sys::{
+        MOUNT_ATTR_ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODIRATIME, MOUNT_ATTR_RELATIME,
+        MOUNT_ATTR_STRICTATIME, MountAttr, mount_setattr,
+    };
+
+    let set = set & !ms::BIND;
+    let clear = clear & !ms::BIND;
+
+    let mut attr = MountAttr {
+        propagation: set & ALL_PROPAGATIONS_NO_REC,
+        attr_set: ms_flags_to_mount_attr(set & !ALL_PROPAGATIONS),
+        attr_clr: ms_flags_to_mount_attr(clear & !ALL_PROPAGATIONS),
+        ..MountAttr::default()
+    };
+
+    // C: if any atime flag is set, rewrite ATIME anew (relatime default).
+    let atime = ms::NOATIME | ms::NODIRATIME | ms::RELATIME | ms::STRICTATIME;
+    if set & atime != 0 {
+        attr.attr_set &= !(MOUNT_ATTR_ATIME | MOUNT_ATTR_NODIRATIME);
+        if set & ms::STRICTATIME != 0 {
+            attr.attr_set |= MOUNT_ATTR_STRICTATIME;
+        } else if set & ms::NOATIME != 0 {
+            attr.attr_set |= MOUNT_ATTR_NOATIME;
+        } else {
+            attr.attr_set |= MOUNT_ATTR_RELATIME;
+        }
+        if set & ms::NODIRATIME != 0 {
+            attr.attr_set |= MOUNT_ATTR_NODIRATIME;
+        }
+        attr.attr_clr |= MOUNT_ATTR_ATIME | MOUNT_ATTR_NODIRATIME;
+    } else if clear & (ms::NOATIME | ms::RELATIME | ms::STRICTATIME) != 0 {
+        attr.attr_clr |= MOUNT_ATTR_ATIME;
+    }
+
+    mount_setattr(target_fd.as_fd(), recursive, &attr).map_err(|e| {
+        MountError::Message(format!("mount_setattr `/{target}`: {e}"))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn do_mount_setattr(
+    _recursive: bool,
+    _target: &str,
+    _target_fd: i32,
+    _clear: u64,
+    _set: u64,
+) -> Result<(), MountError> {
+    Err(MountError::Message(
+        "do_mount_setattr requires Linux".into(),
+    ))
+}
+
 /// C `do_remount` — `mount_setattr` when an fd is available, else `mount(2)`.
 pub fn do_remount(
     target_fd: Option<&OwnedFd>,
@@ -119,15 +183,10 @@ pub fn do_remount(
     {
         use std::os::fd::{AsFd, AsRawFd};
 
-        use libcrun_sys::{MountAttr, mount_setattr};
-
         if let Some(fd) = target_fd {
             let set_flags = flags & !(ms::REMOUNT | ms::BIND);
             let clear_flags = REMOUNT_CLEAR_FLAGS & !set_flags;
-            let mut attr = MountAttr::default();
-            attr.attr_set = ms_flags_to_mount_attr(set_flags);
-            attr.attr_clr = ms_flags_to_mount_attr(clear_flags);
-            if mount_setattr(fd.as_fd(), false, &attr).is_ok() {
+            if do_mount_setattr(false, target, fd.as_fd(), clear_flags, set_flags).is_ok() {
                 return Ok(());
             }
             let via = format!("/proc/self/fd/{}", fd.as_raw_fd());

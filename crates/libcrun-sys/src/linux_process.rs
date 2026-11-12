@@ -174,10 +174,10 @@ pub fn waitpid_ignore_stopped(
 /// C `get_process_exit_status`.
 pub fn get_process_exit_status(status: rustix::process::WaitStatus) -> i32 {
     if let Some(code) = status.exit_status() {
-        return code as i32;
+        return code;
     }
     if let Some(sig) = status.terminating_signal() {
-        return 128 + sig as i32;
+        return 128 + sig;
     }
     -1
 }

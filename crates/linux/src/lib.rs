@@ -37,7 +37,10 @@ mod terminal_proxy;
 mod timens;
 mod userns;
 
-pub use caps::{CapsError, apply_capabilities, apply_process_security};
+pub use caps::{
+    CapsError, apply_capabilities, apply_process_security, host_has_cap_sys_ptrace,
+    set_init_non_dumpable,
+};
 pub use channel_fd_pair::{ChannelError, ChannelFdPair};
 pub use chdir::{ChdirError, safe_chdir};
 pub use descriptors::{
@@ -99,13 +102,13 @@ pub use paths::{
 pub use personality::{PersonalityError, set_personality};
 pub use pidfd::{PidfdError, handle_pidfd_receiver};
 pub use pivot::{PivotError, PivotMode, do_pivot_root, do_pivot_root_with_mode, reopen_dev_null};
-pub use remount::{DeferredRemount, RemountQueue, do_remount};
+pub use remount::{DeferredRemount, RemountQueue, do_mount_setattr, do_remount};
 pub use rlimits::{RlimitError, set_rlimits};
 pub use rootfs::{
-    ApplyMountsOpts, DeferredMounts, RootfsError, apply_deferred_cgroup_mounts,
-    apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts, apply_mounts,
-    apply_mounts_with_opts, is_cgroup_mount, is_proc_mount, partition_deferred_mounts,
-    partition_proc_mounts, premount_fill_fds, premount_proc_fds,
+    ApplyMountsOpts, DeferredMounts, OpenProcMountsInPidns, RootfsError,
+    apply_deferred_cgroup_mounts, apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts,
+    apply_mounts, apply_mounts_with_opts, is_cgroup_mount, is_proc_mount, open_proc_mounts_in_pidns,
+    partition_deferred_mounts, partition_proc_mounts, premount_fill_fds, premount_proc_fds,
 };
 pub use runtime_mounts::{
     RuntimeMountError, RuntimeUsernsInfo, destroy_runtime_mounts, make_runtime_mounts,

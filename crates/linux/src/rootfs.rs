@@ -780,6 +780,187 @@ pub fn premount_proc_fds(mounts: &[Mount], preopened: &mut [Option<OwnedFd>]) {
 #[cfg(not(target_os = "linux"))]
 pub fn premount_proc_fds(_mounts: &[Mount], _preopened: &mut [Option<OwnedFd>]) {}
 
+/// Result of [`open_proc_mounts_in_pidns`] (C return 1 vs 0 + filled `mount_fds`).
+#[derive(Debug, Default)]
+pub struct OpenProcMountsInPidns {
+    /// `(mount index, fsopen fd)` pairs.
+    pub fds: Vec<(usize, OwnedFd)>,
+    /// True when every proc mount was opened (C returns 1 → may delay fork).
+    pub all_opened: bool,
+}
+
+/// C `open_mount_of_type` for a proc mount (options + optional SELinux context).
+#[cfg(target_os = "linux")]
+fn open_proc_mount_of_type(
+    m: &Mount,
+    mount_label: Option<&str>,
+    context_type: Option<&str>,
+) -> Result<OwnedFd, RootfsError> {
+    let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+    let source = m.source.as_deref().unwrap_or("");
+    let src = if source.is_empty() {
+        None
+    } else {
+        Some(source)
+    };
+    // proc → LABEL_NONE; still try context when caller asked (matches C retry).
+    let (key, val) = match (
+        crate::lsm::get_mount_label_how("proc"),
+        mount_label,
+        context_type,
+    ) {
+        (crate::lsm::MountLabelHow::Mount, Some(l), Some(k)) if !l.is_empty() => {
+            (Some(k), Some(l))
+        }
+        _ => (None, None),
+    };
+    match libcrun_sys::fsopen_mount_with_data("proc", src, key, val, &opts.data) {
+        Ok(fd) => Ok(fd),
+        Err(_) if key.is_some() => libcrun_sys::fsopen_mount_with_data(
+            "proc",
+            src,
+            None,
+            None,
+            &opts.data,
+        )
+        .map_err(|e| RootfsError::Message(format!("fsopen proc: {e}"))),
+        Err(e) => Err(RootfsError::Message(format!("fsopen proc: {e}"))),
+    }
+}
+
+/// C `open_proc_mounts_in_pidns` — chroot into the bundle root, short-lived
+/// child in the joined pidns opens proc mounts, parent restores `/`.
+///
+/// `creating_userns` mirrors C `unshare_flags & CLONE_NEWUSER` in the child
+/// (unshare `CLONE_NEWNS` so fsopen works without host mnt privileges).
+///
+/// On `chroot` failure returns `all_opened: false` with no fds (C returns 0).
+#[cfg(target_os = "linux")]
+pub fn open_proc_mounts_in_pidns(
+    rootfs: &Path,
+    mounts: &[Mount],
+    creating_userns: bool,
+    mount_label: Option<&str>,
+    context_type: Option<&str>,
+) -> Result<OpenProcMountsInPidns, RootfsError> {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+    use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    use libcrun_sys::rustix::process::{WaitOptions, chroot, fchdir};
+    use libcrun_sys::{ForkResult, fork, waitpid_ignore_stopped};
+
+    let mut missing = 0usize;
+    for m in mounts {
+        if is_proc_mount(m) {
+            missing += 1;
+        }
+    }
+    if missing == 0 {
+        return Ok(OpenProcMountsInPidns {
+            fds: Vec::new(),
+            all_opened: true,
+        });
+    }
+
+    let root_fd = open("/", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| RootfsError::Message(format!("open `/`: {e}")))?;
+    let cwd_fd = open(".", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| RootfsError::Message(format!("open `.`: {e}")))?;
+
+    let (parent_sock, child_sock) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| RootfsError::Message(format!("socketpair: {e}")))?;
+
+    // C: chroot failure → return 0 (create process now), not a hard error.
+    if chroot(rootfs).is_err() {
+        return Ok(OpenProcMountsInPidns {
+            fds: Vec::new(),
+            all_opened: false,
+        });
+    }
+
+    let fork_result = fork();
+    // Parent path (and fork-error path) must leave the chroot (C).
+    let restore = || -> Result<(), RootfsError> {
+        if fchdir(&root_fd).is_err() || chroot(".").is_err() || fchdir(&cwd_fd).is_err() {
+            return Err(RootfsError::Message(
+                "restore the root directory".into(),
+            ));
+        }
+        Ok(())
+    };
+    let child = match fork_result {
+        Ok(ForkResult::Child) => {
+            // Child remains chrooted into the bundle rootfs.
+            drop(parent_sock);
+            if creating_userns {
+                let _ = crate::namespace::unshare_namespaces(crate::namespace::clone_flags::NEWNS);
+            }
+            for (i, m) in mounts.iter().enumerate() {
+                if !is_proc_mount(m) {
+                    continue;
+                }
+                let Ok(fd) = open_proc_mount_of_type(m, mount_label, context_type) else {
+                    libcrun_sys::exit_immediately(1);
+                };
+                let idx = (i as u32).to_le_bytes();
+                if libcrun_sys::send_fd(child_sock.as_fd(), fd.as_raw_fd(), &idx).is_err() {
+                    libcrun_sys::exit_immediately(1);
+                }
+            }
+            libcrun_sys::exit_immediately(0);
+        }
+        Ok(ForkResult::Parent(p)) => {
+            restore()?;
+            drop(child_sock);
+            p
+        }
+        Err(e) => {
+            let _ = restore();
+            return Err(RootfsError::Message(format!("fork: {e}")));
+        }
+    };
+
+    let mut fds = Vec::new();
+    let mut remaining = missing;
+    while remaining > 0 {
+        let mut idx_buf = [0u8; 4];
+        match libcrun_sys::recv_fd_payload(parent_sock.as_fd(), &mut idx_buf) {
+            Ok((Some(fd), n)) if n >= 4 => {
+                let i = u32::from_le_bytes(idx_buf) as usize;
+                if i < mounts.len() {
+                    fds.push((i, fd));
+                    remaining -= 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    let _ = waitpid_ignore_stopped(Some(child), WaitOptions::empty());
+
+    Ok(OpenProcMountsInPidns {
+        all_opened: remaining == 0,
+        fds,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_proc_mounts_in_pidns(
+    _rootfs: &Path,
+    _mounts: &[Mount],
+    _creating_userns: bool,
+    _mount_label: Option<&str>,
+    _context_type: Option<&str>,
+) -> Result<OpenProcMountsInPidns, RootfsError> {
+    Err(RootfsError::Message(
+        "open_proc_mounts_in_pidns requires Linux".into(),
+    ))
+}
 /// Mount a single `name=systemd` cgroup under a tmpfs (force_cgroup_v1).
 #[cfg(target_os = "linux")]
 fn mount_cgroup_systemd_v1(
