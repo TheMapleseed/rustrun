@@ -442,7 +442,7 @@ fn open_nonbind_mounts(
                         match inner {
                             Ok(()) => std::process::exit(0),
                             Err(e) => {
-                                eprintln!("crun-rs mounts helper: {e}");
+                                eprintln!("crun mounts helper: {e}");
                                 std::process::exit(1);
                             }
                         }
@@ -452,7 +452,7 @@ fn open_nonbind_mounts(
             match result {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
-                    eprintln!("crun-rs mounts helper: {e}");
+                    eprintln!("crun mounts helper: {e}");
                     std::process::exit(1);
                 }
             }
@@ -642,7 +642,7 @@ where
             match result {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
-                    eprintln!("crun-rs mounts helper: {e}");
+                    eprintln!("crun mounts helper: {e}");
                     std::process::exit(1);
                 }
             }

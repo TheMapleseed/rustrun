@@ -22,12 +22,12 @@ fi
 
 cargo build "${BUILD_ARGS[@]}"
 
-BIN="$ROOT/target/debug/crun-rs"
+BIN="$ROOT/target/debug/crun"
 if [[ ! -x "$BIN" ]]; then
-  BIN="$ROOT/target/release/crun-rs"
+  BIN="$ROOT/target/release/crun"
 fi
 if [[ ! -x "$BIN" ]]; then
-  echo "error: crun-rs binary not found under target/" >&2
+  echo "error: crun binary not found under target/" >&2
   exit 1
 fi
 

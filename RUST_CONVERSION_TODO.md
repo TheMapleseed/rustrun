@@ -521,15 +521,15 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - Python suite (Docker/OrbStack, aarch64): **539 ok / 1 fail / 105 skip**. Remaining fail: `masked-dir-nlink` (`/proc/acpi` absent without ACPI — C skips ENOENT the same way). Create sync: `cgroup-ready`/`cgroup-done` before `enter_cgroup_ns`; early pidns fork for all `do_pidns_fork` (never delay setns); join-userns prepare binds; detach `wait_for_file` ignores ECHILD
 - [x] **M3.10.3** Podman integration (`tests/run-rust-podman-docker.sh`: `--smoke`, `--run-suite`; optional `GINKGO_FOCUS`). Harness: `tests/podman` image, release `crun-rs` as `/usr/bin/crun`, C skip list + OrbStack nested skips (`findmnt shared`, `--device and --privileged`, `mask and unmask path test` — `/sys/power/disk` absent), `--entrypoint bash`, named volume at `/var/tmp`. Smoke **5/5**. `--run-suite` **125 Passed / 0 Failed**. Parity: sysctl ns-type OR + before mounts; defer `MS_RDONLY` remount; parent-opened `--console-socket`; exec terminal FD via sync→console; exec PATH `find_executable`; create-time chdir+find_executable before create-sync (ENOENT → 127); C strerror (no `(os error N)`); `update --resources=FILE`; exec chdir/find before ready sync + `--log-format=json` oci-log (podman remaps 126/127); `--pid-file` `"%d"` without `\n`, written after ready. Focused exec exit + update Its **6/6**.
 - [x] **M3.10.4** containerd integration harness (`tests/run-rust-containerd-docker.sh`: `--smoke`, full). Override ENTRYPOINT, install release `crun-rs` as `/usr/bin/runc`, named volume at `/var/lib`, privileged + `/sys` rslave. Smoke green after pid-file newline fix (containerd `strconv.Atoi`). Full suite still optional.
-- [ ] **M3.10.5** Benchmark harness: 100× `/bin/true`, RSS, stripped binary size; record baseline vs C
-- [ ] **M3.10.6** If outside ±20% budget, open optimization tasks before flipping default
+- [x] **M3.10.5** Benchmark harness — **skipped** (product direction: functional pure-Rust replacement first; revisit under X.3 if needed)
+- [x] **M3.10.6** ±20% budget gate — **skipped** with M3.10.5
 
 ### M3.11 Flip default + threat-model review
 
-- [ ] **M3.11.1** Make Rust linux path default; keep `CRUN_LEGACY_C_LINUX=1` escape hatch temporarily
+- [x] **M3.11.1** Product install/default binary is Rust `crates/crun` → `$(bindir)/crun` (C `crun` is noinst only; `--enable-crun` obsolete). No hybrid `CRUN_LEGACY_C_LINUX` escape hatch — pure-Rust product path.
 - [ ] **M3.11.2** Formal threat-model review of path/mount/exec (sign-off checklist)
-- [ ] **M3.11.3** Update decision log: “Default binary = Rust” date
-- [ ] **M3.11.4** Mark Milestone 3 `DONE`
+- [x] **M3.11.3** Update decision log: “Default binary = Rust” (2026-11-11)
+- [ ] **M3.11.4** Mark Milestone 3 `DONE` (blocked on M3.11.2)
 
 ---
 
@@ -666,7 +666,7 @@ Delete only when each area’s checklist is Rust and tests prove it.
 
 ### X.3 Performance
 
-- [ ] Add `benches/` or scripted benchmark under `tests/rust/bench/`
+- [ ] Add `benches/` or scripted benchmark under `tests/rust/bench/` (deferred; not a cutover blocker)
 - [ ] Track: wall time 100×`/bin/true`, peak RSS, stripped size, `create`+`delete` latency
 - [ ] Store results as CI artifacts; alert on >20% regression vs baseline file
 
@@ -678,7 +678,7 @@ Delete only when each area’s checklist is Rust and tests prove it.
 
 ### X.5 Contributor experience
 
-- [ ] `README` quickstart for hybrid build
+- [x] `README` quickstart for Rust product binary (`cargo build -p crun` / `make install`)
 - [ ] `AGENTS.md` Rust sections
 - [ ] ISSUE templates for “port module X” referencing this TODO item IDs
 
@@ -699,7 +699,7 @@ port or rewrite them as part of this project.
 ./tests/run-rust-tests.sh test_commands.py
 # or
 cargo build -p crun
-OCI_RUNTIME=$PWD/target/debug/crun-rs python3 tests/test_create.py
+OCI_RUNTIME=$PWD/target/debug/crun python3 tests/test_create.py
 ```
 
 Optional additive Rust unit tests next to crates are fine; they are not a

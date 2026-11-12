@@ -29,7 +29,7 @@ pub fn create_keyring(name: Option<&str>, selinux_label: Option<&str>) -> Result
     match libcrun_sys::keyctl_join_session_keyring(name) {
         Ok(_) => {}
         Err(e) if e == libcrun_sys::rustix::io::Errno::NOSYS => {
-            eprintln!("crun-rs: could not create a new keyring: keyctl_join is not supported");
+            eprintln!("crun: could not create a new keyring: keyctl_join is not supported");
         }
         Err(e) => {
             return Err(KeyringError::Message(format!(

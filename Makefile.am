@@ -75,8 +75,8 @@ libcrun_SOURCES = src/libcrun/utils.c \
 		src/libcrun/net_device.c \
 		src/libcrun/terminal.c
 
-# Full C sources until the Rust `crates/crun` binary replaces this tree.
-# Rust conversion is Cargo-only (no hybrid libcrun_rs.a link).
+# Legacy C libcrun sources (unit tests / optional --enable-crun). The product
+# OCI runtime binary is pure Rust (`crates/crun` → $(bindir)/crun).
 libcrun_SOURCES += src/libcrun/error.c \
 		src/libcrun/context.c \
 		src/libcrun/spec.c \
@@ -239,12 +239,9 @@ endif
 
 UNIT_TESTS = tests/tests_libcrun_utils tests/tests_libcrun_ring_buffer tests/tests_libcrun_errors tests/tests_libcrun_intelrdt tests/tests_libcrun_terminal tests/tests_libcrun_custom_handler tests/tests_libcrun_linux tests/tests_libcrun_signals tests/tests_libcrun_mount_flags tests/tests_libcrun_chroot_realpath tests/tests_libcrun_seccomp_notify tests/tests_libcrun_cgroup
 
-if ENABLE_CRUN
-bin_PROGRAMS = crun
-noinst_PROGRAMS =
-else
+# Legacy C `crun` is always noinst (unit/debug). Product install is Rust below.
+# `--enable-crun` is retained for configure compatibility but no longer installs C.
 noinst_PROGRAMS = crun
-endif
 
 check_PROGRAMS = $(UNIT_TESTS) tests/tests_libcrun_fuzzer tests/no_openat2
 
@@ -439,15 +436,34 @@ BUILT_SOURCES = .version git-version.h
 
 CLEANFILES = crun.spec .version git-version.h $(LUACRUN_ROCKSPEC)
 
-man1_MANS =
-
-if ENABLE_CRUN
-man1_MANS += crun.1
-endif
+man1_MANS = crun.1
 
 if ENABLE_KRUN
 man1_MANS += krun.1
 endif
+
+# Product binary: pure Rust `crates/crun`. Override features with
+# CRUN_CARGO_FEATURES (default matches typical distro OCI runtime).
+CARGO ?= cargo
+CRUN_CARGO_FEATURES ?= seccomp,systemd,criu
+CARGO_TARGET_DIR ?= $(abs_top_builddir)/target
+
+.PHONY: rust-crun
+rust-crun:
+	@command -v $(CARGO) >/dev/null 2>&1 || { \
+	  echo "error: $(CARGO) not found; install Rust to build the product crun" >&2; \
+	  exit 1; \
+	}
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(CARGO) build --release -p crun \
+		--manifest-path "$(abs_top_srcdir)/Cargo.toml" \
+		--features "$(CRUN_CARGO_FEATURES)"
+
+all-local: rust-crun
+
+install-exec-local: rust-crun
+	$(MKDIR_P) "$(DESTDIR)$(bindir)"
+	$(INSTALL_PROGRAM) "$(CARGO_TARGET_DIR)/release/crun$(EXEEXT)" \
+		"$(DESTDIR)$(bindir)/crun$(EXEEXT)"
 
 install-exec-hook:
 if ENABLE_KRUN
@@ -458,6 +474,7 @@ if ENABLE_WASM
 endif
 
 uninstall-hook:
+	rm -f $(DESTDIR)$(bindir)/crun$(EXEEXT)
 if ENABLE_KRUN
 	rm -f $(DESTDIR)$(bindir)/krun$(EXEEXT)
 endif

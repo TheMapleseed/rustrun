@@ -1,7 +1,7 @@
-//! Product-facing Rust `crun` CLI.
+//! Product-facing pure Rust `crun` CLI.
 //!
 //! Point the frozen suite at this binary with:
-//! `OCI_RUNTIME=$(pwd)/target/debug/crun-rs` (see `tests/run-rust-tests.sh`).
+//! `OCI_RUNTIME=$(pwd)/target/debug/crun` (see `tests/run-rust-tests.sh`).
 
 #![forbid(unsafe_code)]
 

@@ -328,7 +328,7 @@ fn build_filter_context(
                         )));
                     }
                     Err(_) => {
-                        eprintln!("crun-rs: unknown seccomp syscall `{name}` ignored");
+                        eprintln!("crun: unknown seccomp syscall `{name}` ignored");
                         continue;
                     }
                 };

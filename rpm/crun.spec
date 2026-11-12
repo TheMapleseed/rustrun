@@ -22,7 +22,7 @@
 
 %endif
 
-Summary: OCI runtime written in C
+Summary: OCI runtime written in Rust
 Name: crun
 %if %{defined copr_build}
 Epoch: 102
@@ -51,6 +51,8 @@ ExclusiveArch: aarch64 ppc64le riscv64 s390x x86_64
 %endif
 BuildRequires: autoconf
 BuildRequires: automake
+BuildRequires: cargo
+BuildRequires: rust
 BuildRequires: gcc
 %if !%{defined copr_build}
 BuildRequires: gnupg2
@@ -75,6 +77,18 @@ BuildRequires: wasmedge-devel
 BuildRequires: python
 BuildRequires: glibc-static
 Provides: oci-runtime
+
+# Product binary is crates/crun (Cargo). Features mirror historic configure.
+%global crun_cargo_features seccomp,systemd,criu
+%if %{defined krun_support}
+%global crun_cargo_features %{crun_cargo_features},krun
+%endif
+%if %{defined wasm_support}
+%global crun_cargo_features %{crun_cargo_features},wasm
+%endif
+%if %{defined wasmedge_support}
+%global crun_cargo_features %{crun_cargo_features},wasmedge
+%endif
 
 %description
 %{name} is a OCI runtime
@@ -114,10 +128,10 @@ Recommends: wasmedge
 %build
 ./autogen.sh
 ./configure --disable-silent-rules %{krun_opts} %{wasmedge_opts} %{blake3_opts}
-%make_build
+%make_build CRUN_CARGO_FEATURES=%{crun_cargo_features}
 
 %install
-%make_install prefix=%{_prefix}
+%make_install prefix=%{_prefix} CRUN_CARGO_FEATURES=%{crun_cargo_features}
 rm -rf %{buildroot}%{_prefix}/lib*
 
 # Placeholder check to silence rpmlint

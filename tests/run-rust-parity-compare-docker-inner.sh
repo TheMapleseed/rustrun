@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Inner half of run-rust-parity-compare-docker.sh (runs inside Linux).
 #
-# Builds C `crun` and Rust `crun-rs`, creates the same OCI bundle with each,
+# Builds C `crun` and Rust `crun`, creates the same OCI bundle with each,
 # and diffs namespaces / mounts / caps / cgroup / rootfs for the paused init.
 set -euo pipefail
 
@@ -110,13 +110,13 @@ if [[ ! -x "$C_BIN" ]]; then
   exit 1
 fi
 
-echo "==> building crun-rs (features=$FEATURES)"
+echo "==> building crun (features=$FEATURES)"
 BUILD_ARGS=(-p crun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 cargo build "${BUILD_ARGS[@]}"
-RS_BIN="${CARGO_TARGET_DIR:-target}/debug/crun-rs"
+RS_BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
 RS_BIN="$(cd "$(dirname "$RS_BIN")" && pwd)/$(basename "$RS_BIN")"
 if [[ ! -x "$RS_BIN" ]]; then
   echo "error: missing $RS_BIN" >&2

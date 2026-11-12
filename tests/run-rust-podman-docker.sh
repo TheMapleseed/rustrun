@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run Podman e2e against crun-rs inside a privileged Linux container
+# Run Podman e2e against crun inside a privileged Linux container
 # (OrbStack / Docker). Host can be macOS.
 #
 # Builds the tests/podman image (Fedora + podman from source), then runs an
-# inner script that cargo-builds crun-rs and points OCI_RUNTIME at it.
+# inner script that cargo-builds crun and points OCI_RUNTIME at it.
 #
 # Usage:
 #   ./tests/run-rust-podman-docker.sh                # full ginkgo suite (long)
@@ -12,13 +12,13 @@
 #
 # Env:
 #   CRUN_RS_FEATURES    cargo features (default: seccomp,systemd)
-#   CRUN_PODMAN_IMAGE   image tag (default: crun-rs-podman:local)
+#   CRUN_PODMAN_IMAGE   image tag (default: crun-podman:local)
 #   CRUN_PODMAN_VOLUME  docker volume for /var/tmp (default: crun-podman-vartmp)
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IMAGE="${CRUN_PODMAN_IMAGE:-crun-rs-podman:local}"
+IMAGE="${CRUN_PODMAN_IMAGE:-crun-podman:local}"
 FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
 
 if ! command -v docker >/dev/null 2>&1; then

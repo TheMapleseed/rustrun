@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run opencontainers/runtime-tools validation against crun-rs inside a
+# Run opencontainers/runtime-tools validation against crun inside a
 # privileged Linux container (OrbStack / Docker). Host can be macOS.
 #
 # Usage:

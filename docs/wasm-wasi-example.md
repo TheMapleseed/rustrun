@@ -55,7 +55,7 @@ This is from a main function from a wasm module
 
 ## Rust build flags
 
-The Rust product binary (`crun-rs`) enables Wasm handlers via Cargo features
+The Rust product binary (`crun`) enables Wasm handlers via Cargo features
 (MSRV **1.97**+):
 
 ```console

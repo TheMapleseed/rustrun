@@ -15,7 +15,7 @@ Threat model: the OCI config and `--bundle` are trusted; the **rootfs** is hosti
 
 ## Requires Linux (integration)
 
-Run against `crun-rs` with a crafted rootfs:
+Run against `crun` with a crafted rootfs:
 
 ```bash
 ./tests/run-rust-tests.sh test_paths.py

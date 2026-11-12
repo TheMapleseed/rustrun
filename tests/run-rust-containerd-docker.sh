@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run containerd integration against crun-rs inside a privileged Linux
+# Run containerd integration against crun inside a privileged Linux
 # container (OrbStack / Docker). Host can be macOS.
 #
 # Builds the tests/containerd image (Ubuntu + containerd from source), then
-# runs an inner script that cargo-builds crun-rs and installs it as `runc`
+# runs an inner script that cargo-builds crun and installs it as `runc`
 # (same RUNC_FLAVOR=crun path as tests/containerd/run-tests.sh).
 #
 # Usage:
@@ -12,14 +12,14 @@
 #
 # Env:
 #   CRUN_RS_FEATURES       cargo features (default: seccomp,systemd)
-#   CRUN_CONTAINERD_IMAGE  image tag (default: crun-rs-containerd:local)
+#   CRUN_CONTAINERD_IMAGE  image tag (default: crun-containerd:local)
 #   CRUN_CONTAINERD_VOLUME docker volume for /var/lib (default: crun-containerd-varlib)
 #   CONTAINERD_TESTFLAGS   extra go test flags (appended)
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-IMAGE="${CRUN_CONTAINERD_IMAGE:-crun-rs-containerd:local}"
+IMAGE="${CRUN_CONTAINERD_IMAGE:-crun-containerd:local}"
 FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
 
 if ! command -v docker >/dev/null 2>&1; then

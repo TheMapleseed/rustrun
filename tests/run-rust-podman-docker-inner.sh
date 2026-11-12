@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Inner half of run-rust-podman-docker.sh (runs inside the podman test image).
 #
-# Builds crun-rs, installs it as the OCI runtime, then runs Podman e2e
+# Builds crun, installs it as the OCI runtime, then runs Podman e2e
 # (same skip list as tests/podman/run-tests.sh).
 set -euo pipefail
 
@@ -43,13 +43,13 @@ if [[ -f "$WORKDIR/rust-toolchain.toml" ]]; then
   (cd "$WORKDIR" && rustup show >/dev/null)
 fi
 
-echo "==> building crun-rs (features=$FEATURES)"
+echo "==> building crun (features=$FEATURES)"
 BUILD_ARGS=(-p crun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 (cd "$WORKDIR" && cargo build --release "${BUILD_ARGS[@]}")
-RS_BIN="${CARGO_TARGET_DIR:-$WORKDIR/target}/release/crun-rs"
+RS_BIN="${CARGO_TARGET_DIR:-$WORKDIR/target}/release/crun"
 RS_BIN="$(cd "$(dirname "$RS_BIN")" && pwd)/$(basename "$RS_BIN")"
 if [[ ! -x "$RS_BIN" ]]; then
   echo "error: missing $RS_BIN" >&2

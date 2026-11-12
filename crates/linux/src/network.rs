@@ -165,7 +165,7 @@ fn setup_device_in_netns(
             match result {
                 Ok(()) => std::process::exit(0),
                 Err(e) => {
-                    eprintln!("crun-rs netns helper: {e}");
+                    eprintln!("crun netns helper: {e}");
                     std::process::exit(1);
                 }
             }

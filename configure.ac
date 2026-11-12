@@ -74,15 +74,18 @@ case "${lt_cv_prog_compiler_static_works}" in
 esac
 AM_CONDITIONAL([BUILD_STATIC_TESTS], [test "x${build_static_tests}" = xtrue])
 
+dnl Product `crun` is always the Rust binary (`crates/crun`). Legacy C `crun`
+dnl remains a noinst target for unit/debug builds. --enable-crun is accepted
+dnl for compatibility but does not change the install path.
 AC_ARG_ENABLE(crun,
-AS_HELP_STRING([--enable-crun], [Include crun executable in installation (default: yes)]),
+AS_HELP_STRING([--enable-crun], [Obsolete (product binary is always Rust crates/crun)]),
 [
 case "${enableval}" in
 	yes) enable_crun=true ;;
 	no) enable_crun=false ;;
 	*) AC_MSG_ERROR(bad value $(enableval) for --disable-crun) ;;
 esac],
-[enable_crun=true])
+[enable_crun=false])
 AM_CONDITIONAL([ENABLE_CRUN], [test "x${enable_crun}" = xtrue])
 
 AC_ARG_ENABLE(libcrun,

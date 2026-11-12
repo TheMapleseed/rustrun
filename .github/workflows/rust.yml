@@ -53,8 +53,8 @@ jobs:
       - name: ${{ matrix.cmd }}
         run: ${{ matrix.run }}
 
-  crun-rs:
-    name: build crun-rs (${{ matrix.features }})
+  crun:
+    name: build crun (${{ matrix.features }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

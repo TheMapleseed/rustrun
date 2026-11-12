@@ -5,8 +5,8 @@ preserving OCI runtime behavior, the libcrun library contract, performance
 characteristics, and the security posture in [THREAT_MODEL.md](THREAT_MODEL.md)
 and [SECURITY.md](SECURITY.md).
 
-Status: **planning only**. No conversion work starts until the decisions in
-§1 are locked and a first milestone is explicitly approved.
+Status: **in progress**. Product default binary is Rust `crates/crun` (2026-11-11).
+Remaining work: threat-model sign-off, handler/bindings cutover, C deletion (M5).
 
 ### Locked product decision (2026-11-07)
 
@@ -288,7 +288,7 @@ smoke on cgroup v2 rootless and rootful.
 **Exit:** Documented handler matrix; CI covers at least one Wasm handler and
 krun build flavor.
 
-#### Handler support matrix (Rust `crun-rs`)
+#### Handler support matrix (Rust `crun`)
 
 | Handler | Cargo feature | Engine linkage | `run` status |
 |---------|---------------|----------------|--------------|
@@ -445,7 +445,7 @@ mount setup, avoid `libstd` bloat via feature trim, LTO, and selective
 | 2026-11-07 | Features stay in extracted `features.c` until Rust JSON port | **SUPERSEDED** — implement features in Rust; delete C when replaced |
 | 2026-11-07 | **Pure Rust product binary; no crun-C FFI / no new C shims** | User direction: complete replacement of C for the container binary |
 | 2026-11-07 | **`#![forbid(unsafe_code)]` in all first-party crates** | Safe layered design; no hand-written unsafe/FFI in crun Rust |
-| TBD | Default install = Rust `crun` | When parity milestones pass |
+| 2026-11-11 | Default install = Rust `crun` | Product flip: `crates/crun` binary named `crun`; Automake installs Rust; C is noinst; benches deferred |
 
 ---
 

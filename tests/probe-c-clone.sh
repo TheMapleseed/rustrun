@@ -58,6 +58,6 @@ fi
 /work/crun --root "$ROOT" delete -f c-c 2>/dev/null || true
 
 echo "=== Rust create ==="
-/work/target-linux/debug/crun-rs --root "$ROOT" --cgroup-manager=cgroupfs create --bundle "$B" c-r 2>&1 || true
+/work/target-linux/debug/crun --root "$ROOT" --cgroup-manager=cgroupfs create --bundle "$B" c-r 2>&1 || true
 echo "Rust status:"; cat "$ROOT/c-r/status" 2>/dev/null | python3 -m json.tool 2>/dev/null | head -40 || ls -la "$ROOT/c-r" 2>&1
 echo "Rust cgroup dirs:"; find /sys/fs/cgroup -maxdepth 3 -type d -name 'c-r' 2>/dev/null || true

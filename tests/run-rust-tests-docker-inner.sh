@@ -64,13 +64,12 @@ cargo --version
 
 echo "==> building tests/init"
 if [[ ! -x tests/init ]]; then
-  if [[ ! -f config.status ]]; then
-    ./autogen.sh >/tmp/autogen.log 2>&1 || {
-      tail -40 /tmp/autogen.log
-      exit 1
-    }
-  fi
-  # Always reconfigure when deps may have changed (e.g. first docker run).
+  # Always regenerates with the container's autoconf/automake so host-edited
+  # configure.ac / Makefile.am do not demand a mismatched aclocal version.
+  ./autogen.sh >/tmp/autogen.log 2>&1 || {
+    tail -40 /tmp/autogen.log
+    exit 1
+  }
   ./configure >/tmp/configure.log 2>&1 || {
     tail -40 /tmp/configure.log
     exit 1
@@ -81,14 +80,14 @@ if [[ ! -x tests/init ]]; then
   }
 fi
 
-echo "==> building crun-rs (features=$FEATURES)"
+echo "==> building crun (features=$FEATURES)"
 BUILD_ARGS=(-p crun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 cargo build "${BUILD_ARGS[@]}"
 
-BIN="${CARGO_TARGET_DIR:-target}/debug/crun-rs"
+BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
 if [[ ! -x "$BIN" ]]; then
   echo "error: missing $BIN" >&2
   exit 1

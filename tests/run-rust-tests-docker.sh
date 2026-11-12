@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the frozen Python suite against crun-rs inside a privileged Linux
+# Run the frozen Python suite against crun inside a privileged Linux
 # container (OrbStack / Docker). Host can be macOS.
 #
 # Usage:

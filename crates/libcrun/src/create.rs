@@ -330,14 +330,14 @@ fn run_with_prefork(ctx: &RuntimeContext, id: &str, bundle: &str) -> Result<i32>
             // C `detach_process`: setsid + fork; intermediate exits so the
             // steward is reparented and not tied to the caller tty/session.
             if let Err(e) = crun_utils::detach_process() {
-                eprintln!("crun-rs prefork: detach process: {e}");
+                eprintln!("crun prefork: detach process: {e}");
                 let _ = child_w.write_all(&(-1_i32).to_le_bytes());
                 libcrun_sys::exit_immediately(1);
             }
             let code = match ctx.run_direct(id, bundle) {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!("crun-rs prefork: {e}");
+                    eprintln!("crun prefork: {e}");
                     // Do not delete an already-running container when the
                     // failure is "id already exists" (C leaves it alone).
                     let msg = e.to_string();
@@ -2364,7 +2364,7 @@ fn wait_for_process(
                     } else if let Some(target) = main {
                         if let Err(e) = libcrun_sys::kill_raw(target, signo as i32) {
                             eprintln!(
-                                "crun-rs: forward signal {signo} to {}: {e}",
+                                "crun: forward signal {signo} to {}: {e}",
                                 target.as_raw_nonzero()
                             );
                         }

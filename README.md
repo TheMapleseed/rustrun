@@ -5,8 +5,8 @@
 [![Coverity Status](https://scan.coverity.com/projects/17787/badge.svg)](https://scan.coverity.com/projects/giuseppe-crun)
 [![CodeQL](https://github.com/containers/crun/workflows/CodeQL/badge.svg)](https://github.com/containers/crun/actions?query=workflow%3ACodeQL)
 
-A fast and low-memory footprint OCI Container Runtime fully written in
-C.
+A fast and low-memory footprint OCI Container Runtime written in
+**Rust** (edition 2024).
 
 crun conforms to the OCI Container Runtime specifications
 (<https://github.com/opencontainers/runtime-spec>).
@@ -15,22 +15,44 @@ crun conforms to the OCI Container Runtime specifications
 
 The user documentation is available [here](crun.1.md).
 
-## Rust conversion (in progress)
+## Build
 
-The product is being converted to a **pure Rust** `crun` binary (edition
-2024, no `unsafe` in first-party crates). See
-[RUST_CONVERSION.md](RUST_CONVERSION.md) and
-[RUST_CONVERSION_TODO.md](RUST_CONVERSION_TODO.md).
+The product OCI runtime is the pure Rust binary in `crates/crun`
+(`#![forbid(unsafe_code)]` in first-party crates; no FFI into crun’s own C).
 
-The Automake/`src/` C tree remains the installed runtime until the Rust
-binary reaches parity. Rust work is Cargo-only:
+### Cargo (primary)
 
 ```console
-$ cargo test --workspace
-$ cargo build -p crun          # crates/crun → crun-rs
+$ cargo build --release -p crun --features seccomp,systemd,criu
+$ ./target/release/crun --version
 ```
 
-The existing C/Python test suites are unchanged and remain the parity bar.
+Point the frozen C/Python suites at this binary (suite itself unmodified):
+
+```console
+$ ./tests/run-rust-tests-docker.sh --smoke   # Linux / Docker harness
+$ OCI_RUNTIME=$PWD/target/debug/crun python3 tests/test_commands.py
+```
+
+Conversion tracking: [RUST_CONVERSION.md](RUST_CONVERSION.md),
+[RUST_CONVERSION_TODO.md](RUST_CONVERSION_TODO.md).
+
+### Automake install wrapper
+
+`make install` builds and installs the Rust product binary (requires `cargo`
+on `PATH`). Override features with `CRUN_CARGO_FEATURES` (default
+`seccomp,systemd,criu`):
+
+```console
+$ ./autogen.sh
+$ ./configure
+$ make
+$ sudo make install
+```
+
+The Automake `src/` tree remains for legacy unit tests and an optional C
+rebuild as `noinst`. First-party C will be removed once remaining cutover
+items (handlers, bindings, CRIU host coverage) are finished.
 
 ## Releases
 
@@ -49,10 +71,10 @@ $ gpg --no-default-keyring --keyring ./crun.gpg --verify crun-1.29.1.tar.zst.asc
 ## Why another implementation?
 
 While most of the tools used in the Linux containers ecosystem are
-written in Go, I believe C is a better fit for a lower level tool like a
-container runtime. runc, the most used implementation of the OCI runtime
-specs written in Go, re-execs itself and use a module written in C for
-setting up the environment before the container process starts.
+written in Go, a systems language is a better fit for a lower level tool
+like a container runtime. runc, the most used implementation of the OCI
+runtime specs written in Go, re-execs itself and uses a module written in C
+for setting up the environment before the container process starts.
 
 crun aims to be also usable as a library that can be easily included in
 programs without requiring an external process for managing OCI
@@ -82,9 +104,22 @@ it works
 
 ## Dependencies
 
-These dependencies are required for the build:
+### Product (Rust) build
 
-### Fedora
+```console
+$ # Fedora
+$ sudo dnf install -y cargo rust gcc libseccomp-devel systemd-devel libcap-devel
+```
+
+Cargo features of interest: `seccomp`, `systemd`, `criu`, `wasm`, `wasmer`,
+`spin`, `krun`, …
+
+### Legacy Automake / C tree (optional)
+
+These dependencies are required when rebuilding the legacy C sources or
+generating libocispec parsers for C unit tests:
+
+#### Fedora
 
 ```console
 $ sudo dnf install -y \
@@ -93,7 +128,7 @@ $ sudo dnf install -y \
     python python-libmount systemd-devel json-c-devel
 ```
 
-### RHEL/CentOS Stream 9
+#### RHEL/CentOS Stream 9
 
 ```console
 $ sudo dnf config-manager --set-enabled crb
@@ -103,7 +138,7 @@ $ sudo dnf install -y \
     python python-libmount systemd-devel json-c-devel
 ```
 
-### RHEL/CentOS Stream 10
+#### RHEL/CentOS Stream 10
 
 ```console
 $ sudo dnf config-manager --set-enabled crb
@@ -113,7 +148,7 @@ $ sudo dnf install -y \
     python python-libmount systemd-devel
 ```
 
-### Ubuntu
+#### Ubuntu
 
 ```console
 $ sudo apt-get install -y make git gcc build-essential pkgconf libtool \
@@ -121,14 +156,14 @@ $ sudo apt-get install -y make git gcc build-essential pkgconf libtool \
    autoconf python3 automake
 ```
 
-### Alpine
+#### Alpine
 
 ```console
 # apk add gcc automake autoconf libtool gettext pkgconf git make musl-dev \
     python3 libcap-dev libseccomp-dev json-c-dev argp-standalone
 ```
 
-### Tumbleweed
+#### Tumbleweed
 
 ```console
 # zypper install make automake autoconf gettext libtool gcc libcap-devel \
@@ -145,29 +180,11 @@ as a compiler flag.
 # make
 ```
 
-## Build
-
-Unless you are also building the Python bindings, Python is needed only
-by libocispec to generate the C parser at build time, it won't be used
-afterwards.
-
-Once all the dependencies are installed:
-
-```console
-$ ./autogen.sh
-$ ./configure
-$ make
-```
-
-To install into default PREFIX (`/usr/local`):
-
-```console
-$ sudo make install
-```
-
 ### Shared Libraries
 
-The previous build instructions do not enable shared libraries, therefore you will be unable to use libcrun. If you wish to build the shared libraries you can change the previous `./configure` statement to `./configure --enable-shared`.
+The Automake build can still produce a shared C `libcrun` with
+`./configure --enable-shared` for legacy consumers. The installed product
+`crun` binary itself is the Rust crate.
 
 ## Static build
 

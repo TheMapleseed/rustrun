@@ -8,10 +8,10 @@ license = "GPL-2.0-or-later"
 repository.workspace = true
 rust-version.workspace = true
 publish = false
-description = "crun OCI runtime CLI (Rust product binary; drive frozen tests via OCI_RUNTIME)"
+description = "crun OCI runtime CLI (pure Rust product binary)"
 
 [[bin]]
-name = "crun-rs"
+name = "crun"
 path = "src/main.rs"
 
 [lints]
