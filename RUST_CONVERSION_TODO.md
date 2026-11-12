@@ -285,7 +285,7 @@ File: `cgroup-resources.c`.
 - [x] **M2.4.2** `RuntimeContext::update_from_json` → `update_cgroup_resources`
 - [x] **M2.4.3** `update_from_file` / `update_from_values`
 - [ ] **M2.4.4** Keep `tests/test_cgroup_resources.py`, `test_resources.py`, `test_limits.py`, `test_update.py` green
-- [x] **M2.4.5** CLI `crun-rs update` (`-r`, memory/cpu/pids/cpuset/blkio); intel-rdt schemas still TODO
+- [x] **M2.4.5** CLI `crun update` (`-r`, memory/cpu/pids/cpuset/blkio); intel-rdt `--l3-cache-schema` / `--mem-bw-schema` + API `schemata` (M3.8.10b48)
 
 ### M2.5 Cgroup backends
 
@@ -493,6 +493,9 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 - [x] **M3.8.10b44** Parent `umask(0)` + `set_mempolicy` before clone (C `container.c` create path; child inherits).
 - [x] **M3.8.10b45** Parent `create_keyring` before clone (C `setup_container_keyring`); drop child post-unshare keyctl.
 - [x] **M3.8.10b46** Re-`set_init_non_dumpable` after `set_id_init` (C: setresuid resets dumpable to `fs.suid_dumpable`).
+- [x] **M3.8.10b47** Open `/proc/self/timens_offsets` before userns/`set_id_init` (C `libcrun_open_proc_file`); write after NEWTIME unshare/join. Dumpable drop would make a late open fail under userns.
+- [x] **M3.8.10b48** `update_intel_rdt`: pass `schemata` through `RuntimeContext` / write only update-supplied fields (C `libcrun_update_intel_rdt` / `resctl_update`); CLI still only forwards `--l3-cache-schema` / `--mem-bw-schema`.
+- [ ] **M3.8.10b49** Full delayed-pidns parent sync (C `do_delayed_pidns_fork` + sync-socket pid=0 / late pid swap / deferred `set_scheduler`+pidfd); Rust still uses file-based `init-pid` wait.
 - [x] **M3.8.11** Keep `test_create.py`, `test_start.py`, `test_commands.py` green via OrbStack/Docker `/work` harness
 
 ### M3.9 Exec / join

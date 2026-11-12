@@ -1,7 +1,6 @@
 //! Time-namespace offset setup (`/proc/self/timens_offsets`).
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::os::fd::{AsFd, OwnedFd};
 
 use crun_oci_spec::LinuxTimeOffsets;
 
@@ -20,25 +19,45 @@ impl std::fmt::Display for TimensError {
 
 impl std::error::Error for TimensError {}
 
-/// Write OCI `linux.timeOffsets` into `/proc/self/timens_offsets`.
+/// Open `/proc/self/timens_offsets` for writing (C `libcrun_open_proc_file`).
 ///
-/// Must run after the time namespace is created/unshared, and the offsets file
-/// should be opened before dropping dumpable if in a user namespace (caller
-/// responsibility for that ordering when needed).
-pub fn apply_time_offsets(offsets: &LinuxTimeOffsets) -> Result<(), TimensError> {
-    let path = "/proc/self/timens_offsets";
-    let mut f = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| TimensError::Message(format!("open `{path}`: {e}")))?;
+/// Must run before switching to user-namespace credentials: after
+/// `set_id_init` the process is not dumpable and host-root owns its `/proc`
+/// files, so a later open fails. Permission to write offsets is checked
+/// against the opener's credentials at open time.
+#[cfg(target_os = "linux")]
+pub fn open_timens_offsets() -> Result<OwnedFd, TimensError> {
+    use libcrun_sys::open_proc_file;
+    use libcrun_sys::rustix::fs::OFlags;
+
+    open_proc_file("self/timens_offsets", OFlags::WRONLY).map_err(|e| {
+        TimensError::Message(format!("open `/proc/self/timens_offsets`: {e}"))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_timens_offsets() -> Result<OwnedFd, TimensError> {
+    Err(TimensError::Message(
+        "time namespace offsets require Linux".into(),
+    ))
+}
+
+/// Write OCI `linux.timeOffsets` to a previously opened `timens_offsets` fd.
+///
+/// Call after the time namespace is created/unshared (or joined). Offsets
+/// apply to the time namespace the process creates for its children at write.
+pub fn write_time_offsets(fd: impl AsFd, offsets: &LinuxTimeOffsets) -> Result<(), TimensError> {
+    use libcrun_sys::rustix::io::write;
+
     if let Some(ref boot) = offsets.boottime {
         let line = format!(
             "boottime {} {}",
             boot.secs.unwrap_or(0),
             boot.nanosecs.unwrap_or(0)
         );
-        f.write_all(line.as_bytes())
-            .map_err(|e| TimensError::Message(format!("write `{path}`: {e}")))?;
+        write(fd.as_fd(), line.as_bytes()).map_err(|e| {
+            TimensError::Message(format!("write `/proc/self/timens_offsets`: {e}"))
+        })?;
     }
     if let Some(ref mono) = offsets.monotonic {
         let line = format!(
@@ -46,8 +65,15 @@ pub fn apply_time_offsets(offsets: &LinuxTimeOffsets) -> Result<(), TimensError>
             mono.secs.unwrap_or(0),
             mono.nanosecs.unwrap_or(0)
         );
-        f.write_all(line.as_bytes())
-            .map_err(|e| TimensError::Message(format!("write `{path}`: {e}")))?;
+        write(fd.as_fd(), line.as_bytes()).map_err(|e| {
+            TimensError::Message(format!("write `/proc/self/timens_offsets`: {e}"))
+        })?;
     }
     Ok(())
+}
+
+/// Open then write OCI `linux.timeOffsets` (convenience when ordering is already correct).
+pub fn apply_time_offsets(offsets: &LinuxTimeOffsets) -> Result<(), TimensError> {
+    let fd = open_timens_offsets()?;
+    write_time_offsets(fd, offsets)
 }

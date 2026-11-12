@@ -1288,6 +1288,24 @@ fn create_linux(
                     crun_linux::set_oom_score_adj(score)
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
+                // C: open `timens_offsets` before userns credentials — dumpable
+                // drop makes a later open fail (host-root owns /proc/self).
+                let timens_offsets_fd = if prepared
+                    .container
+                    .spec
+                    .linux
+                    .as_ref()
+                    .and_then(|l| l.time_offsets.as_ref())
+                    .is_some()
+                {
+                    Some(
+                        crun_linux::open_timens_offsets()
+                            .map_err(|e| Error::Message(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+
                 notify_handler(crate::ConfigurePhase::BeforeUserns, &rootfs_path)?;
                 if need_userns {
                     unshare_namespaces(clone_flags::NEWUSER)
@@ -1368,10 +1386,11 @@ fn create_linux(
                     unshared_pidns || !do_pidns_fork || delay_pidns || pidns_path.is_some()
                 );
 
-                if let Some(ref linux) = prepared.container.spec.linux
+                if let Some(fd) = timens_offsets_fd
+                    && let Some(ref linux) = prepared.container.spec.linux
                     && let Some(ref offsets) = linux.time_offsets
                 {
-                    crun_linux::apply_time_offsets(offsets)
+                    crun_linux::write_time_offsets(fd, offsets)
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
 

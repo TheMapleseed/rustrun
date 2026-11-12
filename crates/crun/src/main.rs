@@ -984,10 +984,13 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     if l3_cache_schema.is_some() || mem_bw_schema.is_some() {
+        // C `crun update` only forwards `--l3-cache-schema` / `--mem-bw-schema`
+        // (no CLI flag for `schemata`; API callers can pass it via libcrun).
         if let Err(e) = ctx.update_intel_rdt(
             id,
             l3_cache_schema.as_deref(),
             mem_bw_schema.as_deref(),
+            None,
         ) {
             eprintln!("crun update: {e}");
             return ExitCode::from(1);

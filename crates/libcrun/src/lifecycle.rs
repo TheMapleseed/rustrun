@@ -272,12 +272,13 @@ impl RuntimeContext {
         self.update_from_json(id, &json)
     }
 
-    /// Update Intel RDT L3 / memory-bandwidth schemata (C `libcrun_container_update_intel_rdt`).
+    /// Update Intel RDT L3 / memory-bandwidth / schemata (C `libcrun_container_update_intel_rdt`).
     pub fn update_intel_rdt(
         &self,
         id: &str,
         l3_cache_schema: Option<&str>,
         mem_bw_schema: Option<&str>,
+        schemata: Option<&[String]>,
     ) -> Result<()> {
         let config_path = self.store().state_dir(id)?.join("config.json");
         let json = std::fs::read_to_string(&config_path)?;
@@ -285,7 +286,7 @@ impl RuntimeContext {
             return Ok(());
         };
         let rdt = spec.linux.as_ref().and_then(|l| l.intel_rdt.as_ref());
-        crun_linux::update_intel_rdt(id, rdt, l3_cache_schema, mem_bw_schema, None)
+        crun_linux::update_intel_rdt(id, rdt, l3_cache_schema, mem_bw_schema, schemata)
             .map_err(|e| Error::Message(e.to_string()))
     }
 }

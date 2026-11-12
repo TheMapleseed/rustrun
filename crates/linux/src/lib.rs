@@ -128,7 +128,7 @@ pub use terminal_proxy::{
     ProxyError, wait_with_terminal_proxy, wait_with_terminal_proxy_full,
     wait_with_terminal_proxy_notify,
 };
-pub use timens::{TimensError, apply_time_offsets};
+pub use timens::{TimensError, apply_time_offsets, open_timens_offsets, write_time_offsets};
 pub use userns::{
     UsernsError, check_running_in_user_namespace, format_default_id_mapping, set_id_init,
     write_id_mappings, write_id_mappings_with_host, write_id_mappings_with_ids,

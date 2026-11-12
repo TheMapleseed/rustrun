@@ -432,6 +432,9 @@ pub fn destroy_intelrdt(
 }
 
 /// Update schemata for an existing clos (C `libcrun_update_intel_rdt`).
+///
+/// Writes only the fields supplied in the update (same as C `resctl_update`);
+/// `rdt` is used for the clos name / existence check, not as a merge base.
 #[cfg(target_os = "linux")]
 pub fn update_intel_rdt(
     ctr_name: &str,
@@ -443,17 +446,17 @@ pub fn update_intel_rdt(
     let Some(base) = rdt else {
         return Ok(());
     };
+    if l3_cache_schema.is_none() && mem_bw_schema.is_none() && schemata.is_none() {
+        return Ok(());
+    }
     let (name, _) = clos_name(ctr_name, base);
-    let mut tmp = base.clone();
-    if l3_cache_schema.is_some() {
-        tmp.l3_cache_schema = l3_cache_schema.map(str::to_string);
-    }
-    if mem_bw_schema.is_some() {
-        tmp.mem_bw_schema = mem_bw_schema.map(str::to_string);
-    }
-    if schemata.is_some() {
-        tmp.schemata = schemata.map(|s| s.to_vec());
-    }
+    let tmp = LinuxIntelRdt {
+        clos_id: base.clos_id.clone(),
+        l3_cache_schema: l3_cache_schema.map(str::to_string),
+        mem_bw_schema: mem_bw_schema.map(str::to_string),
+        schemata: schemata.map(|s| s.to_vec()),
+        enable_monitoring: base.enable_monitoring,
+    };
     resctl_update(name, &tmp)
 }
 
