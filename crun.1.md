@@ -12,7 +12,9 @@ crun [global options] command [command options] [arguments...]
 # DESCRIPTION
 
 crun is a command line program for running Linux containers that
-follow the Open Container Initiative (OCI) format.
+follow the Open Container Initiative (OCI) format. The product binary
+is implemented in Rust (`crates/crun`); build with
+`cargo build -p crun` or `make install`.
 
 # COMMANDS
 

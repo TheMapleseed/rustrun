@@ -70,7 +70,10 @@ impl Handler for SpinHandler {
         if let Err(e) = std::fs::create_dir_all("/tmp")
             && e.kind() != std::io::ErrorKind::AlreadyExists
         {
-            return Err(HandlerError::Message(format!("mkdir `/tmp`: {e}")));
+            return Err(HandlerError::Message(format!(
+                "mkdir `/tmp`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            )));
         }
 
         let mut cmd = Command::new(SPIN_CONTAINER_PATH);
@@ -82,7 +85,8 @@ impl Handler for SpinHandler {
         {
             let err = cmd.exec();
             Err(HandlerError::Message(format!(
-                "exec `{SPIN_CONTAINER_PATH}`: {err}"
+                "exec `{SPIN_CONTAINER_PATH}`: {}",
+                crun_utils::errno_message(err.raw_os_error().unwrap_or(0))
             )))
         }
         #[cfg(not(unix))]
@@ -108,20 +112,30 @@ fn bind_host_path_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Resul
         }
         let dest: PathBuf = Path::new(rootfs).join(rel_dest);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| HandlerError::Message(format!("mkdir `{}`: {e}", parent.display())))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                HandlerError::Message(format!(
+                    "mkdir `{}`: {}",
+                    parent.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
         }
         // Ensure a mount target exists for a file bind.
         if !dest.exists() {
             std::fs::File::create(&dest).map_err(|e| {
-                HandlerError::Message(format!("create mount target `{}`: {e}", dest.display()))
+                HandlerError::Message(format!(
+                    "create file `{}`: {}",
+                    dest.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?;
         }
         mount::mount_bind_recursive(src, &dest).map_err(|e| {
             HandlerError::Message(format!(
-                "bind-mount `{}` → `{}`: {e}",
+                "mount `{}` to `{}`: {}",
                 src.display(),
-                dest.display()
+                dest.display(),
+                crun_utils::errno_message(e.raw_os_error())
             ))
         })?;
         // Match C options: ro,nosuid,nodev,rprivate (approx via remount + propagation).

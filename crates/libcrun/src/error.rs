@@ -22,7 +22,11 @@ impl fmt::Display for Error {
             Error::Load(e) => write!(f, "{e}"),
             Error::Status(e) => write!(f, "{e}"),
             Error::Message(m) => write!(f, "{m}"),
-            Error::Io(e) => write!(f, "{e}"),
+            Error::Io(e) => write!(
+                f,
+                "{}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ),
             Error::Json(e) => write!(f, "{e}"),
         }
     }

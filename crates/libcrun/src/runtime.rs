@@ -1,10 +1,14 @@
 //! Runtime context and high-level state/list helpers.
 
-use serde_json::Value;
+use std::fs;
+
+use serde_json::{Map, Value};
 
 use crate::error::Result;
+use crate::oci_spec::Spec;
 use crate::status::{
-    ContainerState, StatusFile, StatusStore, list_json, resolve_state, state_json,
+    ContainerState, StatusFile, StatusStore, list_json, resolve_state, resolve_state_result,
+    state_json,
 };
 
 /// Runtime context (subset of C `libcrun_context_t` fields the CLI/tests use).
@@ -27,8 +31,12 @@ pub struct RuntimeContext {
     pub detach: bool,
     /// Write the container (or exec) pid here (C `--pid-file`).
     pub pid_file: Option<String>,
-    /// Extra fds above stderr to keep open across exec (C `--preserve-fds`).
+    /// Extra fds above stderr to keep open across exec (C `--preserve-fds` plus
+    /// socket-activation `LISTEN_FDS` when `LISTEN_PID` matches).
     pub preserve_fds: u32,
+    /// Socket-activation fd count only (C `context->listen_fds`); drives
+    /// `LISTEN_PID` / `LISTEN_FDS` injection, not `--preserve-fds` alone.
+    pub listen_fds: u32,
     /// Socket that receives the pty master (C `--console-socket`).
     pub console_socket: Option<String>,
     /// Config file name inside the bundle (default `config.json`; C `--config`).
@@ -63,6 +71,7 @@ impl Default for RuntimeContext {
             detach: false,
             pid_file: None,
             preserve_fds: 0,
+            listen_fds: 0,
             console_socket: None,
             config: "config.json".into(),
             keep: false,
@@ -150,8 +159,9 @@ impl RuntimeContext {
     pub fn state_document(&self, id: &str) -> Result<Value> {
         let store = self.store();
         let status = store.read_status(id)?;
-        let state = resolve_state(&store, id, &status);
-        Ok(state_json(id, &status, state))
+        let state = resolve_state_result(&store, id, &status)?;
+        let annotations = annotations_from_state_config(&store, id);
+        Ok(state_json(id, &status, state, annotations.as_ref()))
     }
 
     pub fn state_json_string(&self, id: &str) -> Result<String> {
@@ -183,5 +193,27 @@ impl RuntimeContext {
             });
         }
         Ok(rows)
+    }
+}
+
+/// Load OCI annotations from `<state>/<id>/config.json` for `crun state`.
+///
+/// Matches C `libcrun_container_state` → `read_container_config_from_state` +
+/// `gen_annotations`. Missing/unreadable config is treated as no annotations.
+fn annotations_from_state_config(store: &StatusStore, id: &str) -> Option<Map<String, Value>> {
+    let path = store.state_dir(id).ok()?.join("config.json");
+    let json = fs::read_to_string(path).ok()?;
+    let spec = Spec::from_json(&json).ok()?;
+    let ann = spec.annotations?;
+    let mut map = Map::new();
+    for (k, v) in ann {
+        if let Some(val) = v {
+            map.insert(k, Value::String(val));
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(map)
     }
 }

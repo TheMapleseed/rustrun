@@ -21,46 +21,65 @@ can explain and defend the design choices in it.
 
 ## Background knowledge
 
-You will need to understand the C programming language.
+The product OCI runtime is written in **Rust** (edition 2024). Frozen
+acceptance tests remain Python and C. Familiarity with Linux containers
+(namespaces, cgroups, capabilities, seccomp) matters more than any single
+language.
 
 ## Development environment
 
-Crun at its core is a low-dependency C library and CLI tools. You'll
-need a Linux environment, which could be a container or a VM/physical system.
+You need a Linux environment (container, VM, or bare metal). macOS hosts can
+drive the suite through Docker/OrbStack (`./tests/run-rust-tests-docker.sh`).
 
-crun should be buildable on nearly any relatively modern Linux OS/distribution.
+### Building (Cargo — primary)
 
-### Building and testing
+```bash
+cargo build --release -p crun --features seccomp,systemd,criu
+./target/release/crun --version
+```
 
-crun uses [GNU Autotools](https://www.gnu.org/software/automake/manual/html_node/Autotools-Introduction.html) for its build system. Ensure that Autotools is installed and properly configured on your system.
+First-party crates use `#![forbid(unsafe_code)]` except `libcrun-sys`
+(syscalls) and `libcrun-capi` (public `libcrun.h` ABI). See
+[RUST_CODING.md](RUST_CODING.md) and [AGENTS.md](AGENTS.md).
 
-#### Setup
-
-To set up the build, run the following commands in the root directory:
+### Automake install wrapper
 
 ```bash
 ./autogen.sh
 ./configure --prefix=/usr
-make -j $(nproc)
+make -j "$(nproc)"
+sudo make install
 ```
 
+`make` / `make install` build and install the Rust product binary. Frozen C
+unit tests still compile a test-only Automake library
+(`libcrun_testing.la`); they are not the product path.
 
 ## Testing
 
-To run the crun tests suite, you can use the following command:
+Drive the frozen Python suite at the Rust binary (suite unmodified):
 
 ```bash
-make check
+./tests/run-rust-tests-docker.sh --smoke
+# or on Linux:
+OCI_RUNTIME=$PWD/target/release/crun python3 tests/test_commands.py
 ```
+
+Rust unit tests:
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+Automake `make check` still runs the frozen Python + C unit suites when a
+full configure tree is present.
 
 ## Code linting
 
-Be sure you've run
-```
-make clang-format
-```
-
-to reformat the code automatically.
+- Rust: `cargo fmt`, `cargo clippy -D warnings`
+- Remaining C under `src/` / `tests/`: `make clang-format`
 
 ## Man pages
 
@@ -139,12 +158,6 @@ Please look at `git log` and match the commit log style, which is very
 similar to the
 [Linux kernel](https://git.kernel.org/cgit/linux/kernel/git/torvalds/linux.git).
 
-Then you just add a line to every git commit message:
-
-    Signed-off-by: Joe Smith <joe.smith@email.com>
-
-Use your real name (sorry, no pseudonyms or anonymous contributions).
-
 1. Title
     - Specify the context or category of the changes e.g. `lib` for library changes, `docs` for document changes, `bin/<command-name>` for command changes, etc.
     - Begin the title with the first letter of the first word capitalized.
@@ -167,5 +180,3 @@ A paragraph of the body should be within 72 characters.
 
 This paragraph is also less than 72 characters.
 ```
-
-For more information see [How to Write a Git Commit Message](https://chris.beams.io/posts/git-commit/)

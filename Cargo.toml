@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/crun",
     "crates/libcrun",
+    "crates/libcrun-capi",
     "crates/libcrun-sys",
     "crates/utils",
     "crates/oci-spec",

@@ -8,12 +8,16 @@ use rustix::io::Errno;
 const BPF_PROG_LOAD: u32 = 5;
 /// `BPF_OBJ_PIN`
 const BPF_OBJ_PIN: u32 = 6;
+/// `BPF_OBJ_GET`
+const BPF_OBJ_GET: u32 = 7;
 /// `BPF_PROG_ATTACH`
 const BPF_PROG_ATTACH: u32 = 8;
 /// `BPF_PROG_DETACH`
 const BPF_PROG_DETACH: u32 = 9;
 /// `BPF_PROG_GET_FD_BY_ID`
 const BPF_PROG_GET_FD_BY_ID: u32 = 14;
+/// `BPF_OBJ_GET_INFO_BY_FD`
+const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
 /// `BPF_PROG_QUERY`
 const BPF_PROG_QUERY: u32 = 17;
 
@@ -141,7 +145,9 @@ pub fn bpf_prog_load_cgroup_device(insns: &[BpfInsn]) -> Result<OwnedFd, (Errno,
     Err((err, msg))
 }
 
-fn bpf_prog_query_cgroup_device(cgroup_dirfd: RawFd) -> Result<Vec<u32>, Errno> {
+/// Query `BPF_CGROUP_DEVICE` program ids attached to a cgroup dirfd
+/// (`BPF_PROG_QUERY`; C `libcrun_ebpf_query_cgroup_progs`).
+pub fn bpf_prog_query_cgroup_device(cgroup_dirfd: RawFd) -> Result<Vec<u32>, Errno> {
     let mut size: u32 = 64;
     loop {
         let mut ids = vec![0u32; size as usize];
@@ -212,6 +218,54 @@ pub fn bpf_obj_pin(prog: &OwnedFd, path: &std::path::Path) -> Result<(), Errno> 
     write_u64(&mut attr, 0, c_path.as_ptr() as u64);
     write_u32(&mut attr, 8, prog.as_raw_fd() as u32);
     bpf(BPF_OBJ_PIN, &mut attr).map(|_| ())
+}
+
+/// Open a pinned BPF object (`BPF_OBJ_GET`; C `libcrun_ebpf_read_program`).
+pub fn bpf_obj_get(path: &std::path::Path) -> Result<OwnedFd, Errno> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno::INVAL)?;
+    let mut attr = [0u8; BPF_ATTR_SIZE];
+    write_u64(&mut attr, 0, c_path.as_ptr() as u64);
+    let fd = bpf(BPF_OBJ_GET, &mut attr)?;
+    #[allow(unsafe_code)]
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+fn read_u32(buf: &[u8], off: usize) -> u32 {
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&buf[off..off + 4]);
+    u32::from_ne_bytes(b)
+}
+
+/// Read the kernel-translated instruction bytes for a loaded program
+/// (`BPF_OBJ_GET_INFO_BY_FD` + `xlated_prog_insns`; C `libcrun_ebpf_read_program`).
+pub fn bpf_prog_xlated_bytes(prog: &OwnedFd) -> Result<Vec<u8>, Errno> {
+    // `struct bpf_prog_info` is growing; a 512-byte buffer covers current uapi.
+    let mut info = [0u8; 512];
+    let mut attr = [0u8; BPF_ATTR_SIZE];
+    write_u32(&mut attr, 0, prog.as_raw_fd() as u32);
+    write_u32(&mut attr, 4, info.len() as u32);
+    write_u64(&mut attr, 8, info.as_mut_ptr() as u64);
+    bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
+
+    // Offsets from linux/bpf.h `struct bpf_prog_info`:
+    // jited_prog_len @16, xlated_prog_len @20, xlated_prog_insns @32.
+    let xlated_len = read_u32(&info, 20) as usize;
+    if xlated_len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buffer = vec![0u8; xlated_len];
+    info.fill(0);
+    write_u32(&mut info, 20, xlated_len as u32);
+    write_u64(&mut info, 32, buffer.as_mut_ptr() as u64);
+
+    attr.fill(0);
+    write_u32(&mut attr, 0, prog.as_raw_fd() as u32);
+    write_u32(&mut attr, 4, info.len() as u32);
+    write_u64(&mut attr, 8, info.as_mut_ptr() as u64);
+    bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
+    Ok(buffer)
 }
 
 /// Attach a loaded program to a cgroup directory fd (`BPF_F_ALLOW_MULTI`).

@@ -15,8 +15,13 @@ pub fn get_cgroup_process(pid: Option<i32>, absolute: bool) -> Result<String, Cg
         None | Some(0) => "/proc/self/cgroup".to_string(),
         Some(p) => format!("/proc/{p}/cgroup"),
     };
-    let content = fs::read_to_string(&path)
-        .map_err(|e| CgroupError::Message(format!("read `{path}`: {e}")))?;
+    // C `read_all_file` → `open `%s`` (description is the path).
+    let content = fs::read_to_string(&path).map_err(|e| {
+        CgroupError::Message(format!(
+            "open `{path}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     get_cgroup_process_from_content(&content, mode, absolute)
 }
 

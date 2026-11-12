@@ -32,8 +32,13 @@ pub fn cgroup_has_oom(cgroup_path: &str) -> Result<bool, CgroupError> {
             (p, "oom_kill ")
         }
     };
-    let content = fs::read_to_string(&path)
-        .map_err(|e| CgroupError::Message(format!("read `{}`: {e}", path.display())))?;
+    let content = fs::read_to_string(&path).map_err(|e| {
+        CgroupError::Message(format!(
+            "open `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     for line in content.lines() {
         if has_prefix(line, prefix) {
             let rest = line[prefix.len()..].trim_start();

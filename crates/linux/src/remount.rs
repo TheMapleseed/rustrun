@@ -156,7 +156,10 @@ pub fn do_mount_setattr(
     }
 
     mount_setattr(target_fd.as_fd(), recursive, &attr).map_err(|e| {
-        MountError::Message(format!("mount_setattr `/{target}`: {e}"))
+        MountError::syscall(
+            format!("mount_setattr `/{target}`"),
+            e.raw_os_error(),
+        )
     })
 }
 

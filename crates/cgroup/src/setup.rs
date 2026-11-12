@@ -10,6 +10,8 @@ use crate::mode::CgroupError;
 
 fn open_cpuset_file(dir: &Path, names: &[&str]) -> Result<fs::File, CgroupError> {
     let mut last_err = None;
+    // C always names the primary file in the open error (`cpuset.cpus` / `cpuset.mems`).
+    let primary = names.first().copied().unwrap_or("cpuset.cpus");
     for name in names {
         let path = dir.join(name);
         match fs::OpenOptions::new().read(true).write(true).open(&path) {
@@ -20,9 +22,10 @@ fn open_cpuset_file(dir: &Path, names: &[&str]) -> Result<fs::File, CgroupError>
             }
             Err(e) => {
                 return Err(CgroupError::Message(format!(
-                    "open `{}/{}`: {e}",
+                    "open `{}/{}`: {}",
                     dir.display(),
-                    name
+                    primary,
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
                 )));
             }
         }
@@ -30,17 +33,21 @@ fn open_cpuset_file(dir: &Path, names: &[&str]) -> Result<fs::File, CgroupError>
     Err(CgroupError::Message(format!(
         "open `{}/{}`: {}",
         dir.display(),
-        names.first().copied().unwrap_or("cpuset.cpus"),
+        primary,
         last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "not found".into())
+            .map(|e| crun_utils::errno_message(e.raw_os_error().unwrap_or(0)))
+            .unwrap_or_else(|| "No such file or directory".into())
     )))
 }
 
-fn read_cpuset_value(file: &mut fs::File) -> Result<String, CgroupError> {
+fn read_cpuset_value(file: &mut fs::File, label: &str) -> Result<String, CgroupError> {
     let mut buf = String::new();
-    file.read_to_string(&mut buf)
-        .map_err(|e| CgroupError::Message(format!("read from cpuset file: {e}")))?;
+    file.read_to_string(&mut buf).map_err(|e| {
+        CgroupError::Message(format!(
+            "read from `{label}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let mut s = buf;
     if s.starts_with('\n') {
         s.clear();
@@ -73,13 +80,13 @@ fn initialize_cpuset_subsystem_rec(
     let mut has_mems = false;
 
     if let Some(ref mut f) = cpus_file {
-        *cpus = read_cpuset_value(f)?;
+        *cpus = read_cpuset_value(f, "cpuset.cpus")?;
         if !cpus.is_empty() {
             has_cpus = true;
         }
     }
     if let Some(ref mut f) = mems_file {
-        *mems = read_cpuset_value(f)?;
+        *mems = read_cpuset_value(f, "cpuset.mems")?;
         if !mems.is_empty() {
             has_mems = true;
         }
@@ -110,14 +117,22 @@ fn initialize_cpuset_subsystem_rec(
     if let Some(ref mut f) = cpus_file
         && !cpus.is_empty()
     {
-        f.write_all(cpus.as_bytes())
-            .map_err(|e| CgroupError::Message(format!("write `cpuset.cpus`: {e}")))?;
+        f.write_all(cpus.as_bytes()).map_err(|e| {
+            CgroupError::Message(format!(
+                "write `cpuset.cpus`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     }
     if let Some(ref mut f) = mems_file
         && !mems.is_empty()
     {
-        f.write_all(mems.as_bytes())
-            .map_err(|e| CgroupError::Message(format!("write `cpuset.mems`: {e}")))?;
+        f.write_all(mems.as_bytes()).map_err(|e| {
+            CgroupError::Message(format!(
+                "write `cpuset.mems`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     }
 
     Ok(())

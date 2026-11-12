@@ -53,7 +53,8 @@ mod linux_term;
 pub use linux_affinity::{reset_cpu_affinity_mask, set_cpu_affinity_bytes};
 #[cfg(target_os = "linux")]
 pub use linux_bpf::{
-    BpfInsn, bpf_obj_pin, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device, has_bpf_fs,
+    BpfInsn, bpf_obj_get, bpf_obj_pin, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device,
+    bpf_prog_query_cgroup_device, bpf_prog_xlated_bytes, has_bpf_fs,
 };
 #[cfg(target_os = "linux")]
 pub use linux_fdpass::{
@@ -74,19 +75,23 @@ pub use linux_ioprio::{
 pub use linux_mempolicy::set_mempolicy;
 #[cfg(target_os = "linux")]
 pub use linux_misc::{
-    CLOSE_RANGE_CLOEXEC, PER_LINUX, PER_LINUX32, block_all_signals, check_proc_super_magic,
-    clear_signal_forwarder, clearenv, close_range, create_signalfd, exit_immediately,
-    install_signal_forwarder, kill_raw, keyctl_join_session_keyring, mark_or_close_fds_ge,
-    open_proc, open_proc_file, personality, read_signalfd_signo, set_child_subreaper,
-    set_dumpable, set_loopback_up, setenv, signal_number, unblock_all_signals,
+    CLOSE_RANGE_CLOEXEC, PER_LINUX, PER_LINUX32, SigchldBlockGuard, block_all_signals,
+    block_sigchld, check_proc_super_magic, clear_signal_forwarder, clearenv, close_range,
+    command_mark_fds_cloexec_at_exec, create_signalfd, erase_initial_environment,
+    exit_immediately, install_signal_forwarder, kill_raw, keyctl_join_session_keyring,
+    mark_or_close_fds_ge, open_proc, open_proc_file, personality, read_signalfd_signo,
+    rewrite_argv, run_hook_process, set_child_subreaper, set_dumpable, set_loopback_up,
+    set_process_name, setenv, signal_number, unblock_all_signals,
 };
 #[cfg(target_os = "linux")]
 pub use linux_mount::{
     AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, MOUNT_ATTR_ATIME,
     MOUNT_ATTR_IDMAP, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NODIRATIME,
     MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NOSYMFOLLOW, MOUNT_ATTR_RDONLY,
-    MOUNT_ATTR_RELATIME, MOUNT_ATTR_STRICTATIME, MountAttr, OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE,
-    mount_setattr, open_tree,
+    MOUNT_ATTR_RELATIME, MOUNT_ATTR_STRICTATIME, MountAttr, MntIdReq, OPEN_TREE_CLOEXEC,
+    OPEN_TREE_CLONE, OPEN_TREE_NAMESPACE, LSMT_ROOT, STATMOUNT_FS_TYPE, STATMOUNT_MNT_POINT,
+    STATMOUNT_MNT_ROOT, StatmountHdr, listmount, mount_setattr, open_tree, statmount,
+    statmount_root_point,
 };
 #[cfg(target_os = "linux")]
 pub use linux_netlink::{
@@ -94,14 +99,14 @@ pub use linux_netlink::{
     move_link_to_netns, open_netlink_route, set_named_interface_up,
 };
 #[cfg(target_os = "linux")]
-pub use linux_ns::{ns_get_parent, ns_get_userns};
+pub use linux_ns::{ns_get_parent, ns_get_userns, setns_flags};
 #[cfg(target_os = "linux")]
 pub use linux_openat2::{
     RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV,
     openat2,
 };
 #[cfg(target_os = "linux")]
-pub use linux_pidfd::pidfd_open;
+pub use linux_pidfd::{pidfd_open, pidfd_send_signal};
 #[cfg(target_os = "linux")]
 pub use linux_process::{
     CLONE_INTO_CGROUP, Clone3Args, ForkResult, clone3, clone3_or_fork, fork,

@@ -6,12 +6,16 @@ authoritative.
 
 ## What crun is
 
-crun is a low-level OCI container runtime written in C. Given an OCI runtime
-configuration (`config.json`) and a root file system, it creates and configures
-the Linux isolation primitives (namespaces, cgroups, capabilities, seccomp,
-devices, mounts, LSM labels) and then executes the container process. It can
-also be used as a library (`libcrun`), run WebAssembly workloads through
-handlers, and start containers in a VM through libkrun.
+crun is a low-level OCI container runtime. The product binary is implemented in
+Rust (`crates/crun`, edition 2024). The public C library ABI (`libcrun.h`) is
+implemented by `crates/libcrun-capi`. Historical C under `tests/libcrun/`
+is frozen test/fuzzer support only (see `RUST_CONVERSION.md` **M5.4**).
+Given an OCI runtime configuration (`config.json`) and a root file
+system, it creates and configures the Linux isolation primitives (namespaces,
+cgroups, capabilities, seccomp, devices, mounts, LSM labels) and then executes
+the container process. It can also be used as a library (`libcrun`), run
+WebAssembly workloads through handlers, and start containers in a VM through
+libkrun.
 
 crun is not a container engine or daemon (Podman, CRI-O, containerd), an image
 builder or puller, an orchestrator, a hypervisor, or a network or storage
@@ -136,14 +140,17 @@ the bindings and `tests/`.
 
 ## How to exercise it
 
-- Build with `./autogen.sh && ./configure && make`; the binary is `./crun`.
-- `make check` (run as root, or with `unshare -r`) runs the C unit tests in
-  `tests/tests_libcrun_*.c` and the Python tests `tests/test_*.py`. The tests
-  build a throwaway bundle with `tests/init` as the container process; see
-  `tests/tests_utils.py` for how a rootfs and a `config.json` are generated.
+- Product binary: `cargo build -p crun --features seccomp` then
+  `./target/debug/crun` (Linux). On macOS hosts use
+  `./tests/run-rust-tests-docker.sh` / `--smoke` / `--all`.
+- Optional Automake still builds helpers (`tests/init`) and the legacy C tree:
+  `./autogen.sh && ./configure && make`.
+- Parity bar: Python `tests/test_*.py` and C unit `tests/tests_libcrun_*.c`
+  against the Rust binary (`OCI_RUNTIME=…`). See `tests/tests_utils.py` for
+  how a rootfs and `config.json` are generated.
 - To run a container by hand, create a bundle with `mkdir rootfs`, copy a
-  static binary such as `tests/init` into it, run `./crun spec`, set the
-  process args in the generated `config.json`, then `./crun run <id>`.
+  static binary such as `tests/init` into it, run `crun spec`, set the
+  process args in the generated `config.json`, then `crun run <id>`.
 - `tests/fuzzing/` has the honggfuzz setup. `gdb` is installed.
 - Only the rootfs content and the code running in the container are attacker
   controlled. A realistic proof of concept builds a malicious rootfs (for

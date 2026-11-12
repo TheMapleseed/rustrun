@@ -14,3 +14,14 @@ pub fn errno_message(errno: i32) -> String {
         .unwrap_or(full.as_str())
         .to_string()
 }
+
+/// True when `haystack` embeds the C strerror for `errno` (or a legacy
+/// `os error N` fragment from older Rust formatting).
+pub fn errno_message_matches(haystack: &str, errno: i32) -> bool {
+    if errno == 0 {
+        return false;
+    }
+    let msg = errno_message(errno);
+    (!msg.is_empty() && haystack.contains(msg.as_str()))
+        || haystack.contains(&format!("os error {errno}"))
+}

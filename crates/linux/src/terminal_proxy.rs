@@ -19,6 +19,34 @@ impl std::fmt::Display for ProxyError {
 
 impl std::error::Error for ProxyError {}
 
+/// C `flush_terminal_output` — make stdout blocking, flush remaining pty→stdout
+/// bytes, then return `exit_code`.
+#[cfg(target_os = "linux")]
+fn flush_terminal_output(
+    from_terminal: &mut crate::channel_fd_pair::ChannelFdPair,
+    exit_code: i32,
+) -> Result<i32, ProxyError> {
+    use std::os::fd::AsFd;
+
+    use crun_utils::set_blocking_fd;
+
+    // C `set_blocking_fd(1, true)` — O_NONBLOCK is shared with the stdout dup.
+    set_blocking_fd(from_terminal.out_fd().as_fd(), true)
+        .map_err(|e| ProxyError::Message(e.to_string()))?;
+    from_terminal
+        .flush()
+        .map_err(|e| ProxyError::Message(format!("copy from terminal fd: {e}")))?;
+    Ok(exit_code)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn flush_terminal_output(
+    _from_terminal: &mut crate::channel_fd_pair::ChannelFdPair,
+    exit_code: i32,
+) -> Result<i32, ProxyError> {
+    Ok(exit_code)
+}
+
 /// Pump stdin → pty master and pty master → stdout until `child` exits;
 /// return the child's exit code.
 ///
@@ -81,16 +109,35 @@ pub fn wait_with_terminal_proxy_full(
     }
 
     let _ = libcrun_sys::block_all_signals();
-    let sfd = libcrun_sys::create_signalfd()
-        .map_err(|e| ProxyError::Message(format!("signalfd: {e}")))?;
+    let sfd = libcrun_sys::create_signalfd().map_err(|e| {
+        ProxyError::Message(format!(
+            "signalfd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let _ = libcrun_sys::install_signal_forwarder(child.as_raw_nonzero().get());
 
     // C dups the terminal so it can be registered twice with different masks.
-    let terminal_from = dup(&master).map_err(|e| ProxyError::Message(format!("dup pty: {e}")))?;
-    let terminal_to = dup(&master).map_err(|e| ProxyError::Message(format!("dup pty: {e}")))?;
+    let terminal_from = dup(&master).map_err(|e| {
+        ProxyError::Message(format!(
+            "dup terminal fd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let terminal_to = dup(&master).map_err(|e| {
+        ProxyError::Message(format!(
+            "dup terminal fd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     // Dup stdio so ChannelFdPair can own fds without closing the process fds.
-    let stdout_owned =
-        dup(stdout()).map_err(|e| ProxyError::Message(format!("dup stdout: {e}")))?;
+    // C keeps stdio fds; failures here are still reported as terminal dup.
+    let stdout_owned = dup(stdout()).map_err(|e| {
+        ProxyError::Message(format!(
+            "dup terminal fd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let stdin_owned = dup(stdin()).ok();
 
     set_blocking_fd(terminal_from.as_fd(), false)
@@ -101,8 +148,8 @@ pub fn wait_with_terminal_proxy_full(
         let _ = set_blocking_fd(s.as_fd(), false);
     }
     if let Some(ref sock) = notify {
-        set_blocking_fd(sock.as_fd(), false)
-            .map_err(|e| ProxyError::Message(format!("notify nonblocking: {e}")))?;
+        // C `set_blocking_fd` → `fcntl`.
+        set_blocking_fd(sock.as_fd(), false).map_err(|e| ProxyError::Message(e.to_string()))?;
     }
     if let Some(fd) = seccomp {
         set_blocking_fd(fd.as_fd(), false).map_err(|e| ProxyError::Message(e.to_string()))?;
@@ -123,25 +170,39 @@ pub fn wait_with_terminal_proxy_full(
     let mut exit_code = 0i32;
 
     match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
-        Ok(true) => {
-            let _ = from_terminal.flush();
-            return Ok(exit_code);
-        }
+        Ok(true) => return flush_terminal_output(&mut from_terminal, exit_code),
         Ok(false) => {}
         Err(e) if e == Errno::INTR => {}
-        Err(e) => return Err(ProxyError::Message(format!("waitpid: {e}"))),
+        Err(e) => {
+            return Err(ProxyError::Message(format!(
+                "waitpid: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            )));
+        }
     }
 
-    let epoll_fd = epoll::create(CreateFlags::CLOEXEC)
-        .map_err(|e| ProxyError::Message(format!("epoll_create1: {e}")))?;
+    let epoll_fd = epoll::create(CreateFlags::CLOEXEC).map_err(|e| {
+        ProxyError::Message(format!(
+            "epoll_create1: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
+    // C `epoll_helper` → `epoll_ctl add `%d``.
     epoll::add(
         &epoll_fd,
         &sfd,
         EventData::new_u64(EV_SIGNAL),
         EventFlags::IN,
     )
-    .map_err(|e| ProxyError::Message(format!("epoll_ctl signalfd: {e}")))?;
+    .map_err(|e| {
+        use std::os::fd::AsRawFd;
+        ProxyError::Message(format!(
+            "epoll_ctl add `{}`: {}",
+            sfd.as_raw_fd(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     if let Some(ref sock) = notify {
         epoll::add(
@@ -150,7 +211,14 @@ pub fn wait_with_terminal_proxy_full(
             EventData::new_u64(EV_NOTIFY),
             EventFlags::IN,
         )
-        .map_err(|e| ProxyError::Message(format!("epoll_ctl notify: {e}")))?;
+        .map_err(|e| {
+            use std::os::fd::AsRawFd;
+            ProxyError::Message(format!(
+                "epoll_ctl add `{}`: {}",
+                sock.as_raw_fd(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     if let Some(fd) = seccomp {
         epoll::add(
@@ -159,7 +227,14 @@ pub fn wait_with_terminal_proxy_full(
             EventData::new_u64(EV_SECCOMP),
             EventFlags::IN,
         )
-        .map_err(|e| ProxyError::Message(format!("epoll_ctl seccomp: {e}")))?;
+        .map_err(|e| {
+            use std::os::fd::AsRawFd;
+            ProxyError::Message(format!(
+                "epoll_ctl add `{}`: {}",
+                fd.as_raw_fd(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
 
     // Initial registration like C `epoll_helper` (channel_fd_pair then toggles).
@@ -170,14 +245,26 @@ pub fn wait_with_terminal_proxy_full(
             EventData::new_u64(to.in_raw_fd() as u64),
             EventFlags::IN,
         )
-        .map_err(|e| ProxyError::Message(format!("epoll_ctl stdin: {e}")))?;
+        .map_err(|e| {
+            ProxyError::Message(format!(
+                "epoll_ctl add `{}`: {}",
+                to.in_raw_fd(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         epoll::add(
             &epoll_fd,
             to.out_fd(),
             EventData::new_u64(to.out_raw_fd() as u64),
             EventFlags::OUT,
         )
-        .map_err(|e| ProxyError::Message(format!("epoll_ctl pty-out: {e}")))?;
+        .map_err(|e| {
+            ProxyError::Message(format!(
+                "epoll_ctl add `{}`: {}",
+                to.out_raw_fd(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     epoll::add(
         &epoll_fd,
@@ -185,7 +272,13 @@ pub fn wait_with_terminal_proxy_full(
         EventData::new_u64(from_terminal.in_raw_fd() as u64),
         EventFlags::IN,
     )
-    .map_err(|e| ProxyError::Message(format!("epoll_ctl pty-in: {e}")))?;
+    .map_err(|e| {
+        ProxyError::Message(format!(
+            "epoll_ctl add `{}`: {}",
+            from_terminal.in_raw_fd(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     if stdout_pollable {
         epoll::add(
             &epoll_fd,
@@ -193,7 +286,13 @@ pub fn wait_with_terminal_proxy_full(
             EventData::new_u64(from_terminal.out_raw_fd() as u64),
             EventFlags::OUT,
         )
-        .map_err(|e| ProxyError::Message(format!("epoll_ctl stdout: {e}")))?;
+        .map_err(|e| {
+            ProxyError::Message(format!(
+                "epoll_ctl add `{}`: {}",
+                from_terminal.out_raw_fd(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
 
     let from_in = from_terminal.in_raw_fd() as u64;
@@ -207,7 +306,12 @@ pub fn wait_with_terminal_proxy_full(
         match epoll_wait(&epoll_fd, spare_capacity(&mut event_list), None) {
             Ok(_) => {}
             Err(e) if e == Errno::INTR => continue,
-            Err(e) => return Err(ProxyError::Message(format!("epoll_wait: {e}"))),
+            Err(e) => {
+                return Err(ProxyError::Message(format!(
+                    "epoll_wait: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
+            }
         }
 
         for ev in &event_list {
@@ -218,13 +322,15 @@ pub fn wait_with_terminal_proxy_full(
                         if signo == libcrun_sys::signal_number::CHLD {
                             match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
                                 Ok(true) => {
-                                    let _ = from_terminal.flush();
-                                    return Ok(exit_code);
+                                    return flush_terminal_output(&mut from_terminal, exit_code);
                                 }
                                 Ok(false) => {}
                                 Err(e) if e == Errno::INTR => {}
                                 Err(e) => {
-                                    return Err(ProxyError::Message(format!("waitpid: {e}")));
+                                    return Err(ProxyError::Message(format!(
+                                        "waitpid: {}",
+                                        crun_utils::errno_message(e.raw_os_error())
+                                    )));
                                 }
                             }
                         } else if signo == libcrun_sys::signal_number::WINCH {
@@ -236,7 +342,12 @@ pub fn wait_with_terminal_proxy_full(
                         }
                     }
                     Err(e) if e == Errno::AGAIN || e == Errno::INTR => {}
-                    Err(e) => return Err(ProxyError::Message(format!("read signalfd: {e}"))),
+                    Err(e) => {
+                        return Err(ProxyError::Message(format!(
+                            "read from signalfd: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        )));
+                    }
                 }
             } else if id == EV_NOTIFY {
                 if let Some(ref sock) = notify {
@@ -258,13 +369,15 @@ pub fn wait_with_terminal_proxy_full(
                 on_seccomp()?;
             } else if Some(id) == to_in || Some(id) == to_out {
                 if let Some(ref mut to) = to_terminal {
-                    to.process(Some(&epoll_fd))
-                        .map_err(|e| ProxyError::Message(format!("copy to terminal: {e}")))?;
+                    // C `crun_error_wrap (err, "copy to terminal fd")`.
+                    to.process(Some(&epoll_fd)).map_err(|e| {
+                        ProxyError::Message(format!("copy to terminal fd: {e}"))
+                    })?;
                 }
             } else if id == from_in || id == from_out {
-                from_terminal
-                    .process(Some(&epoll_fd))
-                    .map_err(|e| ProxyError::Message(format!("copy from terminal: {e}")))?;
+                from_terminal.process(Some(&epoll_fd)).map_err(|e| {
+                    ProxyError::Message(format!("copy from terminal fd: {e}"))
+                })?;
             }
         }
     }

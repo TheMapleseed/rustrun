@@ -32,11 +32,21 @@ pub struct NotifySocket {
 /// Create a Unix datagram socket at `state_dir/notify/notify` for READY=1.
 pub fn create_notify_socket(state_dir: &Path) -> Result<(NotifySocket, UnixDatagram), NotifyError> {
     let dir = state_dir.join("notify");
-    fs::create_dir_all(&dir).map_err(|e| NotifyError::Message(format!("mkdir notify dir: {e}")))?;
+    fs::create_dir_all(&dir).map_err(|e| {
+        NotifyError::Message(format!(
+            "mkdir `{}`: {}",
+            dir.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let host_path = dir.join("notify");
     let _ = fs::remove_file(&host_path);
-    let sock = UnixDatagram::bind(&host_path)
-        .map_err(|e| NotifyError::Message(format!("bind notify socket: {e}")))?;
+    let sock = UnixDatagram::bind(&host_path).map_err(|e| {
+        NotifyError::Message(format!(
+            "bind notify socket: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -61,7 +71,12 @@ pub fn recv_ready(sock: &UnixDatagram) -> Result<bool, NotifyError> {
         Ok(n) => n,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(false),
-        Err(e) => return Err(NotifyError::Message(format!("recv notify: {e}"))),
+        Err(e) => {
+            return Err(NotifyError::Message(format!(
+                "recvfrom notify socket: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            )));
+        }
     };
     let msg = std::str::from_utf8(&buf[..n]).unwrap_or("");
     Ok(msg.lines().any(|l| l == "READY=1"))
@@ -104,8 +119,12 @@ pub fn send_sd_notify(msg: &str) {
 
 /// Wait up to `timeout` for a `READY=1` datagram (polls every 50ms).
 pub fn wait_ready(sock: &UnixDatagram, timeout: std::time::Duration) -> Result<(), NotifyError> {
-    sock.set_nonblocking(true)
-        .map_err(|e| NotifyError::Message(format!("set nonblocking: {e}")))?;
+    sock.set_nonblocking(true).map_err(|e| {
+        NotifyError::Message(format!(
+            "fcntl: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let deadline = std::time::Instant::now() + timeout;
     let mut buf = [0_u8; 4096];
     loop {
@@ -121,7 +140,10 @@ pub fn wait_ready(sock: &UnixDatagram, timeout: std::time::Duration) -> Result<(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
                 let _ = sock.set_nonblocking(false);
-                return Err(NotifyError::Message(format!("recv notify: {e}")));
+                return Err(NotifyError::Message(format!(
+                    "recvfrom notify socket: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                )));
             }
         }
         if std::time::Instant::now() >= deadline {

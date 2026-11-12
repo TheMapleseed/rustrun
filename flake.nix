@@ -1,5 +1,5 @@
 {
-  description = "crun - a fast and low-memory footprint OCI Container Runtime";
+  description = "crun - OCI Container Runtime (Rust product binary, crates/crun)";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";

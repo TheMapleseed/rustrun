@@ -54,15 +54,11 @@ cross_configure() {
         --enable-werror "$@" || return 2
 }
 
-# Build just the crun binary, for the emulated cross architecture builds.
-# Everything is roughly 20x slower under emulation, so nothing else is built,
-# and a plain "make crun" does not do: the generated headers are not among
-# its prerequisites, so they have to be made first.
+# Build just the product Rust crun binary, for emulated cross architecture
+# builds. Everything is roughly 20x slower under emulation, so nothing else
+# is built (no Automake C libcrun / legacy CLI).
 cross_make() {
-    make -j "$(nproc)" -C libocispec libocispec.la &&
-        make git-version.h &&
-        make -j "$(nproc)" libcrun.la &&
-        make -j "$(nproc)" crun
+    make -j "$(nproc)" rust-crun
 }
 
 # The cross architecture counterpart of build(), with any extra configure

@@ -8,9 +8,18 @@ use crate::path::PathError;
 pub fn detach_process() -> Result<(), PathError> {
     use libcrun_sys::{ForkResult, fork};
 
-    libcrun_sys::rustix::process::setsid()
-        .map_err(|e| PathError::Message(format!("setsid: {e}")))?;
-    match fork().map_err(|e| PathError::Message(format!("fork: {e}")))? {
+    libcrun_sys::rustix::process::setsid().map_err(|e| {
+        PathError::Message(format!(
+            "setsid: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
+    match fork().map_err(|e| {
+        PathError::Message(format!(
+            "fork: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })? {
         ForkResult::Parent(_) => {
             // C `_safe_exit(EXIT_SUCCESS)` — no Drop/atexit after fork.
             libcrun_sys::exit_immediately(0);

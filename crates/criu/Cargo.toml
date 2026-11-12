@@ -17,6 +17,7 @@ default = []
 native = ["dep:rust-criu"]
 
 [dependencies]
+crun-utils = { path = "../utils" }
 libcrun-sys = { path = "../libcrun-sys" }
 serde_json = "1"
 

@@ -38,6 +38,27 @@ const SECCOMP_OPERATORS: &[&str] = &[
     "SCMP_CMP_MASKED_EQ",
 ];
 
+/// Seccomp architectures advertised in `features` (C `features.c` `archs[]`).
+const SECCOMP_ARCHS: &[&str] = &[
+    "SCMP_ARCH_AARCH64",
+    "SCMP_ARCH_ARM",
+    "SCMP_ARCH_MIPS",
+    "SCMP_ARCH_MIPS64",
+    "SCMP_ARCH_MIPS64N32",
+    "SCMP_ARCH_MIPSEL",
+    "SCMP_ARCH_MIPSEL64",
+    "SCMP_ARCH_MIPSEL64N32",
+    "SCMP_ARCH_PPC",
+    "SCMP_ARCH_PPC64",
+    "SCMP_ARCH_PPC64LE",
+    "SCMP_ARCH_RISCV64",
+    "SCMP_ARCH_S390",
+    "SCMP_ARCH_S390X",
+    "SCMP_ARCH_X32",
+    "SCMP_ARCH_X86",
+    "SCMP_ARCH_X86_64",
+];
+
 const MEMPOLICY_MODES: &[&str] = &[
     "MPOL_DEFAULT",
     "MPOL_PREFERRED",
@@ -201,7 +222,11 @@ impl Default for FeaturesConfig {
             git_commit: option_env!("CRUN_GIT_VERSION")
                 .unwrap_or("unknown")
                 .to_string(),
-            seccomp_version: None,
+            seccomp_version: if cfg!(feature = "seccomp") {
+                crun_seccomp::library_version()
+            } else {
+                None
+            },
             capabilities: CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
         }
     }
@@ -246,6 +271,7 @@ pub fn features_value(cfg: &FeaturesConfig) -> Value {
     if cfg.seccomp_enabled {
         seccomp.insert("actions".into(), Value::Array(strs(SECCOMP_ACTIONS)));
         seccomp.insert("operators".into(), Value::Array(strs(SECCOMP_OPERATORS)));
+        seccomp.insert("archs".into(), Value::Array(strs(SECCOMP_ARCHS)));
     }
     linux.insert("seccomp".into(), Value::Object(seccomp));
 
@@ -324,6 +350,8 @@ mod tests {
         let v = features_value(&cfg);
         assert_eq!(v["ociVersionMin"], "1.0.0");
         assert_eq!(v["linux"]["seccomp"]["enabled"], true);
+        let archs = v["linux"]["seccomp"]["archs"].as_array().expect("archs");
+        assert!(archs.iter().any(|a| a == "SCMP_ARCH_X86_64"));
         assert_eq!(v["linux"]["cgroup"]["systemd"], true);
         assert_eq!(v["annotations"]["run.oci.crun.commit"], "deadbeef");
         assert_eq!(v["annotations"]["run.oci.crun.checkpoint.enabled"], "false");

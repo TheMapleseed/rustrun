@@ -87,7 +87,11 @@ impl ChannelFdPair {
                         }
                     }
                     Err(e) => {
-                        return Err(ChannelError::Message(format!("channel read: {e}")));
+                        // C `ring_buffer_read` → `readv`.
+                        return Err(ChannelError::Message(format!(
+                            "readv: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        )));
                     }
                 }
             }
@@ -100,7 +104,11 @@ impl ChannelFdPair {
                         }
                     }
                     Err(e) => {
-                        return Err(ChannelError::Message(format!("channel write: {e}")));
+                        // C `ring_buffer_write` → `writev`.
+                        return Err(ChannelError::Message(format!(
+                            "writev: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        )));
                     }
                 }
             } else {
@@ -161,7 +169,10 @@ impl ChannelFdPair {
                 match self.rb.read_from(&self.in_fd) {
                     Ok((_, eagain)) => is_input_eagain = eagain,
                     Err(e) => {
-                        return Err(ChannelError::Message(format!("channel flush read: {e}")));
+                        return Err(ChannelError::Message(format!(
+                            "readv: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        )));
                     }
                 }
             }
@@ -175,7 +186,10 @@ impl ChannelFdPair {
                 Ok((_, eagain)) if eagain => break,
                 Ok(_) => {}
                 Err(e) => {
-                    return Err(ChannelError::Message(format!("channel flush write: {e}")));
+                    return Err(ChannelError::Message(format!(
+                        "writev: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    )));
                 }
             }
         }
@@ -197,20 +211,32 @@ fn epoll_helper_toggle(
 
     let raw = fd.as_fd().as_raw_fd();
     let data = EventData::new_u64(raw as u64);
+    // C `epoll_helper_toggle`: `epoll_ctl `%s` `%d`` with add|del (MOD keeps "add").
     if events == 0 {
         match epoll::delete(epoll_fd.as_fd(), fd.as_fd()) {
             Ok(()) => Ok(()),
             Err(e) if e == Errno::NOENT || e == Errno::PERM => Ok(()),
-            Err(e) => Err(ChannelError::Message(format!("epoll_ctl DEL: {e}"))),
+            Err(e) => Err(ChannelError::Message(format!(
+                "epoll_ctl `del` `{raw}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))),
         }
     } else {
         let flags = EventFlags::from_bits_truncate(events as u32);
         match epoll::add(epoll_fd.as_fd(), fd.as_fd(), data, flags) {
             Ok(()) => Ok(()),
             Err(e) if e == Errno::EXIST => epoll::modify(epoll_fd.as_fd(), fd.as_fd(), data, flags)
-                .map_err(|e| ChannelError::Message(format!("epoll_ctl MOD: {e}"))),
+                .map_err(|e| {
+                    ChannelError::Message(format!(
+                        "epoll_ctl `add` `{raw}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                }),
             Err(e) if e == Errno::NOENT || e == Errno::PERM => Ok(()),
-            Err(e) => Err(ChannelError::Message(format!("epoll_ctl ADD: {e}"))),
+            Err(e) => Err(ChannelError::Message(format!(
+                "epoll_ctl `add` `{raw}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))),
         }
     }
 }

@@ -40,15 +40,6 @@ pub struct CreateResult {
 impl RuntimeContext {
     /// Load `bundle/config.json`, ensure id is free, create state dir + `exec.fifo`.
     pub fn prepare_create(&self, id: &str, bundle: &str) -> Result<PreparedCreate> {
-        let store = self.store();
-        match store.read_status(id) {
-            Ok(_) => {
-                return Err(Error::Message(format!("container `{id}` already exists")));
-            }
-            Err(StatusError::NotFound(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-
         let bundle = PathBuf::from(bundle);
         let config_name = if self.config.is_empty() {
             "config.json"
@@ -63,6 +54,31 @@ impl RuntimeContext {
             )));
         }
         let container = Container::from_file(&config_path)?;
+        self.prepare_create_with_container(id, &bundle, container)
+    }
+
+    /// Like [`prepare_create`], using an already-loaded [`Container`] (C ABI /
+    /// Python/Lua `libcrun_container_create` with an in-memory config).
+    pub fn prepare_create_with_container(
+        &self,
+        id: &str,
+        bundle: &Path,
+        container: Container,
+    ) -> Result<PreparedCreate> {
+        let store = self.store();
+        match store.read_status(id) {
+            Ok(_) => {
+                return Err(Error::Message(format!("container `{id}` already exists")));
+            }
+            Err(StatusError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        // OCI state / hooks must see the bundle path as given on the CLI
+        // (absolute, but do not resolve a trailing symlink — C parity and
+        // `test_hooks_bundle_path_not_cwd`).
+        let bundle_abs = absolute_bundle_path(bundle);
+        check_config_file(self, &container, &bundle_abs)?;
 
         store.ensure_run_dir()?;
         let state_dir = store.state_dir(id)?;
@@ -70,10 +86,6 @@ impl RuntimeContext {
         create_exec_fifo(&state_dir)?;
         fs::write(state_dir.join("config.json"), container.config_json())?;
 
-        // OCI state / hooks must see the bundle path as given on the CLI
-        // (absolute, but do not resolve a trailing symlink — C parity and
-        // `test_hooks_bundle_path_not_cwd`).
-        let bundle_abs = absolute_bundle_path(&bundle);
         fs::write(
             state_dir.join("bundle"),
             bundle_abs.to_string_lossy().as_bytes(),
@@ -92,8 +104,35 @@ impl RuntimeContext {
     /// Returns terminal / seccomp-notify fds the caller must hold through wait
     /// (see [`Self::run`]).
     pub fn create(&self, id: &str, bundle: &str) -> Result<CreateResult> {
-        let mut prepared = self.prepare_create(id, bundle)?;
-        validate_terminal_options(self, &prepared)?;
+        self.create_inner(id, bundle, true)
+    }
+
+    /// OCI `create` from an in-memory container (C `libcrun_container_create`).
+    pub fn create_with_container(
+        &self,
+        id: &str,
+        bundle: &str,
+        container: Container,
+        oci_create: bool,
+    ) -> Result<CreateResult> {
+        let prepared = self.prepare_create_with_container(id, Path::new(bundle), container)?;
+        self.create_from_prepared(prepared, oci_create)
+    }
+
+    /// Shared create path. `oci_create` is true for the OCI `create` command
+    /// (requires `--console-socket` when a terminal is used); false for `run`
+    /// (socketpair is allowed unless `--detach`).
+    fn create_inner(&self, id: &str, bundle: &str, oci_create: bool) -> Result<CreateResult> {
+        let prepared = self.prepare_create(id, bundle)?;
+        self.create_from_prepared(prepared, oci_create)
+    }
+
+    fn create_from_prepared(
+        &self,
+        mut prepared: PreparedCreate,
+        oci_create: bool,
+    ) -> Result<CreateResult> {
+        validate_terminal_options(self, &prepared, oci_create)?;
         let no_open_tree = self.apply_handler_before_create(&mut prepared.container)?;
         // Persist config.json if a handler rewrote the OCI spec.
         let _ = fs::write(
@@ -139,8 +178,55 @@ impl RuntimeContext {
         self.run_direct(id, bundle)
     }
 
+    /// OCI `run` from an in-memory container (C `libcrun_container_run`).
+    ///
+    /// Prefork/detach steward path still loads from the bundle on disk; callers
+    /// that need prefork should write `config.json` into the bundle first.
+    pub fn run_with_container(
+        &self,
+        id: &str,
+        bundle: &str,
+        container: Container,
+    ) -> Result<i32> {
+        #[cfg(target_os = "linux")]
+        if self.detach || self.prefork {
+            // Steward re-enters via bundle path; persist the in-memory config.
+            let config_name = if self.config.is_empty() {
+                "config.json"
+            } else {
+                self.config.as_str()
+            };
+            let path = Path::new(bundle).join(config_name);
+            fs::write(&path, container.config_json()).map_err(|e| {
+                Error::Message(format!(
+                    "write `{}`: {}",
+                    path.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+            return run_with_prefork(self, id, bundle);
+        }
+        self.run_direct_with_container(id, bundle, container)
+    }
+
     fn run_direct(&self, id: &str, bundle: &str) -> Result<i32> {
-        let created = self.create(id, bundle)?;
+        // C `libcrun_container_run`: socketpair OK without `--console-socket`
+        // when not detached (unlike OCI `create`).
+        let created = self.create_inner(id, bundle, false)?;
+        self.run_after_create(id, bundle, created)
+    }
+
+    fn run_direct_with_container(
+        &self,
+        id: &str,
+        bundle: &str,
+        container: Container,
+    ) -> Result<i32> {
+        let created = self.create_with_container(id, bundle, container, false)?;
+        self.run_after_create(id, bundle, created)
+    }
+
+    fn run_after_create(&self, id: &str, bundle: &str, created: CreateResult) -> Result<i32> {
         // C `get_notify_fd`: socket lives under state_dir/notify/notify (the
         // directory is bind-mounted into the container at `$NOTIFY_SOCKET`).
         let notify_sock = if self.notify_socket.is_some() {
@@ -206,7 +292,12 @@ impl RuntimeContext {
             return Ok(());
         };
         fs::write(path, format!("{pid}"))
-            .map_err(|e| Error::Message(format!("write pid-file `{path}`: {e}")))?;
+            .map_err(|e| {
+                Error::Message(format!(
+                    "write pid-file `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
         Ok(())
     }
 
@@ -230,13 +321,124 @@ fn absolute_bundle_path(bundle: &Path) -> PathBuf {
     }
 }
 
+/// Parent sync markers (file stand-in for C sync-socket).
+///
+/// Mode `0644`: after userns `set_id_init` the child is mapped root (not host
+/// root), so a host-root `0600`/`0700` marker is invisible via `openat` and
+/// was misread as "not ready" for the full cgroup-done timeout.
+fn write_sync_marker(path: &Path, data: impl AsRef<[u8]>) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let data = data.as_ref();
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(path)
+        .map_err(|e| {
+            Error::Message(format!(
+                "open `{}` for writing: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+    f.write_all(data).map_err(|e| {
+        Error::Message(format!(
+            "write to `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    Ok(())
+}
+
+fn read_sync_text(path: &Path) -> Result<String> {
+    fs::read_to_string(path).map_err(|e| {
+        Error::Message(format!(
+            "open `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn wait_for_file(
     path: &std::path::Path,
     child: libcrun_sys::rustix::process::Pid,
     secs: u64,
+    state_dir: &std::path::Path,
 ) -> Result<()> {
-    wait_for_file_opts(path, child, secs, false)
+    wait_for_file_opts(path, child, secs, false, state_dir)
+}
+
+/// Read host `own-pid` from the state dir (C sync-socket own_pid).
+#[cfg(target_os = "linux")]
+fn read_own_pid(state_dir_fd: &OwnedFd) -> Option<i32> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, openat};
+    use libcrun_sys::rustix::io::read;
+    let fd = openat(
+        state_dir_fd,
+        "own-pid",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut buf = [0_u8; 32];
+    let n = read(&fd, &mut buf).ok()?;
+    let s = std::str::from_utf8(&buf[..n]).ok()?.trim();
+    s.parse().ok()
+}
+
+/// Wait for a state-dir marker via the inherited dirfd (post-pivot safe).
+///
+/// Use `statat` (existence) rather than `O_RDONLY` — parent markers may be
+/// host-root-owned until rewritten; existence is enough for the handshake.
+#[cfg(target_os = "linux")]
+fn wait_state_marker(state_dir_fd: &OwnedFd, name: &str) -> Result<()> {
+    use libcrun_sys::rustix::fs::{AtFlags, statat};
+    use libcrun_sys::rustix::io::Errno;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match statat(state_dir_fd, name, AtFlags::empty()) {
+            Ok(_) => return Ok(()),
+            Err(e) if e == Errno::NOENT => {}
+            Err(e) => {
+                return Err(Error::Message(format!(
+                    "stat `{name}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(Error::Message(format!(
+                "create timed out waiting for `{name}`"
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Wait for parent `own-pid-ack` after a delayed pidns fork (C sync-socket
+/// write-back of the host pid to the grandchild).
+#[cfg(target_os = "linux")]
+fn wait_own_pid_ack(state_dir_fd: &OwnedFd) -> Result<()> {
+    wait_state_marker(state_dir_fd, "own-pid-ack")
+}
+
+/// Prefer child `create-error` sync file (C sync-socket ERROR message).
+#[cfg(target_os = "linux")]
+fn create_init_failed(state_dir: &std::path::Path) -> Error {
+    let err_path = state_dir.join("create-error");
+    if let Ok(msg) = fs::read_to_string(&err_path) {
+        let msg = msg.trim();
+        if !msg.is_empty() {
+            let _ = fs::remove_file(&err_path);
+            return Error::Message(msg.to_string());
+        }
+    }
+    Error::Message("container init exited during create".into())
 }
 
 /// Wait for `path` to appear. When `allow_child_exit`, the watched process may
@@ -247,6 +449,7 @@ fn wait_for_file_opts(
     child: libcrun_sys::rustix::process::Pid,
     secs: u64,
     allow_child_exit: bool,
+    state_dir: &std::path::Path,
 ) -> Result<()> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let deadline = SystemTime::now()
@@ -262,17 +465,33 @@ fn wait_for_file_opts(
             libcrun_sys::rustix::process::WaitOptions::NOHANG,
         ) {
             Ok(Some(_)) => {
+                // Child may have written create-error in the same window as exit;
+                // brief grace before surfacing a bare "exited during create".
+                for _ in 0..20 {
+                    if path.exists() {
+                        return Ok(());
+                    }
+                    if state_dir.join("create-error").exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 if allow_child_exit && path.exists() {
                     return Ok(());
                 }
-                return Err(Error::Message("container init exited during create".into()));
+                return Err(create_init_failed(state_dir));
             }
             Ok(None) => {}
             // Detach without subreaper: after the pidns intermediate exits, init
             // is reparented away so waitpid(init) returns ECHILD while create
             // sync files are still written — keep polling the path.
             Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => {}
-            Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
+            Err(e) => {
+                return Err(Error::Message(format!(
+                    "waitpid: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
+            }
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -297,13 +516,24 @@ fn run_with_prefork(ctx: &RuntimeContext, id: &str, bundle: &str) -> Result<i32>
 
     use libcrun_sys::{ForkResult, fork};
 
+    // C `libcrun_container_run` sync path: `pipe` then `fork` / `read from sync pipe`.
     let (r, w): (OwnedFd, OwnedFd) =
         libcrun_sys::rustix::pipe::pipe_with(libcrun_sys::rustix::pipe::PipeFlags::CLOEXEC)
-            .map_err(|e| Error::Message(format!("prefork pipe: {e}")))?;
+            .map_err(|e| {
+                Error::Message(format!(
+                    "pipe: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
     let mut parent_r = std::fs::File::from(r);
     let mut child_w = std::fs::File::from(w);
 
-    match fork().map_err(|e| Error::Message(format!("prefork: {e}")))? {
+    match fork().map_err(|e| {
+        Error::Message(format!(
+            "fork: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })? {
         ForkResult::Parent(child) => {
             drop(child_w);
             // Reap the first child (exits inside `detach_process`); status
@@ -313,9 +543,12 @@ fn run_with_prefork(ctx: &RuntimeContext, id: &str, bundle: &str) -> Result<i32>
                 libcrun_sys::rustix::process::WaitOptions::empty(),
             );
             let mut buf = [0_u8; 4];
-            parent_r
-                .read_exact(&mut buf)
-                .map_err(|e| Error::Message(format!("prefork read status: {e}")))?;
+            parent_r.read_exact(&mut buf).map_err(|e| {
+                Error::Message(format!(
+                    "read from sync pipe: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
             let code = i32::from_le_bytes(buf);
             // Child already printed the error; never return a negative
             // success code (CLI `clamp(0, 255)` would turn -1 into exit 0).
@@ -363,12 +596,13 @@ fn create_linux(
     use std::os::fd::{AsFd, AsRawFd};
 
     use crun_linux::{
-        ApplyMountsOpts, DeferredMounts, PivotMode, apply_deferred_cgroup_mounts,
-        apply_deferred_proc_mounts, apply_masked_and_readonly_paths, apply_mounts_with_opts,
-        clone_flags, do_pivot_root_with_mode, enter_namespace_fds, enter_namespace_paths,
-        ExecProcessOptions, exec_process_with_options, format_default_id_mapping,
-        needs_pidns_fork, plan_namespaces, precreate_oci_devices_to_dir, setup_devices,
-        should_delay_pidns, unshare_namespaces, write_id_mappings_with_ids,
+        ApplyMountsOpts, DeferredMounts, MaskDirState, PivotMode, apply_deferred_cgroup_mounts,
+        apply_deferred_proc_mounts, apply_masked_and_readonly_paths_with_state,
+        apply_mounts_with_opts, clone_flags, close_old_root_fd, do_pivot_root_with_mode,
+        enter_namespace_fds, enter_namespace_paths, ExecProcessOptions, exec_process_with_options,
+        format_default_id_mapping, get_root_in_the_userns, needs_pidns_fork, plan_namespaces,
+        precreate_oci_devices_to_dir, setup_devices, should_delay_pidns, unshare_namespaces,
+        write_id_mappings_with_ids,
     };
     use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use libcrun_sys::{ForkResult, clone3_or_fork, fork};
@@ -376,8 +610,12 @@ fn create_linux(
     // Match C: when we will wait (or notify), become subreaper so a pidns
     // intermediate can exit without making init un-waitable.
     if !ctx.detach || ctx.notify_socket.is_some() {
-        libcrun_sys::set_child_subreaper()
-            .map_err(|e| Error::Message(format!("set child subreaper: {e}")))?;
+        libcrun_sys::set_child_subreaper().map_err(|e| {
+            Error::Message(format!(
+                "prctl set child subreaper: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
 
     let namespaces = prepared
@@ -387,13 +625,27 @@ fn create_linux(
         .as_ref()
         .and_then(|l| l.namespaces.as_deref())
         .unwrap_or(&[]);
-    let (unshare_flags, specs) =
+    let (mut unshare_flags, specs) =
         plan_namespaces(namespaces).map_err(|e| Error::Message(e.to_string()))?;
+    // C `libcrun_configure_container`: non-root without a user namespace gets
+    // one forced on (warn + OR into unshare set).
+    {
+        let host_uid = libcrun_sys::rustix::process::geteuid().as_raw();
+        let has_userns = unshare_flags & clone_flags::NEWUSER != 0
+            || specs.iter().any(|s| s.type_name == "user");
+        if host_uid != 0 && !has_userns {
+            eprintln!("non root user need to have an 'user' namespace");
+            unshare_flags |= clone_flags::NEWUSER;
+        }
+    }
     let delay_pidns = should_delay_pidns(&specs, prepared.container.spec.hooks.as_ref());
     let pidns_path = specs
         .iter()
         .find(|s| s.type_name == "pid" && s.path.is_some())
         .and_then(|s| s.path.clone());
+    let join_ipcns = specs
+        .iter()
+        .any(|s| s.type_name == "ipc" && s.path.is_some());
     // C joins an existing pidns before mounts; only the *fork* may be delayed
     // (with `open_proc_mounts_in_pidns` + `delayed_pidns_fork`). Never delay
     // setns itself — that left a host `/proc` after a late join
@@ -406,8 +658,9 @@ fn create_linux(
     // Match C `run_create.c`: chdir into the bundle before clone.
     std::env::set_current_dir(&prepared.bundle).map_err(|e| {
         Error::Message(format!(
-            "chdir to bundle `{}`: {e}",
-            prepared.bundle.display()
+            "chdir to bundle `{}`: {}",
+            prepared.bundle.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))
     })?;
 
@@ -445,8 +698,9 @@ fn create_linux(
         prepared.bundle.join(&rootfs_rel)
     };
     if !rootfs_abs.is_dir() {
+        // C `find_root`: `the rootfs path \`…\` does not exist`.
         return Err(Error::Message(format!(
-            "rootfs not found: `{}`",
+            "the rootfs path `{}` does not exist",
             rootfs_abs.display()
         )));
     }
@@ -480,17 +734,59 @@ fn create_linux(
     let no_new_keyring = ctx.no_new_keyring;
     let systemd_cgroup = ctx.systemd_cgroup && !ctx.force_no_cgroup;
     let force_no_cgroup = ctx.force_no_cgroup;
+    // C `libcrun_container_create`: warn when host is not cgroup v2 unified.
+    if !force_no_cgroup
+        && !matches!(
+            crun_cgroup::cgroup_mode().ok(),
+            Some(crun_cgroup::CgroupMode::Unified)
+        )
+    {
+        eprintln!(
+            "cgroup v1 is deprecated and will be removed in a future release.  Use cgroup v2"
+        );
+    }
     let detached = ctx.detach;
     let preserve_fds = ctx.preserve_fds;
+    let listen_fds = ctx.listen_fds;
     // C `do_notify_socket`: host dir is `state_dir/notify`; container sees
     // `$NOTIFY_SOCKET/notify` after the bind mount of that dir.
     let notify_host_dir = ctx
         .notify_socket
         .as_ref()
         .map(|_| state_dir_abs.join("notify"));
+    // C `do_notify_socket`: prefer an early `open_tree` of the host notify dir
+    // so finalize can `move_mount` after OPEN_TREE_NAMESPACE `setns` (host path
+    // unreachable). Soft-fail like C on EPERM/ENOSYS.
+    let mut notify_tree_fd: Option<OwnedFd> = None;
     if let Some(ref dir) = notify_host_dir {
         fs::create_dir_all(dir)
-            .map_err(|e| Error::Message(format!("mkdir notify dir `{}`: {e}", dir.display())))?;
+            .map_err(|e| {
+                Error::Message(format!(
+                    "mkdir `{}`: {}",
+                    dir.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+        // C `do_notify_socket`: chown notify dir to mapped root under NEWUSER.
+        if need_userns
+            && let Some((uid, gid)) =
+                get_root_in_the_userns(prepared.container.spec.linux.as_ref(), 0, 0)
+        {
+            use std::os::unix::fs::chown;
+            chown(dir, Some(uid), Some(gid)).map_err(|e| {
+                Error::Message(format!(
+                    "chown `{}` to `{uid}:{gid}`: {}",
+                    dir.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            notify_tree_fd =
+                crun_linux::get_bind_mount(None, &dir.to_string_lossy(), true, false, false, 0)
+                    .ok();
+        }
     }
     let notify_mount_dest = ctx.notify_socket.clone();
     let notify_env = notify_mount_dest.as_ref().map(|p| {
@@ -515,7 +811,12 @@ fn create_linux(
                 SocketFlags::CLOEXEC,
                 None,
             )
-            .map_err(|e| Error::Message(format!("socketpair: {e}")))?,
+            .map_err(|e| {
+                Error::Message(format!(
+                    "socketpair: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?,
         )
     } else {
         None
@@ -526,7 +827,10 @@ fn create_linux(
     let console_client = if wants_tty {
         match console_socket {
             Some(path) => Some(libcrun_sys::connect_unix_stream(path.as_str()).map_err(|e| {
-                Error::Message(format!("open console socket `{path}`: {e}"))
+                Error::Message(format!(
+                    "connect socket to `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
             })?),
             None => None,
         }
@@ -535,23 +839,23 @@ fn create_linux(
     };
     // C `prepare_and_send_mounts`: parent open_tree host binds after uid maps,
     // then SCM_RIGHTS to the child (mapped root cannot traverse mode-000 dirs).
-    // Handlers that set `supports_open_tree_namespace = false` skip this path
-    // (C `no_open_tree_namespace`).
-    // C always runs `prepare_and_send_mount_mounts` (plain binds + idmapped),
-    // including when the container has no user namespace.
-    let mount_fd_pair = if !no_open_tree {
-        Some(
-            socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .map_err(|e| Error::Message(format!("mount fd socketpair: {e}")))?,
+    // Always runs (plain binds + idmapped), including with no userns and when
+    // handlers set `no_open_tree_namespace` — that flag only gates
+    // OPEN_TREE_NAMESPACE (wired below), not prepare.
+    let mount_fd_pair = Some(
+        socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
         )
-    } else {
-        None
-    };
+        .map_err(|e| {
+            Error::Message(format!(
+                "socketpair: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?,
+    );
 
     // Open state dir + rootfs before clone so the child can reach them via
     // dirfd after CLONE_INTO_CGROUP (nested runtimes may replace the child's
@@ -563,13 +867,25 @@ fn create_linux(
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| Error::Message(format!("open state dir `{}`: {e}", state_dir_abs.display())))?;
+    .map_err(|e| {
+        Error::Message(format!(
+            "open `{}`: {}",
+            state_dir_abs.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let rootfs_fd = open(
         &rootfs_abs,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| Error::Message(format!("open rootfs `{}`: {e}", rootfs_abs.display())))?;
+    .map_err(|e| {
+        Error::Message(format!(
+            "open `{}`: {}",
+            rootfs_abs.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     // Precreate cgroup for CLONE_INTO_CGROUP when not using systemd (C path).
     // Inside a nested cgroup (Docker/Podman/…), skip the clone3 join: moving
@@ -610,15 +926,16 @@ fn create_linux(
     // enters the userns (mknod inside the userns is EPERM).
     let precreated_devs = state_dir_abs.join("precreated-devs");
     if need_userns
-        && let Some(devs) = prepared
-            .container
-            .spec
-            .linux
-            .as_ref()
-            .and_then(|l| l.devices.as_deref())
+        && let Some(linux) = prepared.container.spec.linux.as_ref()
+        && let Some(devs) = linux.devices.as_deref()
     {
-        precreate_oci_devices_to_dir(&precreated_devs, devs)
-            .map_err(|e| Error::Message(e.to_string()))?;
+        precreate_oci_devices_to_dir(
+            &precreated_devs,
+            devs,
+            linux.uid_mappings.as_deref(),
+            linux.gid_mappings.as_deref(),
+        )
+        .map_err(|e| Error::Message(e.to_string()))?;
     }
 
     let (mount_fd_parent, mount_fd_child) = match mount_fd_pair {
@@ -640,10 +957,11 @@ fn create_linux(
         );
         let bpf = crun_seccomp::export_seccomp_bpf(seccomp, fail_unknown)
             .map_err(|e| Error::Message(e.to_string()))?;
+        // C `safe_write (…, "seccomp.bpf", …)` → `write to `seccomp.bpf``.
         fs::write(state_dir_abs.join("seccomp.bpf"), bpf).map_err(|e| {
             Error::Message(format!(
-                "write `{}`/seccomp.bpf: {e}",
-                state_dir_abs.display()
+                "write to `seccomp.bpf`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             ))
         })?;
     }
@@ -686,7 +1004,12 @@ fn create_linux(
 
     // C `block_signals` before clone/fork so the child inherits a blocked mask
     // until the init entrypoint unblocks.
-    libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
+    libcrun_sys::block_all_signals().map_err(|e| {
+        Error::Message(format!(
+            "sigprocmask: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     // C `umask(0)` then `libcrun_set_mempolicy` before clone (child inherits;
     // device/mkdir modes use the full mode bits during setup).
     libcrun_sys::rustix::process::umask(libcrun_sys::rustix::fs::Mode::empty());
@@ -701,7 +1024,13 @@ fn create_linux(
     .map_err(|e| Error::Message(e.to_string()))?;
 
     let (fork_result, joined_cgroup) =
-        clone3_or_fork(cgroup_fd).map_err(|e| Error::Message(format!("clone3/fork: {e}")))?;
+        // C `libcrun_run_linux_container`: clone3 / clone failures report as `clone`.
+        clone3_or_fork(cgroup_fd).map_err(|e| {
+            Error::Message(format!(
+                "clone: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     drop(cgroup_file);
 
     match fork_result {
@@ -715,6 +1044,15 @@ fn create_linux(
             // Child inherited a duplicate; parent no longer needs the client.
             drop(console_client);
             let intermediate_pid = child.as_raw_nonzero().get() as i64;
+            // C `libcrun_save_external_descriptors` immediately after clone —
+            // std streams have not been remapped yet (CRIU / status JSON).
+            let external_descriptors = crun_linux::save_external_descriptors().ok();
+            // C sync-socket `own_pid`: host view of the container process for
+            // seccomp notify JSON (not the in-pidns getpid()). Seed with the
+            // clone pid; rewrite when the real init is known.
+            let own_pid_path = state_dir_abs.join("own-pid");
+            let own_pid_ack_path = state_dir_abs.join("own-pid-ack");
+            write_sync_marker(&own_pid_path, format!("{intermediate_pid}"))?;
             // On any failure after fork, kill the container init so it cannot
             // keep the caller's stdout pipe open (hangs `run` / test harnesses
             // after a failed prestart hook). Track the init pid separately —
@@ -722,13 +1060,15 @@ fn create_linux(
             let init_pid_slot = std::cell::Cell::new(Some(intermediate_pid));
             // Captured for C `cleanup_watch` OOM detection after a failed create.
             let cgroup_path_slot = std::cell::Cell::new(pre_path.clone().unwrap_or_default());
+            // Pty master for `flush_fd_to_err` on create failure (C cleanup_watch).
+            let terminal_slot = std::cell::RefCell::new(None::<OwnedFd>);
             let parent_result = (|| -> Result<CreateResult> {
                 let parent_console = console_pair.map(|(a, b)| {
                     drop(b);
                     a
                 });
                 if need_userns {
-                    wait_for_file(&sync_userns, child, 30)?;
+                    wait_for_file(&sync_userns, child, 30, &state_dir_abs)?;
                     let linux = prepared.container.spec.linux.as_ref();
                     let uids = linux.and_then(|l| l.uid_mappings.as_deref()).unwrap_or(&[]);
                     let gids = linux.and_then(|l| l.gid_mappings.as_deref()).unwrap_or(&[]);
@@ -805,6 +1145,98 @@ fn create_linux(
                     fs::write(&sync_maps, b"ok")?;
                     let _ = fs::remove_file(&sync_userns);
                 }
+
+                // C `delayed_pidns_fork` vs early `must_fork`: child publishes
+                // either `delayed-pidns-fork` (before mounts) or `init-pid`
+                // (early fork). Without userns there is no maps wait, so poll
+                // both — racing a one-shot `.exists()` missed the marker and
+                // deadlocked (parent waited init-pid, child waited mount SCM).
+                let sync_delayed_pidns = state_dir_abs.join("delayed-pidns-fork");
+                let mut early_init_pid: Option<i64> = None;
+                // After early pidns `fork`, the intermediate writes `init-pid`
+                // then `_exit`. Parent `waitpid` can observe the exit before a
+                // single `exists()` sees the marker (file stand-in for C's
+                // ordered sync-socket pid write) — grace-poll before failing.
+                let poll_pidns_marker = |grace_ms: u64| -> Option<bool> {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(grace_ms);
+                    loop {
+                        if sync_delayed_pidns.exists() {
+                            return Some(true);
+                        }
+                        if sync_init_pid.exists() {
+                            return Some(false);
+                        }
+                        if std::time::Instant::now() > deadline {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                };
+                let parent_delayed_pidns = if do_pidns_fork {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_secs(60);
+                    loop {
+                        if let Some(delayed) = poll_pidns_marker(0) {
+                            break delayed;
+                        }
+                        match libcrun_sys::waitpid_ignore_stopped(
+                            Some(child),
+                            libcrun_sys::rustix::process::WaitOptions::NOHANG,
+                        ) {
+                            Ok(Some(_)) => {
+                                if let Some(delayed) = poll_pidns_marker(100) {
+                                    break delayed;
+                                }
+                                return Err(create_init_failed(&state_dir_abs));
+                            }
+                            Ok(None) => {}
+                            Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => {
+                                if let Some(delayed) = poll_pidns_marker(100) {
+                                    break delayed;
+                                }
+                            }
+                            Err(e) => {
+                                return Err(Error::Message(format!(
+                                    "waitpid: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                )));
+                            }
+                        }
+                        if std::time::Instant::now() > deadline {
+                            let _ = libcrun_sys::rustix::process::kill_process(
+                                child,
+                                libcrun_sys::rustix::process::Signal::KILL,
+                            );
+                            return Err(Error::Message(
+                                "create timed out waiting for init".into(),
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                } else {
+                    false
+                };
+
+                if do_pidns_fork && !parent_delayed_pidns {
+                    let raw = read_sync_text(&sync_init_pid)?;
+                    let init = raw
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| Error::Message(format!("invalid init-pid `{raw}`")))?;
+                    // Reap intermediate so the grandchild is adopted (C after
+                    // reading grandchild before prepare_and_send_mounts).
+                    let _ = libcrun_sys::waitpid_ignore_stopped(
+                        Some(child),
+                        libcrun_sys::rustix::process::WaitOptions::empty(),
+                    );
+                    let _ = fs::remove_file(&sync_init_pid);
+                    early_init_pid = Some(init);
+                    init_pid_slot.set(Some(init));
+                    write_sync_marker(&own_pid_path, format!("{init}"))?;
+                }
+
+                let mount_prepare_pid = early_init_pid.unwrap_or(intermediate_pid) as i32;
                 if let Some(parent_sock) = mount_fd_parent {
                     let mounts = prepared.container.spec.mounts.as_deref().unwrap_or(&[]);
                     let prop = prepared
@@ -820,14 +1252,22 @@ fn create_linux(
                         prop,
                         linux.and_then(|l| l.uid_mappings.as_deref()),
                         linux.and_then(|l| l.gid_mappings.as_deref()),
-                        // C `maybe_get_idmapped_mount` opens `/proc/<init>/ns/user`.
-                        // Join-userns (path) needs the same parent prepare as NEWUSER.
-                        Some(intermediate_pid as i32),
+                        // C `maybe_get_idmapped_mount` opens `/proc/<init>/ns/user`
+                        // on the process that will apply mounts (grandchild when
+                        // early pidns fork; intermediate when delayed).
+                        Some(mount_prepare_pid),
                         in_userns,
-                    );
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))?;
                     let how_many = fds.iter().filter(|f| f.is_some()).count() as u32;
+                    // C: `write to sync socket` then `sendmsg` per fd.
                     libcrun_sys::rustix::io::write(parent_sock.as_fd(), &how_many.to_le_bytes())
-                        .map_err(|e| Error::Message(format!("send mount fd count: {e}")))?;
+                        .map_err(|e| {
+                            Error::Message(format!(
+                                "write to sync socket: {}",
+                                crun_utils::errno_message(e.raw_os_error())
+                            ))
+                        })?;
                     for (i, fd) in fds.into_iter().enumerate() {
                         if let Some(fd) = fd {
                             libcrun_sys::send_fd(
@@ -835,75 +1275,127 @@ fn create_linux(
                                 fd.as_raw_fd(),
                                 &(i as u32).to_le_bytes(),
                             )
-                            .map_err(|e| Error::Message(format!("send mount fd `{i}`: {e}")))?;
+                            .map_err(|e| {
+                                Error::Message(format!(
+                                    "sendmsg: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                ))
+                            })?;
+                        }
+                    }
+                    // C `prepare_and_send_dev_mounts` (middle round; skip when
+                    // devices_len == 0, matching C receive nfds==0 no-op).
+                    let linux_dev = prepared.container.spec.linux.as_ref();
+                    let oci_devs = linux_dev.and_then(|l| l.devices.as_deref()).unwrap_or(&[]);
+                    if !oci_devs.is_empty() {
+                        let staging = state_dir_abs.join("devs");
+                        let ann = prepared.container.spec.annotations.as_ref();
+                        let oci = crun_linux::prepare_oci_dev_fds(
+                            need_userns,
+                            Some(staging.as_path()),
+                            oci_devs,
+                            linux_dev.and_then(|l| l.uid_mappings.as_deref()),
+                            linux_dev.and_then(|l| l.gid_mappings.as_deref()),
+                            linux_dev.and_then(|l| l.mount_label.as_deref()),
+                            crate::annotations::mount_context_type(ann),
+                        );
+                        let how_many = oci.iter().filter(|f| f.is_some()).count() as u32;
+                        libcrun_sys::rustix::io::write(parent_sock.as_fd(), &how_many.to_le_bytes())
+                            .map_err(|e| {
+                                Error::Message(format!(
+                                    "write to sync socket: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                ))
+                            })?;
+                        for (i, fd) in oci.into_iter().enumerate() {
+                            if let Some(fd) = fd {
+                                libcrun_sys::send_fd(
+                                    parent_sock.as_fd(),
+                                    fd.as_raw_fd(),
+                                    &(i as u32).to_le_bytes(),
+                                )
+                                .map_err(|e| {
+                                    Error::Message(format!(
+                                        "sendmsg: {}",
+                                        crun_utils::errno_message(e.raw_os_error())
+                                    ))
+                                })?;
+                            }
+                        }
+                    }
+                    // C `prepare_and_send_needed_dev_mounts`.
+                    let needed = crun_linux::prepare_needed_dev_fds(need_userns);
+                    let how_many = needed.iter().filter(|f| f.is_some()).count() as u32;
+                    libcrun_sys::rustix::io::write(parent_sock.as_fd(), &how_many.to_le_bytes())
+                        .map_err(|e| {
+                            Error::Message(format!(
+                                "write to sync socket: {}",
+                                crun_utils::errno_message(e.raw_os_error())
+                            ))
+                        })?;
+                    for (i, fd) in needed.into_iter().enumerate() {
+                        if let Some(fd) = fd {
+                            libcrun_sys::send_fd(
+                                parent_sock.as_fd(),
+                                fd.as_raw_fd(),
+                                &(i as u32).to_le_bytes(),
+                            )
+                            .map_err(|e| {
+                                Error::Message(format!(
+                                    "sendmsg: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                ))
+                            })?;
                         }
                     }
                 }
 
-                // When a pidns fork is required, the intermediate writes the real
-                // init pid and `_exit`s; with `PR_SET_CHILD_SUBREAPER` the runtime
-                // adopts init and waits on it (C `libcrun_container_run_internal`).
-                let pid = if do_pidns_fork {
-                    wait_for_file_opts(&sync_init_pid, child, 60, true)?;
-                    let raw = fs::read_to_string(&sync_init_pid)
-                        .map_err(|e| Error::Message(format!("read init-pid: {e}")))?;
-                    let init = raw
-                        .trim()
-                        .parse::<i64>()
-                        .map_err(|_| Error::Message(format!("invalid init-pid `{raw}`")))?;
-                    let init_pid = libcrun_sys::rustix::process::Pid::from_raw(init as i32)
-                        .ok_or_else(|| Error::Message("invalid init pid".into()))?;
-                    // Reap the intermediate so init is adopted by our subreaper.
-                    let _ = libcrun_sys::waitpid_ignore_stopped(
-                        Some(child),
-                        libcrun_sys::rustix::process::WaitOptions::empty(),
-                    );
-                    // Wait until pivot is done so we can move the init into its
-                    // cgroup before it unshares CLONE_NEWCGROUP.
-                    wait_for_file(&sync_cgroup_ready, init_pid, 60)?;
-                    let _ = fs::remove_file(&sync_init_pid);
-                    init_pid_slot.set(Some(init));
-                    init
-                } else {
-                    wait_for_file(&sync_cgroup_ready, child, 60)?;
-                    intermediate_pid
-                };
-                let wait_pid = pid;
-                let sync_wait_pid = libcrun_sys::rustix::process::Pid::from_raw(pid as i32)
-                    .ok_or_else(|| Error::Message("invalid wait pid".into()))?;
-
-                let terminal_master = if let Some(ref sock) = parent_console {
-                    Some(
-                        libcrun_sys::recv_fd(sock.as_fd())
-                            .map_err(|e| Error::Message(format!("recv console fd: {e}")))?,
-                    )
-                } else {
-                    None
-                };
-
                 let linux = prepared.container.spec.linux.as_ref();
                 let resources = linux.and_then(|l| l.resources.as_ref());
                 let cgroups_path = linux.and_then(|l| l.cgroups_path.as_deref());
+                // Mapped root for C `chown_cgroups` (enter + finalize).
+                let (root_uid, root_gid) = match get_root_in_the_userns(
+                    linux,
+                    prepared.container.host_uid,
+                    prepared.container.host_gid,
+                ) {
+                    Some((uid, gid)) => (Some(uid), Some(gid)),
+                    None => (None, None),
+                };
+                let chown_unified = |path: &str| {
+                    if let (Some(uid), Some(gid)) = (root_uid, root_gid)
+                        && !path.is_empty()
+                        && matches!(
+                            crun_cgroup::cgroup_mode(),
+                            Ok(crun_cgroup::CgroupMode::Unified)
+                        )
+                    {
+                        let _ = crun_cgroup::chown_cgroups(path, uid, gid);
+                    }
+                };
 
-                let (mut cgroup_path, scope) = if force_no_cgroup {
-                    (String::new(), String::new())
-                } else if systemd_cgroup {
-                    let subgroup = crate::annotations::systemd_subgroup(
-                        prepared.container.spec.annotations.as_ref(),
-                    );
-                    let st = crun_cgroup::enter_systemd(
-                        &prepared.id,
-                        cgroups_path,
-                        pid as i32,
-                        resources,
-                        false,
-                        subgroup,
-                        prepared.container.spec.annotations.as_ref(),
-                        Some(ctx.store().run_dir.as_path()),
-                    )
-                    .map_err(|e| Error::Message(e.to_string()))?;
-                    (st.path, st.scope)
-                } else {
+                let enter_cgroup_for = |enter_pid: i64| -> Result<(String, String)> {
+                    if force_no_cgroup {
+                        return Ok((String::new(), String::new()));
+                    }
+                    if systemd_cgroup {
+                        let subgroup = crate::annotations::systemd_subgroup(
+                            prepared.container.spec.annotations.as_ref(),
+                        );
+                        let st = crun_cgroup::enter_systemd(
+                            &prepared.id,
+                            cgroups_path,
+                            enter_pid as i32,
+                            resources,
+                            false,
+                            subgroup,
+                            prepared.container.spec.annotations.as_ref(),
+                            Some(ctx.store().run_dir.as_path()),
+                        )
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                        chown_unified(&st.path);
+                        return Ok((st.path, st.scope));
+                    }
                     let path = if let Some(ref p) = pre_path {
                         if joined_cgroup && !do_pidns_fork {
                             if let Some(res) = resources {
@@ -914,7 +1406,7 @@ fn create_linux(
                             crun_cgroup::enter_cgroup_optional_ex(
                                 &prepared.id,
                                 cgroups_path,
-                                pid as i32,
+                                enter_pid as i32,
                                 resources,
                                 false,
                             )
@@ -924,106 +1416,212 @@ fn create_linux(
                         crun_cgroup::enter_cgroup_optional_ex(
                             &prepared.id,
                             cgroups_path,
-                            pid as i32,
+                            enter_pid as i32,
                             resources,
                             joined_cgroup && !do_pidns_fork,
                         )
                         .map_err(|e| Error::Message(e.to_string()))?
                     };
-                    (path, String::new())
+                    chown_unified(&path);
+                    Ok((path, String::new()))
                 };
-                // Tell the child it is in the container cgroup (or that cgroup
-                // setup was skipped) so it can safely unshare NEWCGROUP.
-                fs::write(&sync_cgroup_done, b"ok").map_err(|e| {
-                    Error::Message(format!("write cgroup-done: {e}"))
-                })?;
-                let _ = fs::remove_file(&sync_cgroup_ready);
 
-                // C `set_scheduler` after cgroup enter / before prestart: by this
-                // point `pid` is always the real init (parent waited on
-                // `init-pid` when a pidns intermediate forked). Matches C's
-                // non-delayed path; delayed C path sets scheduler after the
-                // late fork — same pid here.
-                if let Some(ref process) = prepared.container.spec.process {
-                    crun_linux::set_scheduler(pid as i32, process)
-                        .map_err(|e| Error::Message(e.to_string()))?;
-                    crun_linux::reset_cpu_affinity(Some(sync_wait_pid))
-                        .map_err(|e| Error::Message(format!("reset cpu affinity: {e}")))?;
-                    crun_linux::set_io_priority(pid as i32, process)
-                        .map_err(|e| Error::Message(e.to_string()))?;
-                }
-
-                wait_for_file(&sync_ok, sync_wait_pid, 60)?;
-
-                if let Some(delegated) = crun_cgroup::apply_delegate_cgroup(
-                    pid as i32,
-                    &cgroup_path,
-                    crate::annotations::delegate_cgroup(
-                        prepared.container.spec.annotations.as_ref(),
-                    ),
-                )
-                .map_err(|e| Error::Message(e.to_string()))?
-                {
-                    cgroup_path = delegated;
-                }
-                cgroup_path_slot.set(cgroup_path.clone());
-
-                // C `chown_cgroups` after enter (unified + userns mapped root).
-                if need_userns && !cgroup_path.is_empty() {
-                    let linux = prepared.container.spec.linux.as_ref();
-                    let uids = linux.and_then(|l| l.uid_mappings.as_deref()).unwrap_or(&[]);
-                    let gids = linux.and_then(|l| l.gid_mappings.as_deref()).unwrap_or(&[]);
-                    let root_uid = uids
-                        .iter()
-                        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
-                        .and_then(|m| m.host_id)
-                        .unwrap_or(prepared.container.host_uid);
-                    let root_gid = gids
-                        .iter()
-                        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
-                        .and_then(|m| m.host_id)
-                        .unwrap_or(prepared.container.host_gid);
-                    if let Ok(crun_cgroup::CgroupMode::Unified) = crun_cgroup::cgroup_mode() {
-                        let _ = crun_cgroup::chown_cgroups(&cgroup_path, root_uid, root_gid);
+                let apply_post_cgroup = |enter_pid: i64, cgroup_path: &mut String| -> Result<()> {
+                    crun_linux::apply_intelrdt(
+                        &prepared.id,
+                        linux.and_then(|l| l.intel_rdt.as_ref()),
+                        enter_pid as i32,
+                        crun_linux::IntelRdtActions::CREATE_UPDATE_MOVE,
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))?;
+                    if let Some(devices) = linux.and_then(|l| l.net_devices.as_ref()) {
+                        crun_linux::move_network_devices(devices, enter_pid as i32)
+                            .map_err(|e| Error::Message(e.to_string()))?;
                     }
+                    if let Some(delegated) = crun_cgroup::apply_delegate_cgroup(
+                        enter_pid as i32,
+                        cgroup_path,
+                        crate::annotations::delegate_cgroup(
+                            prepared.container.spec.annotations.as_ref(),
+                        ),
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))?
+                    {
+                        *cgroup_path = delegated;
+                        chown_unified(cgroup_path);
+                    }
+                    Ok(())
+                };
+
+                let sync_mounts_ready = state_dir_abs.join("mounts-ready");
+                let sync_prestart_done = state_dir_abs.join("prestart-done");
+
+                // C delayed path: cgroup/intelrdt/net + prestart on the
+                // intermediate after mounts, then delayed fork + set_scheduler
+                // on the real init. Non-delayed keeps enter-after-cgroup-ready.
+                let (pid, cgroup_path, scope, hooks_already_run) = if parent_delayed_pidns {
+                    wait_for_file(&sync_mounts_ready, child, 60, &state_dir_abs)?;
+                    let (mut cgroup_path, scope) = enter_cgroup_for(intermediate_pid)?;
+                    apply_post_cgroup(intermediate_pid, &mut cgroup_path)?;
+                    cgroup_path_slot.set(cgroup_path.clone());
+                    write_sync_marker(&sync_cgroup_done, b"ok")?;
+
+                    let hook_stdin = crate::hooks::hook_state_json(
+                        &prepared.container.spec,
+                        &prepared.id,
+                        intermediate_pid,
+                        &prepared.bundle.to_string_lossy(),
+                        "created",
+                    );
+                    crate::hooks::run_named_hooks(
+                        prepared.container.spec.hooks.as_ref(),
+                        "prestart",
+                        false,
+                        Some(prepared.bundle.as_path()),
+                        &hook_stdin,
+                        prepared.container.spec.annotations.as_ref(),
+                    )?;
+                    crate::hooks::run_named_hooks(
+                        prepared.container.spec.hooks.as_ref(),
+                        "createRuntime",
+                        false,
+                        Some(prepared.bundle.as_path()),
+                        &hook_stdin,
+                        prepared.container.spec.annotations.as_ref(),
+                    )?;
+                    write_sync_marker(&sync_prestart_done, b"ok")?;
+
+                    wait_for_file_opts(&sync_init_pid, child, 60, true, &state_dir_abs)?;
+                    let raw = read_sync_text(&sync_init_pid)?;
+                    let init = raw
+                        .trim()
+                        .parse::<i64>()
+                        .map_err(|_| Error::Message(format!("invalid init-pid `{raw}`")))?;
+                    let _ = libcrun_sys::waitpid_ignore_stopped(
+                        Some(child),
+                        libcrun_sys::rustix::process::WaitOptions::empty(),
+                    );
+                    write_sync_marker(&own_pid_path, format!("{init}"))?;
+                    write_sync_marker(&own_pid_ack_path, b"ok")?;
+                    let _ = crun_linux::handle_pidfd_receiver(
+                        init as i32,
+                        prepared.container.spec.annotations.as_ref(),
+                    );
+                    let _ = fs::remove_file(&sync_init_pid);
+                    let _ = fs::remove_file(state_dir_abs.join("delayed-pidns-fork"));
+                    let _ = fs::remove_file(&sync_mounts_ready);
+                    let _ = fs::remove_file(&sync_prestart_done);
+                    init_pid_slot.set(Some(init));
+
+                    // C: set_scheduler only after the delayed init exists.
+                    let init_pid = libcrun_sys::rustix::process::Pid::from_raw(init as i32)
+                        .ok_or_else(|| Error::Message("invalid init pid".into()))?;
+                    if let Some(ref process) = prepared.container.spec.process {
+                        crun_linux::set_scheduler(init as i32, process)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        crun_linux::reset_cpu_affinity(Some(init_pid))
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        crun_linux::set_io_priority(init as i32, process)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                    (init, cgroup_path, scope, true)
+                } else {
+                    let pid = if let Some(init) = early_init_pid {
+                        let init_pid = libcrun_sys::rustix::process::Pid::from_raw(init as i32)
+                            .ok_or_else(|| Error::Message("invalid init pid".into()))?;
+                        wait_for_file(&sync_cgroup_ready, init_pid, 60, &state_dir_abs)?;
+                        init
+                    } else if do_pidns_fork {
+                        // Non-delayed late fork (should be rare with b51 early fork).
+                        wait_for_file_opts(&sync_init_pid, child, 60, true, &state_dir_abs)?;
+                        let raw = read_sync_text(&sync_init_pid)?;
+                        let init = raw
+                            .trim()
+                            .parse::<i64>()
+                            .map_err(|_| Error::Message(format!("invalid init-pid `{raw}`")))?;
+                        let init_pid = libcrun_sys::rustix::process::Pid::from_raw(init as i32)
+                            .ok_or_else(|| Error::Message("invalid init pid".into()))?;
+                        let _ = libcrun_sys::waitpid_ignore_stopped(
+                            Some(child),
+                            libcrun_sys::rustix::process::WaitOptions::empty(),
+                        );
+                        write_sync_marker(&own_pid_path, format!("{init}"))?;
+                        wait_for_file(&sync_cgroup_ready, init_pid, 60, &state_dir_abs)?;
+                        let _ = fs::remove_file(&sync_init_pid);
+                        init_pid_slot.set(Some(init));
+                        init
+                    } else {
+                        wait_for_file(&sync_cgroup_ready, child, 60, &state_dir_abs)?;
+                        intermediate_pid
+                    };
+
+                    let (mut cgroup_path, scope) = enter_cgroup_for(pid)?;
+                    write_sync_marker(&sync_cgroup_done, b"ok")?;
+                    let _ = fs::remove_file(&sync_cgroup_ready);
+                    apply_post_cgroup(pid, &mut cgroup_path)?;
+                    cgroup_path_slot.set(cgroup_path.clone());
+
+                    let sync_wait_pid = libcrun_sys::rustix::process::Pid::from_raw(pid as i32)
+                        .ok_or_else(|| Error::Message("invalid wait pid".into()))?;
+                    if let Some(ref process) = prepared.container.spec.process {
+                        crun_linux::set_scheduler(pid as i32, process)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        crun_linux::reset_cpu_affinity(Some(sync_wait_pid))
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        crun_linux::set_io_priority(pid as i32, process)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                    (pid, cgroup_path, scope, false)
+                };
+
+                let wait_pid = pid;
+                let sync_wait_pid = libcrun_sys::rustix::process::Pid::from_raw(pid as i32)
+                    .ok_or_else(|| Error::Message("invalid wait pid".into()))?;
+
+                let terminal_master = if let Some(ref sock) = parent_console {
+                    Some(
+                        libcrun_sys::recv_fd(sock.as_fd()).map_err(|e| {
+                            Error::Message(format!(
+                                "recvmsg: {}",
+                                crun_utils::errno_message(e.raw_os_error())
+                            ))
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(ref master) = terminal_master {
+                    *terminal_slot.borrow_mut() = master.try_clone().ok();
                 }
 
-                if let Some(devices) = linux.and_then(|l| l.net_devices.as_ref()) {
-                    crun_linux::move_network_devices(devices, pid as i32)
-                        .map_err(|e| Error::Message(e.to_string()))?;
+                wait_for_file(&sync_ok, sync_wait_pid, 60, &state_dir_abs)?;
+                let _ = fs::remove_file(&own_pid_ack_path);
+
+                if !hooks_already_run {
+                    let hook_stdin = crate::hooks::hook_state_json(
+                        &prepared.container.spec,
+                        &prepared.id,
+                        pid,
+                        &prepared.bundle.to_string_lossy(),
+                        "created",
+                    );
+                    crate::hooks::run_named_hooks(
+                        prepared.container.spec.hooks.as_ref(),
+                        "prestart",
+                        false,
+                        Some(prepared.bundle.as_path()),
+                        &hook_stdin,
+                        prepared.container.spec.annotations.as_ref(),
+                    )?;
+                    crate::hooks::run_named_hooks(
+                        prepared.container.spec.hooks.as_ref(),
+                        "createRuntime",
+                        false,
+                        Some(prepared.bundle.as_path()),
+                        &hook_stdin,
+                        prepared.container.spec.annotations.as_ref(),
+                    )?;
                 }
-
-                crun_linux::apply_intelrdt(
-                    &prepared.id,
-                    linux.and_then(|l| l.intel_rdt.as_ref()),
-                    pid as i32,
-                    crun_linux::IntelRdtActions::CREATE_UPDATE_MOVE,
-                )
-                .map_err(|e| Error::Message(e.to_string()))?;
-
-                let hook_stdin = crate::hooks::hook_state_json(
-                    &prepared.container.spec,
-                    &prepared.id,
-                    pid,
-                    &prepared.bundle.to_string_lossy(),
-                    "created",
-                );
-                crate::hooks::run_named_hooks(
-                    prepared.container.spec.hooks.as_ref(),
-                    "prestart",
-                    false,
-                    Some(prepared.bundle.as_path()),
-                    &hook_stdin,
-                    prepared.container.spec.annotations.as_ref(),
-                )?;
-                crate::hooks::run_named_hooks(
-                    prepared.container.spec.hooks.as_ref(),
-                    "createRuntime",
-                    false,
-                    Some(prepared.bundle.as_path()),
-                    &hook_stdin,
-                    prepared.container.spec.annotations.as_ref(),
-                )?;
 
                 let starttime = read_pid_stat(pid)
                     .map(|s| {
@@ -1034,9 +1632,10 @@ fn create_linux(
                         }
                     })
                     .unwrap_or(u64::MAX);
-                let external_descriptors = crun_linux::save_external_descriptors().ok();
                 // Without CLONE_NEWNS the child bind-mounted rootfs in the host
                 // mntns; record the mount id so delete can detach it safely.
+                // C records this after mount sync / before cgroup finalize;
+                // mounts are already done by `cgroup-ready` here.
                 let rootfs_mount_id = if unshare_flags & clone_flags::NEWNS == 0 {
                     crun_linux::mount_id_of(&rootfs_abs)
                 } else {
@@ -1061,10 +1660,14 @@ fn create_linux(
                 };
                 ctx.store().write_status(&prepared.id, &status)?;
                 ctx.write_pid_file(pid)?;
-                let _ = crun_linux::handle_pidfd_receiver(
-                    pid as i32,
-                    prepared.container.spec.annotations.as_ref(),
-                );
+                // Non-delayed path: pidfd after create status (C sends once the
+                // init pid is known). Delayed path already sent after init-pid.
+                if !parent_delayed_pidns {
+                    let _ = crun_linux::handle_pidfd_receiver(
+                        pid as i32,
+                        prepared.container.spec.annotations.as_ref(),
+                    );
+                }
                 let _ = fs::remove_file(&sync_ok);
                 let _ = fs::remove_file(&sync_maps);
 
@@ -1073,7 +1676,10 @@ fn create_linux(
                     match libcrun_sys::recv_fd(own.as_fd()) {
                         Ok(fd) => Some(fd),
                         Err(e) => {
-                            return Err(Error::Message(format!("receive seccomp notify fd: {e}")));
+                            return Err(Error::Message(format!(
+                                "recvmsg: {}",
+                                crun_utils::errno_message(e.raw_os_error())
+                            )));
                         }
                     }
                 } else {
@@ -1114,6 +1720,9 @@ fn create_linux(
                             );
                         }
                     }
+                    if let Some(master) = terminal_slot.into_inner() {
+                        crun_linux::flush_fd_to_err(&master);
+                    }
                     // C: remove a cgroup we created in precreate when create fails
                     // before status exists (leave a pre-existing cgroup alone).
                     if let Some(ref abs) = precreated_cgroup_abs {
@@ -1132,10 +1741,17 @@ fn create_linux(
                 drop(a);
                 b
             });
+            // Dup for create-error after the main closure forgets `state_dir_fd`.
+            let state_dir_fd_err = state_dir_fd.try_clone().ok();
+            let state_dir_abs_err = state_dir_abs.clone();
             let child_result = (|| -> Result<()> {
                 // C entrypoint `unblock_signals` once the init process is running.
-                libcrun_sys::unblock_all_signals()
-                    .map_err(|e| Error::Message(format!("unblock signals: {e}")))?;
+                libcrun_sys::unblock_all_signals().map_err(|e| {
+                    Error::Message(format!(
+                        "sigprocmask: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
                 // C `set_init_non_dumpable` before joining any namespace.
                 crun_linux::set_init_non_dumpable()
                     .map_err(|e| Error::Message(e.to_string()))?;
@@ -1145,7 +1761,7 @@ fn create_linux(
                 // some kernels (cwd still names the pre-mount dentry). When
                 // CLONE_INTO_CGROUP hides the host path, address the O_PATH
                 // inode via `/proc/self/fd/N` instead.
-                let rootfs_path = if rootfs_abs.exists() {
+                let mut rootfs_path = if rootfs_abs.exists() {
                     rootfs_abs.clone()
                 } else if rootfs_rel.exists() {
                     std::env::current_dir()
@@ -1153,7 +1769,12 @@ fn create_linux(
                         .unwrap_or_else(|_| rootfs_rel.clone())
                 } else {
                     libcrun_sys::rustix::process::fchdir(&rootfs_fd)
-                        .map_err(|e| Error::Message(format!("fchdir rootfs fd: {e}")))?;
+                        .map_err(|e| {
+                            Error::Message(format!(
+                                "fchdir: {}",
+                                crun_utils::errno_message(e.raw_os_error())
+                            ))
+                        })?;
                     use std::os::fd::AsRawFd;
                     PathBuf::from(format!("/proc/self/fd/{}", rootfs_fd.as_raw_fd()))
                 };
@@ -1165,16 +1786,35 @@ fn create_linux(
                 // fifo waits for a writer, which would deadlock before we can
                 // publish create-sync. Open after signaling ready.
                 let write_state = |name: &str, data: &[u8]| -> Result<()> {
-                    let fd = openat(
+                    // Prefer dirfd (post-pivot safe). Fall back to the absolute
+                    // state path while the host mount ns is still visible —
+                    // some join-pidns paths leave the inherited dirfd unusable
+                    // for create/openat while path writes still work.
+                    match openat(
                         &state_dir_fd,
                         name,
                         OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
-                        Mode::from_raw_mode(0o600),
-                    )
-                    .map_err(|e| Error::Message(format!("open state `{name}`: {e}")))?;
-                    rwrite(&fd, data)
-                        .map_err(|e| Error::Message(format!("write state `{name}`: {e}")))?;
-                    Ok(())
+                        Mode::from_raw_mode(0o644),
+                    ) {
+                        Ok(fd) => {
+                            rwrite(&fd, data).map_err(|e| {
+                                Error::Message(format!(
+                                    "write to `{name}`: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                ))
+                            })?;
+                            Ok(())
+                        }
+                        Err(_) => {
+                            fs::write(state_dir_abs.join(name), data).map_err(|e| {
+                                Error::Message(format!(
+                                    "open `{name}`: {}",
+                                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                                ))
+                            })?;
+                            Ok(())
+                        }
+                    }
                 };
 
                 // C opens hooks stdout/stderr in the parent before fork. Open
@@ -1226,7 +1866,10 @@ fn create_linux(
                 let delayed_pidns_fd = if delay_pidns_join {
                     match pidns_path.as_ref() {
                         Some(path) => Some(fs::File::open(path).map_err(|e| {
-                            Error::Message(format!("open delayed pidns `{path}`: {e}"))
+                            Error::Message(format!(
+                                "open `{path}`: {}",
+                                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                            ))
                         })?),
                         None => None,
                     }
@@ -1258,10 +1901,28 @@ fn create_linux(
                     pidns_proc_fds = opened.fds;
                     pidns_proc_all_opened = opened.all_opened;
                 }
-                // Track for the delayed-fork gate (C `delayed_pidns_fork`); full
-                // parent pid=0 sync still deferred, but skip early fork when
-                // proc was fully pre-opened and `should_delay_pidns`.
+                // Track for the delayed-fork gate (C `delayed_pidns_fork`); skip
+                // early fork when proc was fully pre-opened and `should_delay_pidns`.
+                // Parent discovers this via the `delayed-pidns-fork` state marker
+                // (file handshake stands in for C sync-socket pid=0).
                 let delayed_pidns_fork = delay_pidns && pidns_proc_all_opened;
+                if delayed_pidns_fork {
+                    write_state("delayed-pidns-fork", b"1")?;
+                }
+
+                // C: before NEWUSER, fsopen join-pidns proc (!delayed) and
+                // join-ipcns mqueue so the mounts remain reachable after
+                // set_id_init (host-root owns /proc when undumpable).
+                let mut join_ns_premount_fds: Vec<(usize, OwnedFd)> = Vec::new();
+                if need_userns && (pidns_path.is_some() || join_ipcns) {
+                    let mounts = prepared.container.spec.mounts.as_deref().unwrap_or(&[]);
+                    join_ns_premount_fds = crun_linux::premount_join_ns_fds(
+                        mounts,
+                        pidns_path.is_some(),
+                        join_ipcns,
+                        delayed_pidns_fork,
+                    );
+                }
 
                 let mut flags = unshare_flags;
                 // Delay cgroup ns until after mounts/pivot (C enter_cgroup_ns).
@@ -1306,6 +1967,15 @@ fn create_linux(
                     None
                 };
 
+                // C caches the shared empty dir before OPEN_TREE setns; open_tree
+                // of the host `<run_dir>/.empty-directory` also fails after
+                // NEWUSER (EPERM). Prewarm while still in the initial userns so
+                // the fd survives unshare (silent bind_failed on failure — b134).
+                let mut mask_state = MaskDirState::default();
+                if let Ok(empty) = ctx.store().ensure_shared_empty_directory() {
+                    let _ = mask_state.prewarm_shared_empty_dir(&empty);
+                }
+
                 notify_handler(crate::ConfigurePhase::BeforeUserns, &rootfs_path)?;
                 if need_userns {
                     unshare_namespaces(clone_flags::NEWUSER)
@@ -1335,50 +2005,8 @@ fn create_linux(
                     crun_linux::set_init_non_dumpable()
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
-                // Receive parent-prepared bind mount fds (C `receive_mounts`).
-                let mut preopened_mounts: Vec<Option<OwnedFd>> = Vec::new();
-                if let Some(child_sock) = mount_fd_child {
-                    use libcrun_sys::rustix::io::read as rread;
-                    let mut count_buf = [0u8; 4];
-                    let mut got = 0usize;
-                    while got < 4 {
-                        let n = rread(child_sock.as_fd(), &mut count_buf[got..])
-                            .map_err(|e| Error::Message(format!("recv mount fd count: {e}")))?;
-                        if n == 0 {
-                            return Err(Error::Message(
-                                "recv mount fd count: unexpected EOF".into(),
-                            ));
-                        }
-                        got += n;
-                    }
-                    let how_many = u32::from_le_bytes(count_buf) as usize;
-                    let n_mounts = prepared
-                        .container
-                        .spec
-                        .mounts
-                        .as_ref()
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    preopened_mounts.resize_with(n_mounts, || None);
-                    for _ in 0..how_many {
-                        let mut idx_buf = [0u8; 4];
-                        let (fd, nbytes) =
-                            libcrun_sys::recv_fd_payload(child_sock.as_fd(), &mut idx_buf)
-                                .map_err(|e| Error::Message(format!("recv mount fd: {e}")))?;
-                        if nbytes < 4 {
-                            return Err(Error::Message(
-                                "recv mount fd: short index payload".into(),
-                            ));
-                        }
-                        let idx = u32::from_le_bytes(idx_buf) as usize;
-                        let fd = fd.ok_or_else(|| {
-                            Error::Message("recv mount fd: missing SCM_RIGHTS".into())
-                        })?;
-                        if idx < preopened_mounts.len() {
-                            preopened_mounts[idx] = Some(fd);
-                        }
-                    }
-                }
+                // Unshare remaining namespaces before early pidns fork / receive
+                // mounts (C: unshare then `must_fork` then `receive_mounts`).
                 if flags != 0 {
                     unshare_namespaces(flags).map_err(|e| Error::Message(e.to_string()))?;
                 }
@@ -1394,23 +2022,29 @@ fn create_linux(
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
 
-                crun_linux::configure_network(created_netns)
-                    .map_err(|e| Error::Message(e.to_string()))?;
-
-                // Early pidns fork (C `must_fork` when the join/create cannot be
-                // delayed): unshare/setns(NEWPID) only affects children, so fork
-                // before `do_mounts` and mount proc as pid 1. When
-                // `delay_pidns_join` or C `delayed_pidns_fork` (proc fully
-                // pre-opened), skip here — late fork after pivot writes
-                // `init-pid` (parent already waits for that before cgroup).
+                // Early pidns fork (C `must_fork`) BEFORE `receive_mounts` so the
+                // parent can prepare idmapped binds against `/proc/<grandchild>/ns/user`.
+                // Delayed path skips here — late fork after pivot.
                 let mut did_early_pidns_fork = false;
                 let want_early_pidns_fork =
                     do_pidns_fork && !delay_pidns_join && !delayed_pidns_fork;
                 if want_early_pidns_fork {
-                    match fork().map_err(|e| Error::Message(format!("pidns fork: {e}")))? {
+                    match fork().map_err(|e| {
+                        Error::Message(format!(
+                            "fork: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        ))
+                    })? {
                         ForkResult::Parent(init) => {
                             let init_i = i64::from(init.as_raw_nonzero().get());
-                            write_state("init-pid", format!("{init_i}").as_bytes())?;
+                            // Absolute path first (host parent polls `state_dir_abs`);
+                            // dirfd write may fail after join-pidns on some hosts.
+                            let _ = fs::write(
+                                state_dir_abs.join("init-pid"),
+                                format!("{init_i}").as_bytes(),
+                            );
+                            let _ = write_state("init-pid", format!("{init_i}").as_bytes());
+                            let _ = libcrun_sys::rustix::fs::fsync(&state_dir_fd);
                             // C `_safe_exit` — must not run atexit/Drop after fork.
                             libcrun_sys::exit_immediately(0);
                         }
@@ -1419,6 +2053,101 @@ fn create_linux(
                         }
                     }
                 }
+
+                // Receive parent-prepared bind mount fds (C `receive_mounts`).
+                // Runs in the grandchild after early pidns fork (or the only
+                // child when delayed / no pidns fork). Then OCI devices map
+                // (C `get_devices_fd_map`, skip when devices_len==0) and
+                // needed_devs (C `get_needed_devs_fd_map`).
+                let mut preopened_mounts: Vec<Option<OwnedFd>> = Vec::new();
+                let n_oci_devs = prepared
+                    .container
+                    .spec
+                    .linux
+                    .as_ref()
+                    .and_then(|l| l.devices.as_ref())
+                    .map(|d| d.len())
+                    .unwrap_or(0);
+                let mut oci_dev_fds: Vec<Option<OwnedFd>> = {
+                    let mut v = Vec::with_capacity(n_oci_devs);
+                    v.resize_with(n_oci_devs, || None);
+                    v
+                };
+                let mut needed_dev_fds: Vec<Option<OwnedFd>> = {
+                    let mut v = Vec::with_capacity(crun_linux::NEEDED_DEVS_LEN);
+                    v.resize_with(crun_linux::NEEDED_DEVS_LEN, || None);
+                    v
+                };
+                if let Some(child_sock) = mount_fd_child {
+                    use libcrun_sys::rustix::io::read as rread;
+                    let recv_indexed =
+                        |sock: &OwnedFd,
+                         into: &mut [Option<OwnedFd>],
+                         what: &str|
+                         -> Result<()> {
+                            let mut count_buf = [0u8; 4];
+                            let mut got = 0usize;
+                            while got < 4 {
+                                let n = rread(sock.as_fd(), &mut count_buf[got..]).map_err(
+                                    |e| {
+                                        Error::Message(format!(
+                                            "read from sync socket: {}",
+                                            crun_utils::errno_message(e.raw_os_error())
+                                        ))
+                                    },
+                                )?;
+                                if n == 0 {
+                                    return Err(Error::Message(format!(
+                                        "recv {what} fd count: unexpected EOF"
+                                    )));
+                                }
+                                got += n;
+                            }
+                            let how_many = u32::from_le_bytes(count_buf) as usize;
+                            for _ in 0..how_many {
+                                let mut idx_buf = [0u8; 4];
+                                let (fd, nbytes) =
+                                    libcrun_sys::recv_fd_payload(sock.as_fd(), &mut idx_buf)
+                                        .map_err(|e| {
+                                            Error::Message(format!(
+                                                "recvmsg: {}",
+                                                crun_utils::errno_message(e.raw_os_error())
+                                            ))
+                                        })?;
+                                if nbytes < 4 {
+                                    return Err(Error::Message(format!(
+                                        "recv {what} fd: short index payload"
+                                    )));
+                                }
+                                let idx = u32::from_le_bytes(idx_buf) as usize;
+                                let fd = fd.ok_or_else(|| {
+                                    Error::Message(format!(
+                                        "recv {what} fd: missing SCM_RIGHTS"
+                                    ))
+                                })?;
+                                if idx < into.len() {
+                                    into[idx] = Some(fd);
+                                }
+                            }
+                            Ok(())
+                        };
+                    let n_mounts = prepared
+                        .container
+                        .spec
+                        .mounts
+                        .as_ref()
+                        .map(|m| m.len())
+                        .unwrap_or(0);
+                    preopened_mounts.resize_with(n_mounts, || None);
+                    recv_indexed(&child_sock, &mut preopened_mounts, "mount")?;
+                    if n_oci_devs > 0 {
+                        recv_indexed(&child_sock, &mut oci_dev_fds, "oci-dev")?;
+                    }
+                    recv_indexed(&child_sock, &mut needed_dev_fds, "needed-dev")?;
+                }
+
+                crun_linux::configure_network(created_netns)
+                    .map_err(|e| Error::Message(e.to_string()))?;
 
                 // C `libcrun_set_sysctl` runs in `container_init_setup` before
                 // mounts/pivot so `/proc/sys` is still the live (writable) proc;
@@ -1446,12 +2175,13 @@ fn create_linux(
                 // C still prepares the rootfs when there is no mount namespace
                 // (`host_mntns`): bind rootfs in the host mntns, apply mounts,
                 // chroot, then unmount on delete via `rootfs_mount_id`.
-                let has_mnt = want_newns
-                    || has_oci_mounts
-                    || specs
-                        .iter()
-                        .any(|s| s.type_name == "mount" && s.path.is_none());
-                let host_mntns = has_mnt && !want_newns;
+                // C `joined_mount_ns`: mount ns via path (setns already done) —
+                // not host_mntns and not OPEN_TREE; classic bind without unshare.
+                let joined_mount_ns = specs
+                    .iter()
+                    .any(|s| s.type_name == "mount" && s.path.is_some());
+                let has_mnt = want_newns || joined_mount_ns || has_oci_mounts;
+                let host_mntns = has_mnt && !want_newns && !joined_mount_ns;
                 // C `do_mounts` + `open_proc_mounts_in_pidns`: indexed fds merge
                 // into `preopened_mounts` and apply under rootfs (config dest).
                 // Other proc mounts without fds still defer until after pidns fork.
@@ -1489,7 +2219,32 @@ fn create_linux(
                 });
                 // C `private_data->remounts`: RDONLY remounts run after pivot.
                 let remount_queue = std::cell::RefCell::new(crun_linux::RemountQueue::new());
-                let mount_opts = {
+                let mut host_root_switched = false;
+                // C `copy_symlink_targets`: read while host fs is reachable.
+                let copy_symlink_targets = prepared
+                    .container
+                    .spec
+                    .mounts
+                    .as_deref()
+                    .map(crun_linux::cache_copy_symlink_targets)
+                    .unwrap_or_default();
+                // C `get_old_root_fd`: cache host `/` before OPEN_TREE setns.
+                // Closed before pivot (C `close_and_reset` in finalize_mounts).
+                #[cfg(target_os = "linux")]
+                let old_root_fd = std::cell::RefCell::new(crun_linux::get_old_root_fd().ok());
+                #[cfg(not(target_os = "linux"))]
+                let old_root_fd: std::cell::RefCell<Option<std::os::fd::OwnedFd>> =
+                    std::cell::RefCell::new(None);
+                // C `get_procfd`: detached proc via fsopen, else `/proc`, then
+                // verify procfs magic (C `check_proc_super_magic` / open_proc_file).
+                #[cfg(target_os = "linux")]
+                let proc_fd = libcrun_sys::open_proc().ok().and_then(|fd| {
+                    libcrun_sys::check_proc_super_magic(&fd).ok()?;
+                    Some(fd)
+                });
+                #[cfg(not(target_os = "linux"))]
+                let proc_fd: Option<std::os::fd::OwnedFd> = None;
+                let mut mount_opts = {
                     let ann = prepared.container.spec.annotations.as_ref();
                     let linux = prepared.container.spec.linux.as_ref();
                     ApplyMountsOpts {
@@ -1509,83 +2264,164 @@ fn create_linux(
                         has_sys_fs_cgroup_mount,
                         sys_fs_cgroup_readonly,
                         remounts: Some(&remount_queue),
+                        host_uid: libcrun_sys::rustix::process::geteuid().as_raw(),
+                        host_root_switched: false,
+                        delayed_pidns_fork,
+                        old_root_fd: Some(&old_root_fd),
+                        proc_fd: proc_fd.as_ref(),
+                        copy_symlink_targets: Some(copy_symlink_targets.as_slice()),
+                        mount_index: 0,
                     }
                 };
+                // mask_state prewarmed before NEWUSER (host open_tree).
                 if has_mnt {
                     notify_handler(crate::ConfigurePhase::BeforeMounts, &rootfs_path)?;
-                    // C `setup_mount_namespace`: unshare NEWNS (or host_mntns
-                    // slave+bind), then bind-mount the rootfs onto itself.
-                    let root = rootfs_path.to_string_lossy().into_owned();
-                    if want_newns {
-                        unshare_namespaces(clone_flags::NEWNS)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        // C classic path: apply `rootfsPropagation` to `/`, then
-                        // bind the rootfs as PRIVATE (shared rootfs binds break pivot).
-                        let rootfs_prop = prepared
-                            .container
-                            .spec
-                            .linux
-                            .as_ref()
-                            .and_then(|l| l.rootfs_propagation.as_deref())
-                            .map(|s| {
-                                let o = crun_linux::parse_mount_options(&[s.to_string()]);
-                                if o.propagation != 0 {
-                                    o.propagation
-                                } else {
-                                    crun_linux::ms::PRIVATE | crun_linux::ms::REC
-                                }
-                            })
-                            .unwrap_or(crun_linux::ms::PRIVATE | crun_linux::ms::REC);
-                        crun_linux::mount_set_propagation("/", rootfs_prop)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        crun_linux::make_parent_mount_private(rootfs_path.as_path())
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                    } else {
-                        // C host_mntns: slave the rootfs so the bind does not
-                        // tuck under a shared parent (EINVAL if not a mount).
-                        let _ = crun_linux::mount_set_propagation(&root, crun_linux::ms::SLAVE);
-                    }
-                    // C: `MS_BIND | MS_REC | MS_PRIVATE` (rprivate) on the
-                    // rootfs self-bind so the mount is detached from host peers.
-                    let bind = crun_linux::ParsedMountOptions {
-                        flags: crun_linux::ms::BIND | crun_linux::ms::REC,
-                        propagation: if host_mntns {
-                            0
-                        } else {
-                            crun_linux::ms::PRIVATE | crun_linux::ms::REC
-                        },
-                        ..crun_linux::ParsedMountOptions::default()
-                    };
-                    crun_linux::mount_bind(&root, &root, &bind)
-                        .map_err(|e| Error::Message(e.to_string()))?;
-                    if host_mntns {
-                        crun_linux::mount_set_propagation(
-                            &root,
-                            crun_linux::ms::SLAVE | crun_linux::ms::REC,
-                        )
-                        .map_err(|e| Error::Message(e.to_string()))?;
-                    }
-                    if let Some(ref mounts) = prepared.container.spec.mounts {
-                        let linux = prepared.container.spec.linux.as_ref();
-                        // C premount: fsopen non-bind mounts (overlay, …) while
-                        // host paths in options are still reachable.
-                        if preopened_mounts.len() < mounts.len() {
-                            preopened_mounts.resize_with(mounts.len(), || None);
+                    let mounts_slice = prepared.container.spec.mounts.as_deref().unwrap_or(&[]);
+                    if !mounts_slice.is_empty() {
+                        if preopened_mounts.len() < mounts_slice.len() {
+                            preopened_mounts.resize_with(mounts_slice.len(), || None);
                         }
-                        // Merge chroot-isolated pidns proc fds (C `mount_fds`).
                         for (i, fd) in pidns_proc_fds.drain(..) {
                             if i < preopened_mounts.len() {
                                 preopened_mounts[i] = Some(fd);
                             }
                         }
-                        crun_linux::premount_fill_fds(
+                        for (i, fd) in join_ns_premount_fds.drain(..) {
+                            if i < preopened_mounts.len() && preopened_mounts[i].is_none() {
+                                preopened_mounts[i] = Some(fd);
+                            }
+                        }
+                        // Detached bind open_tree on the host (safe before setns).
+                        crun_linux::premount_bind_fds(
                             &rootfs_path,
-                            mounts,
+                            mounts_slice,
                             &mut preopened_mounts,
                         );
-                        // C: fsopen remaining proc holes so move_mount keeps
-                        // config order under delayed pidns / userns.
-                        crun_linux::premount_proc_fds(mounts, &mut preopened_mounts);
+                        crun_linux::premount_proc_fds(mounts_slice, &mut preopened_mounts);
+                        // C `open_mount_of_type` + tmpfs mode inherit (pre-gate).
+                        let ann = prepared.container.spec.annotations.as_ref();
+                        let linux = prepared.container.spec.linux.as_ref();
+                        crun_linux::premount_fs_fds(
+                            &rootfs_path,
+                            mounts_slice,
+                            &mut preopened_mounts,
+                            linux.and_then(|l| l.mount_label.as_deref()),
+                            crate::annotations::mount_context_type(ann),
+                        );
+                    }
+                    let notify_ok_for_open_tree =
+                        notify_host_dir.is_none() || notify_tree_fd.is_some();
+                    let open_tree_ns = if want_newns
+                        && notify_ok_for_open_tree
+                        && crun_linux::can_use_open_tree_namespace(
+                            no_open_tree,
+                            crun_linux::has_early_open_tree_hooks(
+                                prepared.container.spec.hooks.as_ref(),
+                            ),
+                            need_userns,
+                            mounts_slice,
+                            &preopened_mounts,
+                            &copy_symlink_targets,
+                        ) {
+                        crun_linux::maybe_open_tree_namespace(rootfs_path.as_path())
+                            .map_err(|e| Error::Message(e.to_string()))?
+                    } else {
+                        None
+                    };
+
+                    let rootfs_prop = prepared
+                        .container
+                        .spec
+                        .linux
+                        .as_ref()
+                        .and_then(|l| l.rootfs_propagation.as_deref())
+                        .map(|s| {
+                            let o = crun_linux::parse_mount_options(&[s.to_string()]);
+                            if o.propagation != 0 {
+                                o.propagation
+                            } else {
+                                crun_linux::ms::PRIVATE | crun_linux::ms::REC
+                            }
+                        })
+                        .unwrap_or(crun_linux::ms::PRIVATE | crun_linux::ms::REC);
+
+                    // C `preopen_needed_devs_and_notify`: fill holes while host
+                    // `/dev` is reachable — before OPEN_TREE setns, else after mounts.
+                    if open_tree_ns.is_some() {
+                        crun_linux::fill_needed_dev_holes(&mut needed_dev_fds);
+                    }
+
+                    if let Some(tree) = open_tree_ns {
+                        // C OPEN_TREE_NAMESPACE path: setns, remount `/`, rootfs="/".
+                        use std::os::fd::AsFd;
+                        libcrun_sys::setns_flags(tree.as_fd(), clone_flags::NEWNS).map_err(
+                            |e| {
+                                Error::Message(format!(
+                                    "setns `CLONE_NEWNS`: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                ))
+                            },
+                        )?;
+                        crun_linux::mount_set_propagation(
+                            "/",
+                            crun_linux::ms::REC | crun_linux::ms::PRIVATE,
+                        )
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                        crun_linux::mount_set_propagation("/", rootfs_prop)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        rootfs_path = PathBuf::from("/");
+                        host_root_switched = true;
+                        mount_opts.host_root_switched = true;
+                    } else {
+                        // C classic / joined_mount_ns / host_mntns paths.
+                        let root = rootfs_path.to_string_lossy().into_owned();
+                        if host_mntns {
+                            // C host_mntns: slave the rootfs so the bind does not
+                            // tuck under a shared parent (EINVAL if not a mount).
+                            let _ = crun_linux::mount_set_propagation(&root, crun_linux::ms::SLAVE);
+                        } else {
+                            // C: unshare unless already joined the mount ns.
+                            if want_newns {
+                                unshare_namespaces(clone_flags::NEWNS)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                            }
+                            crun_linux::mount_set_propagation("/", rootfs_prop)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                            crun_linux::make_parent_mount_private(rootfs_path.as_path())
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                        }
+                        // C: `MS_BIND | MS_REC | MS_PRIVATE` (rprivate) on the
+                        // rootfs self-bind so the mount is detached from host peers.
+                        // host_mntns omits PRIVATE on the bind (slave after).
+                        let bind = crun_linux::ParsedMountOptions {
+                            flags: crun_linux::ms::BIND | crun_linux::ms::REC,
+                            propagation: if host_mntns {
+                                0
+                            } else {
+                                crun_linux::ms::PRIVATE | crun_linux::ms::REC
+                            },
+                            ..crun_linux::ParsedMountOptions::default()
+                        };
+                        crun_linux::mount_bind(&root, &root, &bind)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        if host_mntns {
+                            crun_linux::mount_set_propagation(
+                                &root,
+                                crun_linux::ms::SLAVE | crun_linux::ms::REC,
+                            )
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                        }
+                        // Overlay staging only after unshare/join (must not land on host).
+                        if let Some(ref mounts) = prepared.container.spec.mounts {
+                            crun_linux::premount_fill_fds(
+                                &rootfs_path,
+                                mounts,
+                                &mut preopened_mounts,
+                            );
+                        }
+                    }
+                    if let Some(ref mounts) = prepared.container.spec.mounts {
+                        let linux = prepared.container.spec.linux.as_ref();
                         deferred = apply_mounts_with_opts(
                             &rootfs_path,
                             mounts,
@@ -1619,6 +2455,11 @@ fn create_linux(
                             })
                         })
                         .unwrap_or(false);
+                    // Classic path: C retries hole-fill after mounts (CAP_SYS_ADMIN
+                    // in the userns that owns the mntns). OPEN_TREE already filled.
+                    if !host_root_switched {
+                        crun_linux::fill_needed_dev_holes(&mut needed_dev_fds);
+                    }
                     setup_devices(
                         &rootfs_path,
                         linux.and_then(|l| l.devices.as_deref()),
@@ -1626,6 +2467,8 @@ fn create_linux(
                         pre_dir,
                         mount_dev_from_host,
                         wants_tty,
+                        &mut needed_dev_fds,
+                        &mut oci_dev_fds,
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                     // C `crun_safe_ensure_directory_at` for process.cwd (ignore errors).
@@ -1646,14 +2489,13 @@ fn create_linux(
                         }
                     }
                     // Masked/readonly for non-proc paths before pivot; /proc/*
-                    // reapplied after deferred proc mounts below.
-                    // C `get_shared_empty_dir_cached` uses `<run_dir>/.empty-directory`.
-                    let shared_empty = ctx.store().ensure_shared_empty_directory().ok();
-                    apply_masked_and_readonly_paths(
+                    // reapplied after deferred proc mounts below. Reuse the
+                    // pre-setns shared-empty open_tree (C maskdir_* state).
+                    apply_masked_and_readonly_paths_with_state(
                         &rootfs_path,
                         linux.and_then(|l| l.masked_paths.as_deref()),
                         linux.and_then(|l| l.readonly_paths.as_deref()),
-                        shared_empty.as_deref(),
+                        &mut mask_state,
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                     // C `do_finalize_notify_socket`: open_tree host notify dir,
@@ -1662,7 +2504,12 @@ fn create_linux(
                     if let (Some(host), Some(dest)) =
                         (notify_host_dir.as_ref(), notify_mount_dest.as_ref())
                     {
-                        finalize_notify_socket_mount(&rootfs_path, host, dest)?;
+                        finalize_notify_socket_mount(
+                            &rootfs_path,
+                            host,
+                            dest,
+                            notify_tree_fd.take(),
+                        )?;
                     }
                     notify_handler(crate::ConfigurePhase::Mounts, &rootfs_path)?;
                     // C queues a readonly remount of the rootfs path. On
@@ -1705,19 +2552,27 @@ fn create_linux(
                             &prepared.bundle.to_string_lossy(),
                             "created",
                         );
+                        // C `do_hooks` createContainer: cwd is NULL (bundle is
+                        // only for the state JSON); chdir is not attempted.
                         crate::hooks::run_named_hooks_with_output(
                             prepared.container.spec.hooks.as_ref(),
                             "createContainer",
                             false,
-                            Some(prepared.bundle.as_path()),
+                            None,
                             &hook_stdin,
                             hooks_out.as_ref(),
                             hooks_err.as_ref(),
                         )?;
                     }
-                    // host_mntns / userns: chroot. `--no-pivot`: C move_root.
-                    // Else classic pivot_root.
-                    let mode = if host_mntns || in_userns {
+                    // C `libcrun_finalize_mounts`: drop host `/` O_PATH before
+                    // the container root takes over so `/proc/self/fd` cannot
+                    // reach the old tree after pivot/chroot/move_root.
+                    close_old_root_fd(mount_opts.old_root_fd);
+                    // OPEN_TREE setns already made rootfs `/`. host_mntns /
+                    // userns: chroot. `--no-pivot`: C move_root. Else pivot.
+                    let mode = if host_root_switched {
+                        PivotMode::None
+                    } else if host_mntns || in_userns {
                         PivotMode::Chroot
                     } else if no_pivot {
                         PivotMode::MoveRoot
@@ -1779,16 +2634,19 @@ fn create_linux(
                             &prepared.bundle.to_string_lossy(),
                             "created",
                         );
+                        // C `do_hooks` createContainer: cwd is NULL.
                         crate::hooks::run_named_hooks_with_output(
                             prepared.container.spec.hooks.as_ref(),
                             "createContainer",
                             false,
-                            Some(prepared.bundle.as_path()),
+                            None,
                             &hook_stdin,
                             hooks_out.as_ref(),
                             hooks_err.as_ref(),
                         )?;
                     }
+                    // C finalize_mounts: close old_root_fd before chroot.
+                    close_old_root_fd(mount_opts.old_root_fd);
                     do_pivot_root_with_mode(&rootfs_path, PivotMode::Chroot)
                         .map_err(|e| Error::Message(e.to_string()))?;
                     notify_handler(crate::ConfigurePhase::AfterMounts, Path::new("/"))?;
@@ -1801,17 +2659,39 @@ fn create_linux(
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
 
+                // C delayed path: after mounts/pivot, pause for parent prestart
+                // (on the intermediate) before `do_delayed_pidns_fork`.
+                if delayed_pidns_fork {
+                    write_state("mounts-ready", b"1")?;
+                    wait_state_marker(&state_dir_fd, "prestart-done")?;
+                }
+
                 // setns/unshare(NEWPID) only affects children — fork so init is in the pidns
                 // (skipped when we already forked before mounts for userns+join).
-                if do_pidns_fork && !did_early_pidns_fork {
-                    match fork().map_err(|e| Error::Message(format!("pidns fork: {e}")))? {
+                // C `do_delayed_pidns_fork` when `delayed_pidns_fork`: same post-pivot
+                // placement; file `init-pid` stands in for the sync-socket pid exchange.
+                if delayed_pidns_fork || (do_pidns_fork && !did_early_pidns_fork) {
+                    match fork().map_err(|e| {
+                        Error::Message(format!(
+                            "fork: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        ))
+                    })? {
                         ForkResult::Parent(init) => {
                             let init_i = i64::from(init.as_raw_nonzero().get());
                             write_state("init-pid", format!("{init_i}").as_bytes())?;
+                            let _ = libcrun_sys::rustix::fs::fsync(&state_dir_fd);
                             // C `_safe_exit` — must not run atexit/Drop after fork.
                             libcrun_sys::exit_immediately(0);
                         }
-                        ForkResult::Child => {}
+                        ForkResult::Child => {
+                            // C `do_delayed_pidns_fork`: block until the parent
+                            // publishes the host own_pid (file ack stands in for
+                            // the sync-socket pid write-back).
+                            if delayed_pidns_fork {
+                                wait_own_pid_ack(&state_dir_fd)?;
+                            }
+                        }
                     }
                 }
 
@@ -1831,14 +2711,14 @@ fn create_linux(
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                     // Re-apply masked/readonly now that /proc is visible (C order:
-                    // mounts including proc, then maskedPaths).
+                    // mounts including proc, then maskedPaths). Same mask_state
+                    // so OPEN_TREE still has the shared-empty fd.
                     let linux = prepared.container.spec.linux.as_ref();
-                    let shared_empty = ctx.store().ensure_shared_empty_directory().ok();
-                    apply_masked_and_readonly_paths(
+                    apply_masked_and_readonly_paths_with_state(
                         std::path::Path::new("/"),
                         linux.and_then(|l| l.masked_paths.as_deref()),
                         linux.and_then(|l| l.readonly_paths.as_deref()),
-                        shared_empty.as_deref(),
+                        &mut mask_state,
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                 }
@@ -1850,14 +2730,45 @@ fn create_linux(
                     let _ = queue.finalize();
                 }
 
+                // C `libcrun_set_hostname` / `libcrun_set_domainname`: require
+                // UTS (created or path-joined — C `unshare_flags` = all_namespaces).
+                let has_uts = unshare_flags & clone_flags::NEWUTS != 0
+                    || specs.iter().any(|s| s.type_name == "uts");
                 if let Some(ref hostname) = prepared.container.spec.hostname {
-                    libcrun_sys::rustix::system::sethostname(hostname.as_bytes())
-                        .map_err(|e| Error::Message(format!("set hostname `{hostname}`: {e}")))?;
+                    if hostname.is_empty() {
+                        // C: empty hostname is a no-op.
+                    } else if !has_uts {
+                        return Err(Error::Message(
+                            "hostname requires the UTS namespace".into(),
+                        ));
+                    } else {
+                        libcrun_sys::rustix::system::sethostname(hostname.as_bytes()).map_err(
+                            |e| {
+                                Error::Message(format!(
+                                    "sethostname: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                ))
+                            },
+                        )?;
+                    }
                 }
                 if let Some(ref domainname) = prepared.container.spec.domainname {
-                    libcrun_sys::rustix::system::setdomainname(domainname.as_bytes()).map_err(
-                        |e| Error::Message(format!("set domainname `{domainname}`: {e}")),
-                    )?;
+                    if domainname.is_empty() {
+                        // C `is_empty_string`: no-op.
+                    } else if !has_uts {
+                        return Err(Error::Message(
+                            "domainname requires the UTS namespace".into(),
+                        ));
+                    } else {
+                        libcrun_sys::rustix::system::setdomainname(domainname.as_bytes()).map_err(
+                            |e| {
+                                Error::Message(format!(
+                                    "setdomainname: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                ))
+                            },
+                        )?;
+                    }
                 }
                 if let Some(ref linux) = prepared.container.spec.linux {
                     if let Some(ref persona) = linux.personality {
@@ -1871,31 +2782,76 @@ fn create_linux(
                 // createContainer hooks already ran before pivot/chroot.
 
                 // setsid before claiming a controlling tty (C does the same).
-                libcrun_sys::rustix::process::setsid()
-                    .map_err(|e| Error::Message(format!("setsid: {e}")))?;
+                libcrun_sys::rustix::process::setsid().map_err(|e| {
+                    Error::Message(format!(
+                        "setsid: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
 
                 let mut process = prepared
                     .container
                     .spec
                     .process
                     .clone()
-                    .ok_or_else(|| Error::Message("spec missing process".into()))?;
+                    .ok_or_else(|| Error::Message("block `process` not found".into()))?;
 
-                if let Some(master) =
-                    crun_linux::set_terminal(&process).map_err(|e| Error::Message(e.to_string()))?
-                {
-                    if let Some(ref sock) = console_client {
-                        // Parent opened this FD before clone (C setup_console_socket).
-                        crun_linux::send_master_on_console_fd(&master, sock)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                    } else if let Some(ref sock) = child_console {
-                        libcrun_sys::send_fd(sock.as_fd(), master.as_raw_fd(), &[])
-                            .map_err(|e| Error::Message(format!("send console fd: {e}")))?;
-                    } else {
-                        use libcrun_sys::rustix::io::{FdFlags, fcntl_setfd};
-                        fcntl_setfd(&master, FdFlags::empty())
-                            .map_err(|e| Error::Message(format!("fcntl master: {e}")))?;
-                        std::mem::forget(master);
+                // C `setup_terminal`: fflush(stderr), then only open a pty when a
+                // console socket (or socketpair) is available.
+                if process.terminal == Some(true) {
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
+                }
+                let have_console_sink =
+                    console_client.is_some() || child_console.is_some();
+                if have_console_sink {
+                    let mount_dev_from_host = prepared
+                        .container
+                        .spec
+                        .mounts
+                        .as_ref()
+                        .map(|ms| {
+                            ms.iter().any(|m| {
+                                let dest = m.destination.as_deref().unwrap_or("");
+                                if !crun_linux::path_is_slash_dev(dest) {
+                                    return false;
+                                }
+                                let (is_bind, _, _) =
+                                    crun_linux::is_bind_mount(m.options.as_deref());
+                                is_bind
+                                    || m.r#type.as_deref() == Some("bind")
+                                    || m.options.as_ref().is_some_and(|o| {
+                                        o.iter().any(|x| x == "bind" || x == "rbind")
+                                    })
+                            })
+                        })
+                        .unwrap_or(false);
+                    let mount_label = prepared
+                        .container
+                        .spec
+                        .linux
+                        .as_ref()
+                        .and_then(|l| l.mount_label.as_deref());
+                    if let Some(master) = crun_linux::set_terminal(
+                        &process,
+                        mount_dev_from_host,
+                        mount_label,
+                    )
+                    .map_err(|e| Error::Message(e.to_string()))?
+                    {
+                        if let Some(ref sock) = console_client {
+                            // Parent opened this FD before clone (C setup_console_socket).
+                            crun_linux::send_master_on_console_fd(&master, sock)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                        } else if let Some(ref sock) = child_console {
+                            libcrun_sys::send_fd(sock.as_fd(), master.as_raw_fd(), &[]).map_err(
+                                |e| {
+                                    Error::Message(format!(
+                                        "sendmsg: {}",
+                                        crun_utils::errno_message(e.raw_os_error())
+                                    ))
+                                },
+                            )?;
+                        }
                     }
                 }
 
@@ -1905,31 +2861,37 @@ fn create_linux(
                 // skipped (nested Docker).
                 write_state("cgroup-ready", b"ok")?;
                 // Post-pivot: only state_dir_fd can see the sync files.
-                let deadline =
-                    std::time::Instant::now() + std::time::Duration::from_secs(60);
-                loop {
-                    match openat(
-                        &state_dir_fd,
-                        "cgroup-done",
-                        OFlags::RDONLY | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    ) {
-                        Ok(fd) => {
-                            drop(fd);
-                            let _ = libcrun_sys::rustix::fs::unlinkat(
-                                &state_dir_fd,
-                                "cgroup-done",
-                                libcrun_sys::rustix::fs::AtFlags::empty(),
-                            );
-                            break;
-                        }
-                        Err(_) if std::time::Instant::now() > deadline => {
-                            return Err(Error::Message(
-                                "timed out waiting for cgroup-done".into(),
-                            ));
-                        }
-                        Err(_) => {
-                            std::thread::sleep(std::time::Duration::from_millis(5));
+                // Existence via `statat` — parent `cgroup-done` is host-written
+                // and must not require read permission for mapped-root init.
+                {
+                    use libcrun_sys::rustix::fs::{AtFlags, statat};
+                    use libcrun_sys::rustix::io::Errno;
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    loop {
+                        match statat(&state_dir_fd, "cgroup-done", AtFlags::empty()) {
+                            Ok(_) => {
+                                let _ = libcrun_sys::rustix::fs::unlinkat(
+                                    &state_dir_fd,
+                                    "cgroup-done",
+                                    AtFlags::empty(),
+                                );
+                                break;
+                            }
+                            Err(e) if e == Errno::NOENT => {
+                                if std::time::Instant::now() > deadline {
+                                    return Err(Error::Message(
+                                        "timed out waiting for cgroup-done".into(),
+                                    ));
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(e) => {
+                                return Err(Error::Message(format!(
+                                    "stat `cgroup-done`: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                )));
+                            }
                         }
                     }
                 }
@@ -1954,42 +2916,75 @@ fn create_linux(
                     .map_err(|e| Error::Message(e.to_string()))?;
                 }
 
-                // C `container_init_setup`: final chdir + find_executable before
-                // create-ready sync so missing cwd/argv0 fail create with ENOENT
-                // (podman maps that to exit 127), not a post-create init exit 1.
-                {
+                // C `container_init_setup`: soft chdir before setuid (retry hard
+                // after); find_executable before create-ready so missing argv0
+                // fails create with ENOENT (podman → 127), not post-create exit 1.
+                let mut exec_path_ok = false;
+                // C: soft chdir only when `process.cwd` is set (omit → leave cwd).
+                let chdir_done = {
                     let process = prepared
                         .container
                         .spec
                         .process
                         .as_ref()
-                        .ok_or_else(|| Error::Message("spec missing process".into()))?;
-                    let cwd = process.cwd.as_deref().unwrap_or("/");
-                    crun_linux::safe_chdir(cwd).map_err(|e| Error::Message(e.to_string()))?;
+                        .ok_or_else(|| Error::Message("block `process` not found".into()))?;
+                    let cwd_opt = process.cwd.as_deref().filter(|c| !c.is_empty());
+                    let chdir_done = if let Some(cwd) = cwd_opt {
+                        // Soft: cwd may only be reachable after UID/GID switch (C).
+                        crun_linux::safe_chdir(cwd).is_ok()
+                    } else {
+                        true
+                    };
                     let args = process
                         .args
                         .as_ref()
                         .filter(|a| !a.is_empty())
-                        .ok_or_else(|| Error::Message("process.args is empty".into()))?;
-                    let custom_handler =
-                        ctx.configure_handler(prepared.container.spec.annotations.as_ref(), Some(args.as_slice()))?;
+                        .ok_or_else(|| {
+                            Error::Message("executable path not specified".into())
+                        })?;
                     if custom_handler.is_none() {
                         let path_env = process.env.as_ref().and_then(|env| {
                             env.iter().find_map(|kv| kv.strip_prefix("PATH="))
                         });
-                        crun_utils::find_executable(&args[0], Some(cwd), path_env).map_err(
-                            |e| Error::Message(e.to_string()),
-                        )?;
+                        // C `setup_executable_path`: hard-fail only ENOENT without
+                        // a handler; other errors soft-fail and retry after setuid
+                        // (e.g. NFS without CAP_DAC_OVERRIDE).
+                        match crun_utils::find_executable(&args[0], cwd_opt, path_env) {
+                            Ok(_) => exec_path_ok = true,
+                            Err(e)
+                                if e.raw_os_error()
+                                    == Some(
+                                        libcrun_sys::rustix::io::Errno::NOENT.raw_os_error(),
+                                    ) =>
+                            {
+                                return Err(Error::Message(e.to_string()));
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        // Handlers may run argv0 without +x (e.g. wasm).
+                        exec_path_ok = true;
                     }
-                }
+                    chdir_done
+                };
 
-                // C `apply_security_settings` before the exec fifo so a paused
-                // init already shows the final uid/caps (M3.10.1). Scheduler /
-                // io_priority were set by the parent after cgroup enter (b38).
-                // C: LSM → chown stdio → (seccomp if !NNP) → set_caps; setgroups
-                // earlier in init — apply here immediately before set_caps.
+                // C post–mount sync / pre–sync-4: publish create-ready so the
+                // parent can run prestart/createRuntime while this process still
+                // applies LSM/seccomp/caps (b53). Must run before setuid — the
+                // host-owned state dir is not writable after security drop.
+                write_state("create-sync", b"ok")?;
+
+                // C `container_init_setup` order after mounts: LSM → CLOEXEC →
+                // reopen_dev_null → chown → env → … → umask → apply_security.
+                // Scheduler / io_priority were set by the parent (b38).
                 crun_linux::apply_process_lsm(&process, false)
                     .map_err(|e| Error::Message(e.to_string()))?;
+                // C soft-reports CLOEXEC failure via `libcrun_error_report_and_release`.
+                if let Err(e) = crun_linux::close_preserved_fds(preserve_fds, false) {
+                    eprintln!("{e}");
+                }
+                crun_linux::reopen_dev_null().map_err(|e| Error::Message(e.to_string()))?;
+
                 crun_linux::set_container_groups(
                     &process,
                     prepared.container.spec.annotations.as_ref(),
@@ -2003,28 +2998,21 @@ fn create_linux(
                 crun_linux::maybe_chown_std_streams(uid, gid)
                     .map_err(|e| Error::Message(e.to_string()))?;
 
-                // C `setup_environment` (+ LISTEN_PID / NOTIFY_SOCKET) before
-                // umask/seccomp/caps so a paused init and startContainer hooks
-                // see the container environ via `/proc/self/environ`.
+                // C `setup_environment` (+ LISTEN_PID) before umask/seccomp/caps.
+                // NOTIFY_SOCKET is putenv'd after setuid (below), matching C
+                // `container_init_setup` end — not here.
                 crun_linux::setup_environment(
                     &mut process,
                     uid,
-                    preserve_fds,
-                    notify_env.as_deref(),
+                    listen_fds,
+                    None,
                 )
                 .map_err(|e| Error::Message(e.to_string()))?;
 
-                // C `mark_or_close_fds_ge_than(..., false)` before
-                // `apply_security_settings` — CLOEXEC while syscalls are still
-                // unrestricted (post-fifo close is best-effort under seccomp).
-                let _ = crun_linux::close_preserved_fds(preserve_fds, false);
-                // C umask immediately before `apply_security_settings`.
-                {
-                    let umask_bits = process
-                        .user
-                        .as_ref()
-                        .and_then(|u| u.umask)
-                        .unwrap_or(0o022);
+                // C: umask only when `process.user` is set (default 0022 when
+                // `umask` omitted); leave inherited umask when user is absent.
+                if let Some(ref user) = process.user {
+                    let umask_bits = user.umask.unwrap_or(0o022);
                     libcrun_sys::rustix::process::umask(
                         libcrun_sys::rustix::fs::Mode::from_raw_mode(umask_bits),
                     );
@@ -2039,9 +3027,13 @@ fn create_linux(
                 let fail_unknown = crate::annotations::seccomp_fail_unknown_syscall(
                     prepared.container.spec.annotations.as_ref(),
                 );
-                let self_pid = libcrun_sys::rustix::process::getpid()
-                    .as_raw_nonzero()
-                    .get();
+                // C `own_pid` from the parent (host pid); fall back to getpid
+                // when the sync file is missing (no pidns / races).
+                let own_pid = read_own_pid(&state_dir_fd).unwrap_or_else(|| {
+                    libcrun_sys::rustix::process::getpid()
+                        .as_raw_nonzero()
+                        .get()
+                });
                 let bundle_s = prepared.bundle.to_string_lossy();
                 let no_new_privs = process.no_new_privileges.unwrap_or(false);
                 let mut seccomp_receiver = seccomp_receiver;
@@ -2058,7 +3050,9 @@ fn create_linux(
                             (Some(_), Some(fd)) => Ok(Some(crun_seccomp::SeccompListenerInfo {
                                 container_id: &prepared.id,
                                 bundle: &bundle_s,
-                                pid: self_pid,
+                                pid: own_pid,
+                                status: "creating",
+                                annotations: prepared.container.spec.annotations.as_ref(),
                                 receiver_fd: fd.as_raw_fd(),
                             })),
                             (Some(path), None) => Err(Error::Message(format!(
@@ -2067,27 +3061,27 @@ fn create_linux(
                             _ => Ok(None),
                         }
                     };
-                // Pre-open create-sync and exec.fifo while still privileged —
-                // after `apply_process_security` the container uid cannot
-                // create/lookup under the host-owned state dir (C keeps open
-                // sync/fifo fds across setuid). Open the fifo RDWR so the open
-                // does not block on `start`, and so a later read waits for a
-                // writer (Linux returns EOF on an O_RDONLY|O_NONBLOCK fifo
-                // that never had a writer — which skipped the start barrier).
-                let sync_fd = openat(
-                    &state_dir_fd,
-                    "create-sync",
-                    OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o600),
-                )
-                .map_err(|e| Error::Message(format!("open state `create-sync`: {e}")))?;
+                // Pre-open exec.fifo while still privileged (create-sync was
+                // already published). After `apply_process_security` the
+                // container uid cannot open the host-owned state dir. Open
+                // RDWR so the open does not block on `start`, and so a later
+                // read waits for a writer (Linux returns EOF on an
+                // O_RDONLY|O_NONBLOCK fifo that never had a writer).
                 let fifo_rd = openat(
                     &state_dir_fd,
                     "exec.fifo",
                     OFlags::RDWR | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
-                .map_err(|e| Error::Message(format!("open exec.fifo: {e}")))?;
+                .map_err(|e| {
+                    // C `libcrun_status_create_exec_fifo` open: `cannot open pipe`.
+                    let path = state_dir_abs.join("exec.fifo");
+                    Error::Message(format!(
+                        "cannot open pipe `{}`: {}",
+                        path.display(),
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
 
                 // C `apply_security_settings`: seccomp before fifo wait when
                 // `!noNewPrivileges`, then set_caps. Fifo fd is already open.
@@ -2100,15 +3094,74 @@ fn create_linux(
                     }
                 }
 
-                crun_linux::apply_process_security(&process)
+                // C `libcrun_set_caps(..., custom_handler != NULL)`.
+                crun_linux::apply_process_security(&process, custom_handler.is_some())
                     .map_err(|e| Error::Message(e.to_string()))?;
 
-                rwrite(&sync_fd, b"ok")
-                    .map_err(|e| Error::Message(format!("write state `create-sync`: {e}")))?;
-                drop(sync_fd);
+                // C: hard chdir retry after UID/GID switch when cwd is set and
+                // the early attempt failed.
+                if !chdir_done {
+                    if let Some(cwd) = process.cwd.as_deref().filter(|c| !c.is_empty()) {
+                        crun_linux::safe_chdir(cwd)
+                            .map_err(|e| Error::Message(e.to_string()))?;
+                    }
+                }
 
-                let mut buf = [0_u8; 1];
-                let _ = libcrun_sys::rustix::io::read(&fifo_rd, &mut buf);
+                // C post-setuid `find_executable` when early lookup soft-failed
+                // (e.g. NFS without CAP_DAC_OVERRIDE). Fail before the fifo wait.
+                if !exec_path_ok {
+                    let cwd_opt = process.cwd.as_deref().filter(|c| !c.is_empty());
+                    let args = process
+                        .args
+                        .as_ref()
+                        .filter(|a| !a.is_empty())
+                        .ok_or_else(|| {
+                            Error::Message("executable path not specified".into())
+                        })?;
+                    let path_env = process.env.as_ref().and_then(|env| {
+                        env.iter().find_map(|kv| kv.strip_prefix("PATH="))
+                    });
+                    crun_utils::find_executable(&args[0], cwd_opt, path_env)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                }
+
+                // C: `putenv(NOTIFY_SOCKET=…/notify)` after setuid/chdir, before
+                // returning from `container_init_setup` (fifo wait follows).
+                if let Some(ref path) = notify_env {
+                    // C `putenv(NOTIFY_SOCKET=…)` — error text uses the full
+                    // `KEY=VAL` string.
+                    let kv = format!("NOTIFY_SOCKET={path}");
+                    libcrun_sys::setenv("NOTIFY_SOCKET", path).map_err(|e| {
+                        Error::Message(format!(
+                            "putenv `{kv}`: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        ))
+                    })?;
+                    let mut env = process.env.take().unwrap_or_default();
+                    env.retain(|e| !e.starts_with("NOTIFY_SOCKET="));
+                    env.push(kv);
+                    process.env = Some(env);
+                }
+
+                // C: `select` then `read` on the exec fifo; fail on read errors
+                // (`read from the exec fifo`). Retry EOF (0) like C's do/while.
+                {
+                    let mut buf = [0_u8; 1];
+                    loop {
+                        match libcrun_sys::rustix::io::read(&fifo_rd, &mut buf) {
+                            Ok(0) => continue,
+                            Ok(_) => break,
+                            // C `TEMP_FAILURE_RETRY`.
+                            Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
+                            Err(e) => {
+                                return Err(Error::Message(format!(
+                                    "read from the exec fifo: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                )));
+                            }
+                        }
+                    }
+                }
 
                 // C after fifo: seccomp when `noNewPrivileges`, then startContainer.
                 if no_new_privs {
@@ -2121,12 +3174,16 @@ fn create_linux(
                 }
 
                 {
-                    // C passes status "created" for startContainer (OCI state
-                    // before the process is considered running).
+                    // C startContainer hooks use getpid() (in-ns), not host own_pid.
+                    let hook_pid = i64::from(
+                        libcrun_sys::rustix::process::getpid()
+                            .as_raw_nonzero()
+                            .get(),
+                    );
                     let hook_stdin = crate::hooks::hook_state_json(
                         &prepared.container.spec,
                         &prepared.id,
-                        i64::from(self_pid),
+                        hook_pid,
                         &prepared.bundle.to_string_lossy(),
                         "created",
                     );
@@ -2139,6 +3196,16 @@ fn create_linux(
                         hooks_out.as_ref(),
                         hooks_err.as_ref(),
                     )?;
+                    // C: seek stdout/stderr to end so the container process
+                    // does not overwrite hook output on shared files.
+                    let _ = libcrun_sys::rustix::fs::seek(
+                        libcrun_sys::rustix::stdio::stdout(),
+                        libcrun_sys::rustix::fs::SeekFrom::End(0),
+                    );
+                    let _ = libcrun_sys::rustix::fs::seek(
+                        libcrun_sys::rustix::stdio::stderr(),
+                        libcrun_sys::rustix::fs::SeekFrom::End(0),
+                    );
                 }
 
                 crun_linux::apply_exec_cpu_affinity_initial(&process)
@@ -2166,44 +3233,63 @@ fn create_linux(
                     std::mem::forget(fd);
                 }
                 if let Some(ref handler) = custom_handler {
-                    // C handler path: re-apply LSM with now=true before run_func.
-                    crun_linux::apply_process_lsm(&process, true)
-                        .map_err(|e| Error::Message(e.to_string()))?;
+                    // C handler path: close_fds → erase/rewrite argv → PR_SET_NAME
+                    // → LSM now=true → run.
                     let closed = handler
                         .close_fds(preserve_fds)
                         .map_err(|e| Error::Message(e.to_string()))?;
                     if !closed {
-                        crun_linux::close_preserved_fds(preserve_fds, false)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        crun_linux::close_preserved_fds(preserve_fds, true)
-                            .map_err(|e| Error::Message(e.to_string()))?;
+                        // Best-effort under seccomp (C `crun_error_release`).
+                        let _ = crun_linux::close_preserved_fds(preserve_fds, true);
                     }
                     let args = process.args.clone().unwrap_or_default();
+                    let _ = libcrun_sys::set_process_name(handler.name());
+                    // C: erase + rewrite after PR_SET_NAME, before LSM now=true.
+                    libcrun_sys::erase_initial_environment();
+                    libcrun_sys::rewrite_argv(handler.name(), &args);
+                    crun_linux::apply_process_lsm(&process, true)
+                        .map_err(|e| Error::Message(e.to_string()))?;
                     let pathname = args.first().cloned().unwrap_or_default();
-                    handler.run(&pathname, &args).map_err(|e| {
+                    handler.run(&pathname, &args).map_err(|_| {
+                        // C: errno 0, no trailing handler error text.
                         Error::Message(format!(
-                            "exec container process failed with handler as `{}`: {e}",
+                            "exec container process failed with handler as `{}`",
                             handler.name()
                         ))
                     })
                 } else {
-                    // C: CLOEXEC pass earlier; final close after seccomp is
+                    // C: final `mark_or_close(..., true)` after seccomp is
                     // best-effort (filter may block close_range /proc walks).
-                    let _ = crun_linux::close_preserved_fds(preserve_fds, false);
                     let _ = crun_linux::close_preserved_fds(preserve_fds, true);
                     exec_process_with_options(
                         &process,
                         prepared.container.spec.annotations.as_ref(),
                         ExecProcessOptions {
                             security_already_applied: true,
+                            create_exec_error: true,
                         },
                     )
                     .map_err(|e| Error::Message(e.to_string()))
                 }
             })();
             if let Err(e) = child_result {
-                // C sync_socket_write_error → parent; stderr fallback so podman
-                // can classify ENOENT (`no such file or directory`) → exit 127.
+                // C sync_socket_write_error → parent; also stderr so podman can
+                // classify ENOENT (`no such file or directory`) → exit 127.
+                let msg = e.to_string();
+                let mut wrote = false;
+                if let Some(ref dirfd) = state_dir_fd_err {
+                    wrote = openat(
+                        dirfd,
+                        "create-error",
+                        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o644),
+                    )
+                    .and_then(|fd| rwrite(&fd, msg.as_bytes()).map(|_| ()))
+                    .is_ok();
+                }
+                if !wrote {
+                    let _ = fs::write(state_dir_abs_err.join("create-error"), msg.as_bytes());
+                }
                 eprintln!("{e}");
                 std::process::exit(1);
             }
@@ -2248,7 +3334,7 @@ fn wait_container_exit(pid: i64) -> Result<i32> {
 
 /// C `wait_for_process`: epoll over signalfd (+ optional notify / seccomp).
 #[cfg(target_os = "linux")]
-fn wait_for_process(
+pub(crate) fn wait_for_process(
     pid: i64,
     detach: bool,
     notify_sock: Option<std::os::unix::net::UnixDatagram>,
@@ -2278,13 +3364,26 @@ fn wait_for_process(
     let mut main = Some(child);
     let mut exit_code = 0i32;
 
-    libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
-    let sfd =
-        libcrun_sys::create_signalfd().map_err(|e| Error::Message(format!("signalfd: {e}")))?;
+    libcrun_sys::block_all_signals().map_err(|e| {
+        Error::Message(format!(
+            "sigprocmask: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let sfd = libcrun_sys::create_signalfd().map_err(|e| {
+        Error::Message(format!(
+            "signalfd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     // Forward async signals via handlers (unblocks USR1/INT/…); SIGCHLD stays
     // on the signalfd for the wait loop.
-    libcrun_sys::install_signal_forwarder(pid as i32)
-        .map_err(|e| Error::Message(format!("signal forwarder: {e}")))?;
+    libcrun_sys::install_signal_forwarder(pid as i32).map_err(|e| {
+        Error::Message(format!(
+            "signal forwarder: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     let mut seccomp_ctx = match plugins.as_deref() {
         Some(spec) if !spec.is_empty() && seccomp_notify.is_some() => Some(
@@ -2295,19 +3394,32 @@ fn wait_for_process(
     };
 
     if let Some(ref sock) = notify_sock {
-        sock.set_nonblocking(true)
-            .map_err(|e| Error::Message(format!("notify socket nonblocking: {e}")))?;
+        sock.set_nonblocking(true).map_err(|e| {
+            Error::Message(format!(
+                "notify socket nonblocking: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     }
 
-    let epoll_fd = epoll::create(CreateFlags::CLOEXEC)
-        .map_err(|e| Error::Message(format!("epoll_create1: {e}")))?;
+    let epoll_fd = epoll::create(CreateFlags::CLOEXEC).map_err(|e| {
+        Error::Message(format!(
+            "epoll_create1: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     epoll::add(
         &epoll_fd,
         &sfd,
         EventData::new_u64(EV_SIGNAL),
         EventFlags::IN,
     )
-    .map_err(|e| Error::Message(format!("epoll_ctl signalfd: {e}")))?;
+    .map_err(|e| {
+        Error::Message(format!(
+            "epoll_ctl signalfd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     if let Some(ref sock) = notify_sock {
         epoll::add(
             &epoll_fd,
@@ -2315,7 +3427,12 @@ fn wait_for_process(
             EventData::new_u64(EV_NOTIFY),
             EventFlags::IN,
         )
-        .map_err(|e| Error::Message(format!("epoll_ctl notify: {e}")))?;
+        .map_err(|e| {
+            Error::Message(format!(
+                "epoll_ctl `add`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     if let Some(ref fd) = seccomp_notify {
         epoll::add(
@@ -2324,7 +3441,12 @@ fn wait_for_process(
             EventData::new_u64(EV_SECCOMP),
             EventFlags::IN,
         )
-        .map_err(|e| Error::Message(format!("epoll_ctl seccomp: {e}")))?;
+        .map_err(|e| {
+            Error::Message(format!(
+                "epoll_ctl `add`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
 
     // C: initial reap before entering the epoll loop.
@@ -2353,30 +3475,53 @@ fn wait_for_process(
                         "waitpid: container pid {pid} is not a child of this process"
                     )));
                 }
-                Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
+                Err(e) => {
+                    return Err(Error::Message(format!(
+                        "waitpid: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    )));
+                }
             }
         }
         Ok(false) => {}
         Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
-        Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
+        Err(e) => {
+            return Err(Error::Message(format!(
+                "waitpid: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            )));
+        }
     }
 
     let mut event_list = Vec::with_capacity(4);
     loop {
-        epoll_wait(&epoll_fd, spare_capacity(&mut event_list), None)
-            .map_err(|e| Error::Message(format!("epoll_wait: {e}")))?;
+        epoll_wait(&epoll_fd, spare_capacity(&mut event_list), None).map_err(|e| {
+            Error::Message(format!(
+                "epoll_wait: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         for event in event_list.drain(..) {
             match event.data.u64() {
                 EV_SIGNAL => {
-                    let signo = libcrun_sys::read_signalfd_signo(&sfd)
-                        .map_err(|e| Error::Message(format!("read signalfd: {e}")))?;
+                    let signo = libcrun_sys::read_signalfd_signo(&sfd).map_err(|e| {
+                        Error::Message(format!(
+                            "read from signalfd: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        ))
+                    })?;
                     // Match C: act on raw `ssi_signo` (not only rustix-named signals).
                     if signo == libcrun_sys::signal_number::CHLD {
                         match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
                             Ok(true) => return Ok(exit_code),
                             Ok(false) => {}
                             Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
-                            Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
+                            Err(e) => {
+                                return Err(Error::Message(format!(
+                                    "waitpid: {}",
+                                    crun_utils::errno_message(e.raw_os_error())
+                                )));
+                            }
                         }
                     } else if signo == libcrun_sys::signal_number::WINCH {
                         // Terminal resize handled when a pty is present.
@@ -2426,7 +3571,7 @@ fn wait_container_exit(_pid: i64) -> Result<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_container_exit_maybe_tty(
+pub(crate) fn wait_container_exit_maybe_tty(
     pid: i64,
     detach: bool,
     notify_sock: Option<std::os::unix::net::UnixDatagram>,
@@ -2438,6 +3583,19 @@ fn wait_container_exit_maybe_tty(
     use libcrun_sys::rustix::process::Pid;
     let Some(master) = master else {
         return wait_for_process(pid, detach, notify_sock, seccomp_notify, plugins, conf);
+    };
+    // C `terminal_setup`: clear ONLCR on the pty master, put stdin raw, then
+    // proxy (restore via SavedTerminal Drop / cleanup_terminalp).
+    if let Err(e) = crun_linux::clear_onlcr(&master) {
+        crun_linux::flush_fd_to_err(&master);
+        return Err(Error::Message(e.to_string()));
+    }
+    let _orig_terminal = match crun_linux::set_raw_stdin() {
+        Ok(saved) => saved,
+        Err(e) => {
+            crun_linux::flush_fd_to_err(&master);
+            return Err(Error::Message(e.to_string()));
+        }
     };
     // Terminal path: notify READY + seccomp notify in the same poll loop as
     // pty I/O + signalfd (C `wait_for_process`).
@@ -2474,7 +3632,11 @@ fn wait_container_exit_maybe_tty(
 }
 
 #[cfg(target_os = "linux")]
-fn notify_load_conf(ctx: &RuntimeContext, id: &str, bundle: &str) -> crun_seccomp::NotifyLoadConf {
+pub(crate) fn notify_load_conf(
+    ctx: &RuntimeContext,
+    id: &str,
+    bundle: &str,
+) -> crun_seccomp::NotifyLoadConf {
     let state_dir = ctx.store().state_dir(id).ok();
     let oci_config_path = state_dir
         .as_ref()
@@ -2496,7 +3658,7 @@ fn notify_load_conf(ctx: &RuntimeContext, id: &str, bundle: &str) -> crun_seccom
 ///
 /// Returns `(receiver_fd_for_child, own_receiver_fd_for_parent, plugins_spec)`.
 #[cfg(target_os = "linux")]
-fn open_seccomp_notify_fds(
+pub(crate) fn open_seccomp_notify_fds(
     annotations: Option<&std::collections::HashMap<String, Option<String>>>,
     listener_path: Option<&str>,
 ) -> Result<(Option<OwnedFd>, Option<OwnedFd>, Option<String>)> {
@@ -2533,7 +3695,13 @@ fn open_seccomp_notify_fds(
             SocketFlags::CLOEXEC,
             None,
         )
-        .map_err(|e| Error::Message(format!("create seccomp plugin socket pair: {e}")))?;
+        .map_err(|e| {
+            // C `crun_error_wrap (err, "create socket pair")`.
+            Error::Message(format!(
+                "create socket pair: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         return Ok((Some(a), Some(b), Some(plugins.clone())));
     }
 
@@ -2545,8 +3713,13 @@ fn open_seccomp_notify_fds(
             "the seccomp receiver `{path}` is not an absolute path"
         )));
     }
-    let fd = libcrun_sys::connect_unix_stream(&path)
-        .map_err(|e| Error::Message(format!("open seccomp receiver `{path}`: {e}")))?;
+    // C `crun_error_wrap (…, "open seccomp receiver")` on connect failure.
+    let fd = libcrun_sys::connect_unix_stream(&path).map_err(|e| {
+        Error::Message(format!(
+            "open seccomp receiver: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok((Some(fd), None, None))
 }
 
@@ -2557,6 +3730,7 @@ fn finalize_notify_socket_mount(
     rootfs: &Path,
     host_notify_dir: &Path,
     container_notify_socket: &str,
+    preopened_tree: Option<OwnedFd>,
 ) -> Result<()> {
     let rel = container_notify_socket.trim_start_matches('/');
     if !rel.is_empty() {
@@ -2565,51 +3739,55 @@ fn finalize_notify_socket_mount(
             rel,
             libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755),
         )
-        .map_err(|e| Error::Message(format!("mkdir notify mount `{rel}`: {e}")))?;
+        .map_err(|e| Error::Message(e.to_string()))?;
     }
     let target = rootfs.join(rel);
     let target_s = target.to_string_lossy();
     let host_s = host_notify_dir.to_string_lossy();
 
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsFd;
-        // Prefer open_tree + move_mount (C), then force private propagation.
-        match crun_linux::get_bind_mount(None, host_s.as_ref(), true, false, false, 0) {
-            Ok(tree) => {
-                use libcrun_sys::rustix::fs::{Mode, OFlags, open};
-                use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
-                let target_fd = open(
-                    &target,
-                    OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| {
-                    Error::Message(format!("open notify target `{}`: {e}", target.display()))
-                })?;
-                move_mount(
-                    tree.as_fd(),
-                    "",
-                    target_fd.as_fd(),
-                    "",
-                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH
-                        | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
-                )
-                .map_err(|e| {
-                    Error::Message(format!("move_mount notify to `{}`: {e}", target.display()))
-                })?;
-                crun_linux::apply_propagation_flags(
-                    target_s.as_ref(),
-                    Some(target_fd.as_fd()),
-                    crun_linux::ms::REC | crun_linux::ms::PRIVATE,
-                )
-                .map_err(|e| Error::Message(format!("set notify mount private: {e}")))?;
-                return Ok(());
-            }
-            Err(_) => {
-                // ENOSYS/EPERM → classic bind + private (C fallback).
-            }
-        }
+    use std::os::fd::{AsFd, AsRawFd};
+    // Prefer early `do_notify_socket` tree fd, else open_tree now (C).
+    let tree = match preopened_tree {
+        Some(fd) => Some(fd),
+        None => crun_linux::get_bind_mount(None, host_s.as_ref(), true, false, false, 0).ok(),
+    };
+    if let Some(tree) = tree {
+        use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+        use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
+        let tree_raw = tree.as_raw_fd();
+        let target_fd = open(
+            &target,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            Error::Message(format!(
+                "open `{}`: {}",
+                target.display(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
+        move_mount(
+            tree.as_fd(),
+            "",
+            target_fd.as_fd(),
+            "",
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+        )
+        .map_err(|e| {
+            // C `move_mount `%d` to `%s``.
+            Error::Message(format!(
+                "move_mount `{tree_raw}` to `{rel}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
+        crun_linux::apply_propagation_flags(
+            target_s.as_ref(),
+            Some(target_fd.as_fd()),
+            crun_linux::ms::REC | crun_linux::ms::PRIVATE,
+        )
+        .map_err(|e| Error::Message(e.to_string()))?;
+        return Ok(());
     }
 
     let bind = crun_linux::ParsedMountOptions {
@@ -2618,7 +3796,7 @@ fn finalize_notify_socket_mount(
         ..crun_linux::ParsedMountOptions::default()
     };
     crun_linux::mount_bind(host_s.as_ref(), target_s.as_ref(), &bind)
-        .map_err(|e| Error::Message(format!("bind notify socket dir: {e}")))?;
+        .map_err(|e| Error::Message(e.to_string()))?;
     Ok(())
 }
 
@@ -2634,8 +3812,13 @@ fn bind_notify_socket_at(path: &Path) -> Result<Option<std::os::unix::net::UnixD
         )
         .map_err(|e| Error::Message(e.to_string()))?;
     }
-    let sock = std::os::unix::net::UnixDatagram::bind(path)
-        .map_err(|e| Error::Message(format!("bind notify socket `{}`: {e}", path.display())))?;
+    let sock = std::os::unix::net::UnixDatagram::bind(path).map_err(|e| {
+        Error::Message(format!(
+            "bind notify socket `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2644,7 +3827,81 @@ fn bind_notify_socket_at(path: &Path) -> Result<Option<std::os::unix::net::UnixD
     Ok(Some(sock))
 }
 
-fn validate_terminal_options(ctx: &RuntimeContext, prepared: &PreparedCreate) -> Result<()> {
+/// C `check_config_file` — reject incomplete / host-mutating configs early.
+pub(crate) fn check_config_file(
+    ctx: &RuntimeContext,
+    container: &Container,
+    bundle: &Path,
+) -> Result<()> {
+    let def = &container.spec;
+    let linux = def.linux.as_ref().ok_or_else(|| {
+        Error::Message("invalid config file, no `linux` block specified".into())
+    })?;
+
+    // C: only `context->handler` (CLI/global), not annotation handlers.
+    if ctx.handler.is_none() {
+        if def.root.is_none() {
+            return Err(Error::Message(
+                "invalid config file, no `root` block specified".into(),
+            ));
+        }
+        if def.mounts.is_none() {
+            return Err(Error::Message(
+                "invalid config file, no `mounts` block specified".into(),
+            ));
+        }
+    }
+
+    let has_mnt = linux
+        .namespaces
+        .as_ref()
+        .is_some_and(|ns| ns.iter().any(|n| n.r#type.as_deref() == Some("mount")));
+    if !has_mnt {
+        if linux
+            .rootfs_propagation
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(Error::Message(
+                "unable to set rootfs propagation without a private MNT namespace".into(),
+            ));
+        }
+        if ctx.no_pivot {
+            return Err(Error::Message(
+                "unable to use no-pivot without a private MNT namespace".into(),
+            ));
+        }
+    }
+
+    if let Some(path) = def.root.as_ref().and_then(|r| r.path.as_deref()) {
+        // C `realpath(def->root->path)` — cwd-relative when not absolute.
+        // Also try under the bundle so relative `root.path` resolves when the
+        // CLI did not chdir into the bundle.
+        let as_given = Path::new(path);
+        let candidates = if as_given.is_absolute() {
+            vec![as_given.to_path_buf()]
+        } else {
+            vec![as_given.to_path_buf(), bundle.join(as_given)]
+        };
+        for cand in candidates {
+            if let Ok(canon) = fs::canonicalize(&cand) {
+                if canon == Path::new("/") {
+                    return Err(Error::Message(
+                        "invalid rootfs: / is not allowed".into(),
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_terminal_options(
+    ctx: &RuntimeContext,
+    prepared: &PreparedCreate,
+    oci_create: bool,
+) -> Result<()> {
     let wants_tty = prepared
         .container
         .spec
@@ -2655,7 +3912,13 @@ fn validate_terminal_options(ctx: &RuntimeContext, prepared: &PreparedCreate) ->
     if !wants_tty || ctx.console_socket.is_some() {
         return Ok(());
     }
-    // Non-detach `run` can use an internal socketpair; create/detach need the socket.
+    // C `libcrun_container_create`: always requires `--console-socket`.
+    if oci_create {
+        return Err(Error::Message(
+            "use --console-socket with create when a terminal is used".into(),
+        ));
+    }
+    // C `libcrun_container_run`: non-detach may use an internal socketpair.
     if ctx.detach {
         return Err(Error::Message(
             "use --console-socket with --detach when a terminal is used".into(),

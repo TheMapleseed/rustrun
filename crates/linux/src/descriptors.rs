@@ -133,19 +133,36 @@ pub fn restore_external_descriptors(json: &str) -> Result<(), DescriptorsError> 
         };
         let fd = open(open_path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
             .or_else(|_| open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()))
-            .map_err(|e| DescriptorsError::Message(format!("open `{open_path}`: {e}")))?;
+            .map_err(|e| {
+                DescriptorsError::Message(format!(
+                    "open `{open_path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
         match idx {
             0 => {
-                dup2_stdin(fd.as_fd())
-                    .map_err(|e| DescriptorsError::Message(format!("dup2 stdin: {e}")))?;
+                dup2_stdin(fd.as_fd()).map_err(|e| {
+                    DescriptorsError::Message(format!(
+                        "dup2 stdin: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
             }
             1 => {
-                dup2_stdout(fd.as_fd())
-                    .map_err(|e| DescriptorsError::Message(format!("dup2 stdout: {e}")))?;
+                dup2_stdout(fd.as_fd()).map_err(|e| {
+                    DescriptorsError::Message(format!(
+                        "dup2 stdout: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
             }
             2 => {
-                dup2_stderr(fd.as_fd())
-                    .map_err(|e| DescriptorsError::Message(format!("dup2 stderr: {e}")))?;
+                dup2_stderr(fd.as_fd()).map_err(|e| {
+                    DescriptorsError::Message(format!(
+                        "dup2 stderr: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
             }
             _ => {}
         }
@@ -166,16 +183,21 @@ pub fn maybe_chown_std_streams(uid: u32, gid: u32) -> Result<(), DescriptorsErro
     use libcrun_sys::rustix::fs::{FileType, Gid, Uid, fchown, fstat};
     use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::stdio::{stderr, stdin, stdout};
+    use libcrun_sys::rustix::termios::isatty;
 
-    // C skips isatty fds; char/block devices (incl. ptys) are also skipped via fstat.
+    // C: skip `isatty` fds first; then skip char/block via fstat.
     let streams = [(0_i32, stdin()), (1, stdout()), (2, stderr())];
     for (fdnum, stream) in streams {
+        if isatty(stream) {
+            continue;
+        }
         let st = match fstat(stream) {
             Ok(s) => s,
             Err(e) if e == Errno::BADF => continue,
             Err(e) => {
                 return Err(DescriptorsError::Message(format!(
-                    "fstat fd `{fdnum}`: {e}"
+                    "fstat fd `{fdnum}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
                 )));
             }
         };
@@ -192,7 +214,8 @@ pub fn maybe_chown_std_streams(uid: u32, gid: u32) -> Result<(), DescriptorsErro
                     || e == Errno::BADF => {}
             Err(e) => {
                 return Err(DescriptorsError::Message(format!(
-                    "fchown std stream `{fdnum}`: {e}"
+                    "fchown std stream `{fdnum}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
                 )));
             }
         }

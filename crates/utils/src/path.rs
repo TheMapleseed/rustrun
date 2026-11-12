@@ -16,7 +16,8 @@ impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PathError::Message(m) => write!(f, "{m}"),
-            PathError::Io(e) => write!(f, "{e}"),
+            // C strerror — never surface Rust `(os error N)`.
+            PathError::Io(e) => write!(f, "{}", crate::errno_message(e.raw_os_error())),
         }
     }
 }
@@ -193,8 +194,8 @@ pub fn safe_openat(
             Some(s) if !s.is_empty() => s,
             _ => "/",
         };
-        return fs::open(root, flags, mode)
-            .map_err(|e| PathError::Message(format!("open `{root}`: {e}")));
+        // C `safe_openat`: preserve errno for soft-skips (ENOENT/EACCES).
+        return fs::open(root, flags, mode).map_err(PathError::Io);
     }
 
     #[cfg(target_os = "linux")]
@@ -223,9 +224,8 @@ pub fn safe_openat(
                     continue;
                 }
                 Err(e) if e == Errno::NOSYS || e == Errno::INVAL || e == Errno::PERM => break,
-                Err(e) => {
-                    return Err(PathError::Message(format!("openat2 `{path}`: {e}")));
-                }
+                // C `openat2 \`path\`` — keep errno for soft-skip (ENOENT/EACCES).
+                Err(e) => return Err(PathError::Io(e)),
             }
         }
     }
@@ -260,8 +260,10 @@ fn safe_openat_fallback(
         }
     }
 
-    let host = chroot_realpath(rootfs, &resolve_path)
-        .map_err(|e| PathError::Message(format!("cannot resolve `{path}` under rootfs: {e}")))?;
+    let host = chroot_realpath(rootfs, &resolve_path).map_err(|e| {
+        // Prefer C wrap text; inner PathError already carries strerror when applicable.
+        PathError::Message(format!("cannot resolve `{path}` under rootfs: {e}"))
+    })?;
     let host_s = host.to_string_lossy();
     let mut under = host_s.as_ref();
     if rootfs != "/" && under.starts_with(rootfs) {
@@ -280,17 +282,22 @@ fn safe_openat_fallback(
     };
 
     if path_in_chroot.is_empty() {
-        return libcrun_sys::rustix::io::dup(dirfd)
-            .map_err(|e| PathError::Message(format!("dup `{rootfs}`: {e}")));
+        return libcrun_sys::rustix::io::dup(dirfd).map_err(|e| {
+            PathError::Message(format!(
+                "dup `{rootfs}`: {}",
+                crate::errno_message(e.raw_os_error())
+            ))
+        });
     }
 
+    // C fallback openat: preserve errno for soft-skip callers.
     fs::openat(
         dirfd,
         path_in_chroot.as_str(),
         flags | OFlags::CLOEXEC,
         mode,
     )
-    .map_err(|e| PathError::Message(format!("open `{path}`: {e}")))
+    .map_err(PathError::Io)
 }
 
 /// Open a path relative to the process cwd (trusted paths only).
@@ -396,8 +403,12 @@ pub fn safe_create_and_open_ref_at(
 }
 
 fn safe_readlinkat(dirfd: impl AsFd, name: &str) -> Result<String, PathError> {
-    let c = fs::readlinkat(dirfd.as_fd(), name, Vec::new())
-        .map_err(|e| PathError::Message(format!("readlink `{name}`: {e}")))?;
+    let c = fs::readlinkat(dirfd.as_fd(), name, Vec::new()).map_err(|e| {
+        PathError::Message(format!(
+            "readlink `{name}`: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(c.to_string_lossy().into_owned())
 }
 
@@ -441,7 +452,12 @@ fn safe_ensure_at(
                 path_open_flags() | OFlags::CLOEXEC,
                 Mode::empty(),
             )
-            .map_err(|e| PathError::Message(format!("open `{rootfs}`: {e}")))?;
+            .map_err(|e| {
+                PathError::Message(format!(
+                    "open `{rootfs}`: {}",
+                    crate::errno_message(e.raw_os_error())
+                ))
+            })?;
             return Ok(Some(fd));
         }
         return Ok(None);
@@ -524,7 +540,12 @@ fn safe_ensure_at(
                         path_open_flags() | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                         Mode::empty(),
                     )
-                    .map_err(|e| PathError::Message(format!("open `{rootfs}/{npath}`: {e}")))?;
+                    .map_err(|e| {
+                        PathError::Message(format!(
+                            "open `{rootfs}/{npath}`: {}",
+                            crate::errno_message(e.raw_os_error())
+                        ))
+                    })?;
                     if do_open {
                         return Ok(Some(fd));
                     }
@@ -574,7 +595,10 @@ fn safe_ensure_at(
                 }
             }
             Err(e) => {
-                return Err(PathError::Message(format!("mkdir `/{npath}`: {e}")));
+                return Err(PathError::Message(format!(
+                    "mkdir `/{npath}`: {}",
+                    crate::errno_message(e.raw_os_error())
+                )));
             }
         }
 
@@ -586,7 +610,10 @@ fn safe_ensure_at(
             path_open_flags() | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| PathError::Message(format!("creating `/{path}`: {e}")))?;
+        .map_err(|e| {
+            // C `crun_error_wrap (err, "creating `/%s`", path)`.
+            PathError::Message(format!("creating `/{path}`: {e}"))
+        })?;
 
         if !is_last {
             let ft = file_type_fd(&next)?;
@@ -603,8 +630,12 @@ fn safe_ensure_at(
         if let Some(fd) = held {
             return Ok(Some(fd));
         }
-        let fd = libcrun_sys::rustix::io::dup(root_fd)
-            .map_err(|e| PathError::Message(format!("dup `{rootfs}`: {e}")))?;
+        let fd = libcrun_sys::rustix::io::dup(root_fd).map_err(|e| {
+            PathError::Message(format!(
+                "dup `{rootfs}`: {}",
+                crate::errno_message(e.raw_os_error())
+            ))
+        })?;
         return Ok(Some(fd));
     }
     Ok(None)
@@ -629,7 +660,13 @@ pub fn safe_ensure_directory_under(root: &Path, rel: &str, mode: Mode) -> Result
         path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    .map_err(|e| {
+        PathError::Message(format!(
+            "open `{}`: {}",
+            root.display(),
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     let root_s = root.to_string_lossy();
     safe_ensure_directory_at(&root_fd, root_s.as_ref(), rel, mode)
 }
@@ -641,7 +678,13 @@ pub fn safe_ensure_file_under(root: &Path, rel: &str, mode: Mode) -> Result<(), 
         path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    .map_err(|e| {
+        PathError::Message(format!(
+            "open `{}`: {}",
+            root.display(),
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     let root_s = root.to_string_lossy();
     safe_ensure_file_at(&root_fd, root_s.as_ref(), rel, mode)
 }
@@ -658,7 +701,13 @@ pub fn safe_create_and_open_ref_under(
         path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    .map_err(|e| {
+        PathError::Message(format!(
+            "open `{}`: {}",
+            root.display(),
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     let root_s = root.to_string_lossy();
     safe_create_and_open_ref_at(&root_fd, root_s.as_ref(), rel, as_dir, mode)
 }
@@ -737,7 +786,13 @@ pub fn safe_create_symlink_under(
         path_open_flags() | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| PathError::Message(format!("open root `{}`: {e}", root.display())))?;
+    .map_err(|e| {
+        PathError::Message(format!(
+            "open `{}`: {}",
+            root.display(),
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     let root_s = root.to_string_lossy();
     safe_create_symlink(&root_fd, root_s.as_ref(), link_target, destination)
 }

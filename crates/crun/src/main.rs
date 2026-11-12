@@ -290,6 +290,7 @@ fn context_from(opts: &GlobalOpts) -> RuntimeContext {
         .notify_socket
         .clone()
         .or_else(|| env::var("NOTIFY_SOCKET").ok().filter(|s| !s.is_empty()));
+    let listen_fds = listen_fds_for_self();
     RuntimeContext {
         state_root: opts.root.clone(),
         no_pivot: opts.no_pivot,
@@ -297,7 +298,10 @@ fn context_from(opts: &GlobalOpts) -> RuntimeContext {
         systemd_cgroup: opts.systemd_cgroup,
         force_no_cgroup: opts.force_no_cgroup,
         notify_socket,
-        preserve_fds: listen_fds_for_self(),
+        // C `run_create` / `exec.c`: preserve_fds starts as listen_fds, then
+        // `--preserve-fds` adds on top (see `apply_create_run` / exec).
+        preserve_fds: listen_fds,
+        listen_fds,
         handler: opts.handler.clone(),
         ..RuntimeContext::default()
     }
@@ -1105,7 +1109,8 @@ fn apply_create_run(ctx: &mut RuntimeContext, opts: &CreateRunOpts) {
         ctx.pid_file = Some(p.clone());
     }
     if let Some(n) = opts.preserve_fds {
-        ctx.preserve_fds = n;
+        // C: CLI `--preserve-fds` plus socket-activation listen_fds.
+        ctx.preserve_fds = n.saturating_add(ctx.listen_fds);
     }
     if let Some(ref s) = opts.console_socket {
         ctx.console_socket = Some(s.clone());
@@ -1274,8 +1279,9 @@ fn cmd_exec(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
                 }
             },
             "--preserve-fds" => match need_value("--preserve-fds", args, &mut i) {
-                Ok(v) => match v.parse() {
-                    Ok(n) => ctx.preserve_fds = n,
+                Ok(v) => match v.parse::<u32>() {
+                    // C `exec.c`: preserve_fds = CLI N + listen_fds.
+                    Ok(n) => ctx.preserve_fds = n.saturating_add(ctx.listen_fds),
                     Err(_) => {
                         eprintln!("crun exec: invalid --preserve-fds `{v}`");
                         return ExitCode::from(255);

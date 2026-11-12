@@ -19,7 +19,7 @@ mod resources;
 mod setup;
 mod systemd;
 
-pub use chown::chown_cgroups;
+pub use chown::{chown_cgroups, copy_owner, get_file_owner};
 pub use delegate::{apply_delegate_cgroup, path_has_dot_dot_component};
 pub use destroy::destroy_cgroup_path;
 pub use enter::{

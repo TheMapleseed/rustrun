@@ -71,10 +71,18 @@ pub fn check_memory_before_update(
     }
     let dir = Path::new(CGROUP_ROOT).join(cgroup_path.trim_start_matches('/'));
     let current = fs::read_to_string(dir.join("memory.current")).map_err(|e| {
-        CgroupError::Message(format!("open `{}/memory.current`: {e}", dir.display()))
+        CgroupError::Message(format!(
+            "open `{}/memory.current`: {}",
+            dir.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
     })?;
     let swap_current = fs::read_to_string(dir.join("memory.swap.current")).map_err(|e| {
-        CgroupError::Message(format!("open `{}/memory.swap.current`: {e}", dir.display()))
+        CgroupError::Message(format!(
+            "open `{}/memory.swap.current`: {}",
+            dir.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
     })?;
     let val: u64 = current
         .trim()
@@ -169,19 +177,36 @@ fn cgroup_dir(cgroup_path: &str, mode: CgroupMode) -> PathBuf {
 }
 
 fn write_file(path: &Path, data: &str) -> Result<(), CgroupError> {
+    // C `write_cgroup_file` / `write_file_at_with_flags`.
     let mut f = fs::OpenOptions::new()
         .write(true)
         .open(path)
-        .map_err(|e| CgroupError::Message(format!("open `{}`: {e}", path.display())))?;
-    f.write_all(data.as_bytes())
-        .map_err(|e| CgroupError::Message(format!("write `{}`: {e}", path.display())))?;
+        .map_err(|e| {
+            CgroupError::Message(format!(
+                "open `{}` for writing: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+    f.write_all(data.as_bytes()).map_err(|e| {
+        CgroupError::Message(format!(
+            "write to `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
 }
 
 fn write_file_ignore_enoent(path: &Path, data: &str) -> Result<(), CgroupError> {
     match write_file(path, data) {
         Ok(()) => Ok(()),
-        Err(CgroupError::Message(m)) if m.contains("No such file") || m.contains("os error 2") => {
+        Err(CgroupError::Message(m))
+            if crun_utils::errno_message_matches(
+                &m,
+                libcrun_sys::rustix::io::Errno::NOENT.raw_os_error(),
+            ) =>
+        {
             Ok(())
         }
         Err(e) => Err(e),

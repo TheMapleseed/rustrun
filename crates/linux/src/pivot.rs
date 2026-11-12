@@ -26,6 +26,8 @@ pub enum PivotMode {
     MoveRoot,
     /// Plain `chroot` (no mount ns, or userns under nested Docker/OrbStack).
     Chroot,
+    /// OPEN_TREE_NAMESPACE `setns` already made rootfs `/` — only `chdir("/")`.
+    None,
 }
 
 /// Enter `rootfs` as the new `/`.
@@ -50,10 +52,32 @@ pub fn do_pivot_root_with_mode(rootfs: &Path, mode: PivotMode) -> Result<(), Piv
     use libcrun_sys::rustix::mount::{MountPropagationFlags, UnmountFlags, mount_change, unmount};
     use libcrun_sys::rustix::process::{chdir, chroot, fchdir, pivot_root};
 
+    let rootfs_s = rootfs.display().to_string();
     match mode {
+        PivotMode::None => {
+            chdir("/").map_err(|e| {
+                PivotError::Message(format!(
+                    "chdir to newroot: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+            reopen_dev_null()?;
+            return Ok(());
+        }
         PivotMode::Chroot => {
-            chroot(rootfs).map_err(|e| PivotError::Message(format!("chroot: {e}")))?;
-            chdir("/").map_err(|e| PivotError::Message(format!("chdir /: {e}")))?;
+            // C `libcrun_do_pivot_root` without NEWNS: `chroot to \`rootfs\``.
+            chroot(rootfs).map_err(|e| {
+                PivotError::Message(format!(
+                    "chroot to `{rootfs_s}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+            chdir("/").map_err(|e| {
+                PivotError::Message(format!(
+                    "chdir to `{rootfs_s}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
             reopen_dev_null()?;
             return Ok(());
         }
@@ -66,38 +90,81 @@ pub fn do_pivot_root_with_mode(rootfs: &Path, mode: PivotMode) -> Result<(), Piv
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH,
         Mode::empty(),
     )
-    .map_err(|e| PivotError::Message(format!("open `/`: {e}")))?;
+    .map_err(|e| {
+        PivotError::Message(format!(
+            "open `/`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let newroot = open(
         rootfs,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH,
         Mode::empty(),
     )
-    .map_err(|e| PivotError::Message(format!("open `{}`: {e}", rootfs.display())))?;
+    .map_err(|e| {
+        PivotError::Message(format!(
+            "open `{rootfs_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
-    fchdir(newroot.as_fd()).map_err(|e| PivotError::Message(format!("fchdir rootfs: {e}")))?;
-    pivot_root(".", ".").map_err(|e| PivotError::Message(format!("pivot_root: {e}")))?;
-    fchdir(oldroot.as_fd()).map_err(|e| PivotError::Message(format!("fchdir oldroot: {e}")))?;
+    // C uses `fchdir \`rootfs\`` for both newroot and oldroot steps.
+    fchdir(newroot.as_fd()).map_err(|e| {
+        PivotError::Message(format!(
+            "fchdir `{rootfs_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    pivot_root(".", ".").map_err(|e| {
+        PivotError::Message(format!(
+            "pivot_root: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    fchdir(oldroot.as_fd()).map_err(|e| {
+        PivotError::Message(format!(
+            "fchdir `{rootfs_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     mount_change(
         ".",
         MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
     )
-    .map_err(|e| PivotError::Message(format!("make oldroot private: {e}")))?;
+    .map_err(|e| {
+        PivotError::Message(format!(
+            "make oldroot private: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     // C requires the first umount to succeed, then drains leftovers.
-    unmount(".", UnmountFlags::DETACH)
-        .map_err(|e| PivotError::Message(format!("umount2 oldroot: {e}")))?;
+    unmount(".", UnmountFlags::DETACH).map_err(|e| {
+        PivotError::Message(format!(
+            "umount2 oldroot: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     loop {
         match unmount(".", UnmountFlags::DETACH) {
             Ok(()) => {}
             Err(e) if e == libcrun_sys::rustix::io::Errno::INVAL => break,
             Err(e) => {
-                return Err(PivotError::Message(format!("umount2 oldroot: {e}")));
+                return Err(PivotError::Message(format!(
+                    "umount2 oldroot: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
             }
         }
     }
 
-    chdir("/").map_err(|e| PivotError::Message(format!("chdir /: {e}")))?;
+    chdir("/").map_err(|e| {
+        PivotError::Message(format!(
+            "chdir to newroot: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     reopen_dev_null()?;
     Ok(())
 }
@@ -110,7 +177,13 @@ fn move_root(rootfs: &Path) -> Result<(), PivotError> {
     use libcrun_sys::rustix::mount::mount_move;
     use libcrun_sys::rustix::process::{chdir, chroot};
 
-    chdir(rootfs).map_err(|e| PivotError::Message(format!("chdir rootfs: {e}")))?;
+    let rootfs_s = rootfs.display().to_string();
+    chdir(rootfs).map_err(|e| {
+        PivotError::Message(format!(
+            "chdir to `{rootfs_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     umount_or_hide("/sys")?;
     umount_or_hide("/proc")?;
@@ -118,13 +191,27 @@ fn move_root(rootfs: &Path) -> Result<(), PivotError> {
     match mount_move(".", "/") {
         Ok(()) => {}
         Err(_) => {
-            mount_move(rootfs, "/")
-                .map_err(|e| PivotError::Message(format!("mount MS_MOVE to `/`: {e}")))?;
+            mount_move(rootfs, "/").map_err(|e| {
+                PivotError::Message(format!(
+                    "mount MS_MOVE to `/`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
         }
     }
 
-    chroot(".").map_err(|e| PivotError::Message(format!("chroot: {e}")))?;
-    chdir("/").map_err(|e| PivotError::Message(format!("chdir /: {e}")))?;
+    chroot(".").map_err(|e| {
+        PivotError::Message(format!(
+            "chroot to `{rootfs_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    chdir("/").map_err(|e| {
+        PivotError::Message(format!(
+            "chdir to `{rootfs_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     reopen_dev_null()?;
     Ok(())
 }
@@ -161,9 +248,18 @@ pub fn reopen_dev_null() -> Result<(), PivotError> {
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
     )
-    .map_err(|e| PivotError::Message(format!("open `/dev/null`: {e}")))?;
-    let null_stat =
-        fstat(&null).map_err(|e| PivotError::Message(format!("stat `/dev/null`: {e}")))?;
+    .map_err(|e| {
+        PivotError::Message(format!(
+            "open `/dev/null`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let null_stat = fstat(&null).map_err(|e| {
+        PivotError::Message(format!(
+            "stat `/dev/null`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let is_dev_null = FileType::from_raw_mode(null_stat.st_mode) == FileType::CharacterDevice
         && major(null_stat.st_rdev) == 1
         && minor(null_stat.st_rdev) == 3;
@@ -179,17 +275,47 @@ pub fn reopen_dev_null() -> Result<(), PivotError> {
             && minor(st.st_rdev) == 3
     };
 
-    let st0 = fstat(stdin()).map_err(|e| PivotError::Message(format!("stat fd `0`: {e}")))?;
+    let st0 = fstat(stdin()).map_err(|e| {
+        PivotError::Message(format!(
+            "stat fd `0`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     if is_null(&st0) {
-        dup2_stdin(&null).map_err(|e| PivotError::Message(format!("dup2 `0`: {e}")))?;
+        dup2_stdin(&null).map_err(|e| {
+            PivotError::Message(format!(
+                "dup2 `0`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
-    let st1 = fstat(stdout()).map_err(|e| PivotError::Message(format!("stat fd `1`: {e}")))?;
+    let st1 = fstat(stdout()).map_err(|e| {
+        PivotError::Message(format!(
+            "stat fd `1`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     if is_null(&st1) {
-        dup2_stdout(&null).map_err(|e| PivotError::Message(format!("dup2 `1`: {e}")))?;
+        dup2_stdout(&null).map_err(|e| {
+            PivotError::Message(format!(
+                "dup2 `1`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
-    let st2 = fstat(stderr()).map_err(|e| PivotError::Message(format!("stat fd `2`: {e}")))?;
+    let st2 = fstat(stderr()).map_err(|e| {
+        PivotError::Message(format!(
+            "stat fd `2`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     if is_null(&st2) {
-        dup2_stderr(&null).map_err(|e| PivotError::Message(format!("dup2 `2`: {e}")))?;
+        dup2_stderr(&null).map_err(|e| {
+            PivotError::Message(format!(
+                "dup2 `2`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     Ok(())
 }

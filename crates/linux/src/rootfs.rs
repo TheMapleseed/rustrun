@@ -41,6 +41,16 @@ impl std::fmt::Display for RootfsError {
 
 impl std::error::Error for RootfsError {}
 
+/// Whether `err` is the given errno (prefer stored raw errno, else strerror text).
+#[cfg(target_os = "linux")]
+fn mount_err_is(err: &MountError, errno: libcrun_sys::rustix::io::Errno) -> bool {
+    let code = errno.raw_os_error();
+    if let Some(e) = err.raw_os_error() {
+        return e == code;
+    }
+    crun_utils::errno_message_matches(&err.to_string(), code)
+}
+
 impl From<MountError> for RootfsError {
     fn from(value: MountError) -> Self {
         RootfsError::Mount(value)
@@ -77,6 +87,47 @@ pub struct ApplyMountsOpts<'a> {
     pub sys_fs_cgroup_readonly: bool,
     /// Queue RDONLY remounts until after pivot (C `schedule_or_do_remount`).
     pub remounts: Option<&'a RefCell<crate::remount::RemountQueue>>,
+    /// Host uid for `get_default_flags` `/dev/pts` `gid=5` (C `container->host_uid`).
+    pub host_uid: u32,
+    /// After OPEN_TREE_NAMESPACE `setns`, host paths are unreachable — refuse
+    /// path-based mount fallbacks (C `host_root_switched`).
+    pub host_root_switched: bool,
+    /// C `delayed_pidns_fork` — proc was pre-opened for a late pidns fork; a
+    /// failed `move_mount` of proc must not fall back to mount(2).
+    pub delayed_pidns_fork: bool,
+    /// Cached host `/` `O_PATH` fd opened before OPEN_TREE `setns` (C
+    /// `get_old_root_fd` / `private_data->old_root_fd`). `RefCell` so create
+    /// can `close_and_reset` before pivot without ending the opts borrow.
+    pub old_root_fd: Option<&'a RefCell<Option<OwnedFd>>>,
+    /// Cached procfs root (C `get_procfd` / `private_data->procfd`) via
+    /// `fsopen("proc")` or `open(/proc)`.
+    pub proc_fd: Option<&'a OwnedFd>,
+    /// Pre-read `copy-symlink` targets (C `copy_symlink_targets`), indexed by
+    /// mount order. Used when host `/` is gone after OPEN_TREE `setns`.
+    pub copy_symlink_targets: Option<&'a [Option<String>]>,
+    /// Current mount index into `copy_symlink_targets` (set by apply loops).
+    pub mount_index: usize,
+}
+
+/// C `close_and_reset(&old_root_fd)` — drop the host `/` O_PATH before pivot.
+pub fn close_old_root_fd(old_root_fd: Option<&RefCell<Option<OwnedFd>>>) {
+    if let Some(cell) = old_root_fd {
+        drop(cell.borrow_mut().take());
+    }
+}
+
+/// Borrow the cached host `/` fd for one call (C `get_old_root_fd`).
+fn with_old_root_fd<R>(
+    old_root_fd: Option<&RefCell<Option<OwnedFd>>>,
+    f: impl FnOnce(Option<&OwnedFd>) -> R,
+) -> R {
+    match old_root_fd {
+        Some(cell) => {
+            let guard = cell.borrow();
+            f(guard.as_ref())
+        }
+        None => f(None),
+    }
 }
 
 /// Mounts held back by [`apply_mounts_with_opts`] for a later phase.
@@ -96,9 +147,81 @@ fn dest_under_root(rootfs: &Path, destination: &str) -> Result<PathBuf, RootfsEr
     join_under(rootfs, rel).map_err(|e| RootfsError::Message(e.to_string()))
 }
 
+/// Absolute host source path relative to cached old-root fd (C `get_old_root_fd`
+/// + `source + 1`). `None` when `source` is not absolute.
+fn abs_source_under_old_root(source: &str) -> Option<&str> {
+    let path = source.strip_prefix('/')?;
+    Some(if path.is_empty() { "." } else { path })
+}
+
+/// C bind-source `get_file_type` / `get_file_type_at(old_root_fd, ...)`.
+fn get_bind_source_mode(
+    source: &str,
+    old_root_fd: Option<&RefCell<Option<OwnedFd>>>,
+    nofollow: bool,
+) -> Result<u32, RootfsError> {
+    with_old_root_fd(old_root_fd, |old| {
+        use std::os::fd::AsFd;
+
+        if let (Some(old), Some(rel)) = (old, abs_source_under_old_root(source)) {
+            return crun_utils::get_file_type_at(old.as_fd(), nofollow, rel).map_err(|e| {
+                let msg = e
+                    .raw_os_error()
+                    .map(crun_utils::errno_message)
+                    .unwrap_or_else(|| e.to_string());
+                RootfsError::Message(format!("cannot stat `{source}`: {msg}"))
+            });
+        }
+        crun_utils::get_file_type(nofollow, source).map_err(|e| {
+            let msg = e
+                .raw_os_error()
+                .map(crun_utils::errno_message)
+                .unwrap_or_else(|| e.to_string());
+            RootfsError::Message(format!("cannot stat `{source}`: {msg}"))
+        })
+    })
+}
+
+/// C `handle_copy_symlink` readlink half — prefer `old_root_fd` for absolute
+/// sources (host `/` may be gone after OPEN_TREE `setns`).
+fn read_bind_source_link(
+    source: &str,
+    old_root_fd: Option<&RefCell<Option<OwnedFd>>>,
+) -> Result<String, RootfsError> {
+    with_old_root_fd(old_root_fd, |old| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsFd;
+
+            use libcrun_sys::rustix::fs::readlinkat;
+
+            if let (Some(old), Some(rel)) = (old, abs_source_under_old_root(source)) {
+                let c = readlinkat(old.as_fd(), rel, Vec::new()).map_err(|e| {
+                    RootfsError::Message(format!(
+                        "readlink `{source}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
+                return Ok(c.to_string_lossy().into_owned());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = old;
+        fs::read_link(source)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| {
+                RootfsError::Message(format!(
+                    "readlink `{source}`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })
+    })
+}
+
 /// Move an `open_tree` bind onto `target`, optionally without following a
-/// final symlink (`dest-nofollow`). Returns the mountpoint fd for post-move
-/// `apply_propagation_flags` (C keeps `targetfd` after `move_mount`).
+/// final symlink (`dest-nofollow`). Returns a reopened mountpoint fd for
+/// post-move propagation/setattr (C `open_mount_target` after the previous
+/// `targetfd` sits underneath the new mount).
 #[cfg(target_os = "linux")]
 fn move_bind_onto_dest(
     source_fd: &OwnedFd,
@@ -116,7 +239,13 @@ fn move_bind_onto_dest(
     }
     let target_fd = open(target, oflags | OFlags::DIRECTORY, Mode::empty())
         .or_else(|_| open(target, oflags, Mode::empty()))
-        .map_err(|e| RootfsError::Message(format!("open target `{}`: {e}", target.display())))?;
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `{}`: {}",
+                target.display(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     move_mount(
         source_fd.as_fd(),
         "",
@@ -124,8 +253,24 @@ fn move_bind_onto_dest(
         "",
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
     )
-    .map_err(|e| RootfsError::Message(format!("move_mount to `{}`: {e}", target.display())))?;
-    Ok(target_fd)
+    .map_err(|e| {
+        RootfsError::Message(format!(
+            "move_mount to `{}`: {}",
+            target.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    // Drop the shadowed pre-move fd; reopen the path (C `open_mount_target`).
+    drop(target_fd);
+    let reopen = OFlags::PATH | OFlags::CLOEXEC;
+    open(target, reopen | OFlags::DIRECTORY, Mode::empty())
+        .or_else(|_| open(target, reopen, Mode::empty()))
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "reopen target `{}` after move_mount: {e}",
+                target.display()
+            ))
+        })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -137,13 +282,159 @@ fn move_bind_onto_dest(
     Err(RootfsError::Message("move_mount requires Linux".into()))
 }
 
+/// C `process_single_mount` after failed `fs_move_mount_to` of a preopened fd:
+/// hard-fail when host root is gone or delayed-pidns proc; otherwise warn
+/// (unless ENOSYS) and let the caller fall back to mount(2).
+fn preopened_move_mount_outcome(
+    err: &RootfsError,
+    source: &str,
+    dest: &str,
+    fstype: &str,
+    opts: &ApplyMountsOpts<'_>,
+) -> Result<(), RootfsError> {
+    if opts.host_root_switched {
+        return Err(RootfsError::Message(format!(
+            "move_mount `{source}` to `{dest}`"
+        )));
+    }
+    if opts.delayed_pidns_fork && fstype == "proc" {
+        return Err(RootfsError::Message(format!(
+            "the proc mount `{dest}` was not opened in the target PID namespace"
+        )));
+    }
+    let msg = err.to_string();
+    // C: only ENOSYS is silent (kernel lacks the new mount API).
+    let nosys = msg.contains("Function not implemented")
+        || msg.contains("NOSYS")
+        || msg.contains("nosys");
+    if !nosys {
+        eprintln!(
+            "move_mount `{source}` to `{dest}` failed, falling back to mount(2): {msg}"
+        );
+    }
+    Ok(())
+}
+
+/// C end of `process_single_mount`: recursive `r*` attrs via `do_mount_setattr`.
+#[cfg(target_os = "linux")]
+fn apply_recursive_mount_attrs(
+    target: &str,
+    target_fd: Option<&OwnedFd>,
+    options: &crate::mount_flags::ParsedMountOptions,
+) -> Result<(), RootfsError> {
+    use std::os::fd::AsFd;
+
+    if options.rec_clear == 0 && options.rec_set == 0 {
+        return Ok(());
+    }
+    if let Some(fd) = target_fd {
+        return crate::remount::do_mount_setattr(
+            true,
+            target,
+            fd.as_fd(),
+            options.rec_clear,
+            options.rec_set,
+        )
+        .map_err(|e| RootfsError::Message(e.to_string()));
+    }
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+    let fd = open(
+        target,
+        OFlags::RDONLY | OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        RootfsError::Message(format!(
+            "open `/{target}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    crate::remount::do_mount_setattr(true, target, fd.as_fd(), options.rec_clear, options.rec_set)
+        .map_err(|e| RootfsError::Message(e.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_recursive_mount_attrs(
+    _target: &str,
+    _target_fd: Option<&OwnedFd>,
+    _options: &crate::mount_flags::ParsedMountOptions,
+) -> Result<(), RootfsError> {
+    Ok(())
+}
+
+/// C `do_mount_replace_rootfs` (path half): re-enter the current mntns after a
+/// mount replaced rootfs so subsequent opens see the new mount. No cached
+/// `rootfsfd` to refresh (Rust apply is path-based). Prefers `proc_fd`
+/// (C `get_procfd`) for `self/ns/mnt`.
+#[cfg(target_os = "linux")]
+fn do_mount_replace_rootfs(
+    rootfs: &Path,
+    proc_fd: Option<&OwnedFd>,
+) -> Result<(), RootfsError> {
+    use std::os::fd::AsFd;
+
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open, openat};
+
+    let nsfd = if let Some(proc) = proc_fd {
+        openat(
+            proc.as_fd(),
+            "self/ns/mnt",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `/proc/self/ns/mnt`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?
+    } else {
+        open(
+            "/proc/self/ns/mnt",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `/proc/self/ns/mnt`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?
+    };
+    libcrun_sys::setns_flags(nsfd.as_fd(), crate::namespace::clone_flags::NEWNS).map_err(|e| {
+        RootfsError::Message(format!(
+            "setns `CLONE_NEWNS`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    open(rootfs, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).map_err(|e| {
+        RootfsError::Message(format!(
+            "reopen rootfs after mount on /: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn do_mount_replace_rootfs(
+    _rootfs: &Path,
+    _proc_fd: Option<&OwnedFd>,
+) -> Result<(), RootfsError> {
+    Ok(())
+}
+
 /// C `do_mount` order: apply propagation on the mountpoint, then remount flags.
+/// When `replace_rootfs`, also run [`do_mount_replace_rootfs`] (C empty target).
 #[cfg(target_os = "linux")]
 fn after_bind_move(
     target: &Path,
     target_fd: &OwnedFd,
     options: &crate::mount_flags::ParsedMountOptions,
     remounts: Option<&RefCell<crate::remount::RemountQueue>>,
+    replace_rootfs: bool,
+    rootfs: &Path,
+    proc_fd: Option<&OwnedFd>,
 ) -> Result<(), RootfsError> {
     use std::os::fd::AsFd;
 
@@ -166,6 +457,10 @@ fn after_bind_move(
         };
         mount_bind_with_remounts(&target_s, &target_s, &remount, remounts)?;
     }
+    apply_recursive_mount_attrs(&target_s, Some(target_fd), options)?;
+    if replace_rootfs {
+        do_mount_replace_rootfs(rootfs, proc_fd)?;
+    }
     Ok(())
 }
 
@@ -183,8 +478,12 @@ fn check_valid_no_follow_file_system(
 ) -> Result<(), RootfsError> {
     use libcrun_sys::rustix::fs::{PROC_SUPER_MAGIC, fstatfs};
 
-    let sfs =
-        fstatfs(fd).map_err(|e| RootfsError::Message(format!("statfs `{destination}`: {e}")))?;
+    let sfs = fstatfs(fd).map_err(|e| {
+        RootfsError::Message(format!(
+            "statfs `{destination}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let f_type = sfs.f_type as u64;
     if f_type == PROC_SUPER_MAGIC as u64 || f_type == SYSFS_MAGIC || f_type == DEVPTS_SUPER_MAGIC {
         return Err(RootfsError::Message(format!(
@@ -211,7 +510,13 @@ fn prepare_sysfs_or_proc_mount(rootfs: &Path, dest_rel: &str) -> Result<(), Root
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
-        .map_err(|e| RootfsError::Message(format!("open rootfs `{}`: {e}", rootfs.display())))?;
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `{}`: {}",
+                rootfs.display(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
 
         match openat(
             &root_fd,
@@ -226,21 +531,33 @@ fn prepare_sysfs_or_proc_mount(rootfs: &Path, dest_rel: &str) -> Result<(), Root
                         "invalid target `{rel}`: it must be mounted at the root"
                     )));
                 }
-                mkdirat(&root_fd, rel, Mode::from_bits_truncate(0o755))
-                    .map_err(|e| RootfsError::Message(format!("mkdirat `{rel}`: {e}")))?;
+                mkdirat(&root_fd, rel, Mode::from_bits_truncate(0o755)).map_err(|e| {
+                    RootfsError::Message(format!(
+                        "mkdirat `{rel}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
                 openat(
                     &root_fd,
                     rel,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                     Mode::empty(),
                 )
-                .map_err(|e| RootfsError::Message(format!("open `{rel}`: {e}")))
+                .map_err(|e| {
+                    RootfsError::Message(format!(
+                        "open `{rel}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })
                 .map(|_| ())
             }
             Err(e) if e == Errno::NOTDIR => Err(RootfsError::Message(format!(
                 "the target `/{rel}` is invalid"
             ))),
-            Err(e) => Err(RootfsError::Message(format!("open `{rel}`: {e}"))),
+            Err(e) => Err(RootfsError::Message(format!(
+                "open `{rel}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))),
         }
     }
 
@@ -272,14 +589,29 @@ fn ensure_dest(rootfs: &Path, path: &Path, is_file_like: bool) -> Result<(), Roo
     }
     if is_file_like {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| RootfsError::Message(format!("mkdir `{}`: {e}", parent.display())))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                RootfsError::Message(format!(
+                    "create directory `{}`: {}",
+                    parent.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
         }
-        fs::File::create(path)
-            .map_err(|e| RootfsError::Message(format!("create `{}`: {e}", path.display())))?;
+        fs::File::create(path).map_err(|e| {
+            RootfsError::Message(format!(
+                "create file `{}`: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     } else {
-        fs::create_dir_all(path)
-            .map_err(|e| RootfsError::Message(format!("mkdir `{}`: {e}", path.display())))?;
+        fs::create_dir_all(path).map_err(|e| {
+            RootfsError::Message(format!(
+                "create directory `{}`: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     }
     Ok(())
 }
@@ -389,7 +721,11 @@ fn finish_tmpcopyup(
         return Ok(());
     };
     let destfd = open(target, OFlags::CLOEXEC | OFlags::DIRECTORY, Mode::empty()).map_err(|e| {
-        RootfsError::Message(format!("open `{target}` to write for tmpcopyup: {e}"))
+        // C `crun_error_wrap (err, "open `%s` to write for tmpcopyup", target)`.
+        RootfsError::Message(format!(
+            "open `{target}` to write for tmpcopyup: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
     })?;
     crun_utils::copy_recursive_fd_to_fd(srcfd, destfd, target, target)
         .map_err(|e| RootfsError::Message(e.to_string()))
@@ -489,13 +825,17 @@ fn apply_fsopen_mount_flags(
 ) -> Result<(), RootfsError> {
     let want_ro = options.flags & ms::RDONLY != 0;
     let flag_bits = options.flags & !(ms::BIND | ms::REC | ms::RDONLY);
-    if flag_bits != 0 {
+    // C: remount when `remaining_flags || has_mount_flag_options` so clears
+    // like `dev`/`suid`/`exec` drop inherited source bits even if empty.
+    if flag_bits != 0 || options.has_flag_options {
         let remount = crate::mount_flags::ParsedMountOptions {
             flags: flag_bits | ms::REMOUNT,
             data: options.data.clone(),
             propagation: 0,
             extra: options.extra,
-            has_flag_options: options.has_flag_options,
+            rec_clear: options.rec_clear,
+            rec_set: options.rec_set,
+            has_flag_options: true,
         };
 
         // Prefer a filesystem remount (no MS_BIND); fall back to bind remount.
@@ -503,23 +843,29 @@ fn apply_fsopen_mount_flags(
             let _ = crate::mount::mount_remount(target, &remount);
         }
     }
-    if want_ro {
-        defer_or_do_rdonly_remount(target, options.flags, remounts)?;
+    // C: RDONLY, or proc with mount data → `needs_remount` (+ `single_instance`).
+    let need_remount = want_ro || (fstype == "proc" && !options.data.is_empty());
+    if need_remount {
+        defer_or_do_rdonly_remount(target, options.flags, remounts, fstype == "proc")?;
     }
     if options.propagation != 0 {
         let _ = crate::mount::mount_set_propagation(target, options.propagation);
     }
+    apply_recursive_mount_attrs(target, None, options)?;
     Ok(())
 }
 
-/// C `schedule_or_do_remount` for `MS_RDONLY` after a non-bind filesystem mount.
+/// C `schedule_or_do_remount` after a non-bind filesystem mount (RDONLY and/or
+/// proc-with-data). `single_instance` (C proc): remount without `MS_BIND`.
 fn defer_or_do_rdonly_remount(
     target: &str,
     mountflags: u64,
     remounts: Option<&RefCell<crate::remount::RemountQueue>>,
+    single_instance: bool,
 ) -> Result<(), RootfsError> {
-    // C: `MS_REMOUNT | MS_BIND | (mountflags & ~ALL_PROPAGATIONS)`.
-    let remount_flags = (ms::REMOUNT | ms::BIND | mountflags)
+    // C: `MS_REMOUNT | (single_instance ? 0 : MS_BIND) | (mountflags & ~ALL_PROPAGATIONS)`.
+    let bind = if single_instance { 0 } else { ms::BIND };
+    let remount_flags = (ms::REMOUNT | bind | mountflags)
         & !(ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE | ms::REC);
     if let Some(q) = remounts {
         q.borrow_mut()
@@ -697,16 +1043,61 @@ fn try_fsopen_move_under(
     try_fsopen_move(fstype, source, target, context_type, mount_label, data)
 }
 
-/// C premount loop: `fsopen` non-bind mounts while host paths in options
-/// (overlay `lowerdir=` …) are still reachable. Fills holes in `preopened`.
+/// C `setup_mount_namespace` bind hole-fill: detached `get_bind_mount` while the
+/// host tree is reachable (safe before OPEN_TREE `setns`). Soft-fail per mount.
 #[cfg(target_os = "linux")]
-pub fn premount_fill_fds(
-    _rootfs: &Path,
+pub fn premount_bind_fds(
+    rootfs: &Path,
     mounts: &[Mount],
     preopened: &mut [Option<OwnedFd>],
 ) {
     use crate::mount_flags::is_bind_mount;
 
+    for (i, m) in mounts.iter().enumerate() {
+        if i >= preopened.len() || preopened[i].is_some() {
+            continue;
+        }
+        let (is_bind, recursive_bind, nofollow) = is_bind_mount(m.options.as_deref());
+        let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+        let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
+        if !bind {
+            continue;
+        }
+        if opts.extra.contains(ExtraMountFlags::COPY_SYMLINK) {
+            continue;
+        }
+        let source = m.source.as_deref().unwrap_or("");
+        if source.is_empty() || crate::mount::path_under_rootfs(rootfs, source) {
+            continue;
+        }
+        let recursive = recursive_bind || opts.flags & ms::REC != 0;
+        let wants_peer = opts.propagation & (ms::SHARED | ms::SLAVE | ms::UNBINDABLE) != 0;
+        let prop = if wants_peer { 0 } else { ms::PRIVATE };
+        if let Ok(fd) =
+            crate::mount::get_bind_mount(None, source, recursive, false, nofollow, prop)
+        {
+            preopened[i] = Some(fd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn premount_bind_fds(
+    _rootfs: &Path,
+    _mounts: &[Mount],
+    _preopened: &mut [Option<OwnedFd>],
+) {
+}
+
+/// C premount loop: fill remaining holes for overlay (`fsopen`) and binds.
+/// Overlay staging mounts under `rootfs` — call only after `unshare(NEWNS)`.
+#[cfg(target_os = "linux")]
+pub fn premount_fill_fds(
+    rootfs: &Path,
+    mounts: &[Mount],
+    preopened: &mut [Option<OwnedFd>],
+) {
+    premount_bind_fds(rootfs, mounts, preopened);
     for (i, m) in mounts.iter().enumerate() {
         if i >= preopened.len() || preopened[i].is_some() {
             continue;
@@ -733,7 +1124,7 @@ pub fn premount_fill_fds(
             libcrun_sys::fsopen_mount_with_data(fstype, src, None, None, &opts.data)
         {
             preopened[i] = Some(fd);
-        } else if let Some(staged) = stage_overlay_upper_work_on_tmpfs(_rootfs, &opts.data)
+        } else if let Some(staged) = stage_overlay_upper_work_on_tmpfs(rootfs, &opts.data)
             && let Ok(fd) =
                 libcrun_sys::fsopen_mount_with_data(fstype, src, None, None, &staged)
         {
@@ -780,6 +1171,203 @@ pub fn premount_proc_fds(mounts: &[Mount], preopened: &mut [Option<OwnedFd>]) {
 #[cfg(not(target_os = "linux"))]
 pub fn premount_proc_fds(_mounts: &[Mount], _preopened: &mut [Option<OwnedFd>]) {}
 
+/// C `mount_inherits_mountpoint_mode` — tmpfs without an explicit `mode=`.
+pub fn mount_inherits_mountpoint_mode(m: &Mount) -> bool {
+    if m.r#type.as_deref() != Some("tmpfs") {
+        return false;
+    }
+    !m.options
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .any(|o| o.starts_with("mode="))
+}
+
+/// C fchmod of a premounted tmpfs to the destination dir mode (ignore errors).
+#[cfg(target_os = "linux")]
+fn inherit_tmpfs_mountpoint_mode(rootfs: &Path, m: &Mount, mnt_fd: &OwnedFd) {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use libcrun_sys::rustix::fs::{Mode, OFlags, chmod, fstat, open};
+
+    let dest = m.destination.as_deref().unwrap_or("/");
+    let rel = crun_utils::consume_slashes(dest);
+    let Ok(root_fd) = open(
+        rootfs,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let root_s = rootfs.to_string_lossy();
+    let Ok(dest_fd) = crun_utils::safe_openat(
+        root_fd.as_fd(),
+        Some(root_s.as_ref()),
+        rel,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let Ok(st) = fstat(&dest_fd) else {
+        return;
+    };
+    let mode = Mode::from_bits_truncate(st.st_mode & 0o7777);
+    // C `fchmodat(procfd, self/fd/N, st_mode & 07777)` via `get_procfd`.
+    if let Ok(proc) = libcrun_sys::open_proc() {
+        use libcrun_sys::rustix::fs::{AtFlags, chmodat};
+        let rel = format!("self/fd/{}", mnt_fd.as_raw_fd());
+        let _ = chmodat(&proc, rel.as_str(), mode, AtFlags::empty());
+    } else {
+        let proc_path = format!("/proc/self/fd/{}", mnt_fd.as_raw_fd());
+        let _ = chmod(proc_path.as_str(), mode);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn inherit_tmpfs_mountpoint_mode(_rootfs: &Path, _m: &Mount, _mnt_fd: &OwnedFd) {}
+
+/// C `setup_mount_namespace` non-bind hole-fill: `open_mount_of_type` + optional
+/// tmpfs mode inheritance. Soft-fail per mount (safe before OPEN_TREE `setns`).
+/// Skip overlay staging here — that must stay after `unshare(NEWNS)`.
+#[cfg(target_os = "linux")]
+pub fn premount_fs_fds(
+    rootfs: &Path,
+    mounts: &[Mount],
+    preopened: &mut [Option<OwnedFd>],
+    mount_label: Option<&str>,
+    context_type: Option<&str>,
+) {
+    use crate::lsm::{MountLabelHow, get_mount_label_how, is_selinux_enabled};
+    use crate::mount_flags::is_bind_mount;
+
+    for (i, m) in mounts.iter().enumerate() {
+        if i >= preopened.len() || preopened[i].is_some() {
+            continue;
+        }
+        let (is_bind, _, _) = is_bind_mount(m.options.as_deref());
+        let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+        let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
+        if bind {
+            continue;
+        }
+        // Keep cgroup holes empty so `defer_cgroup` still waits for
+        // `enter_cgroup_ns` (a preopened fd would force early apply).
+        if is_cgroup_mount(m) {
+            continue;
+        }
+        let mut fstype = m.r#type.as_deref().unwrap_or("").to_string();
+        if fstype.is_empty() {
+            continue;
+        }
+        // Overlay lower/upper paths need post-unshare staging — soft-skip.
+        if fstype == "overlay" {
+            continue;
+        }
+        if fstype == "cgroup" && Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            fstype = "cgroup2".into();
+        }
+        let source = m.source.as_deref().unwrap_or("");
+        let src = if source.is_empty() {
+            None
+        } else {
+            Some(source)
+        };
+        let label = mount_label.filter(|s| !s.is_empty());
+        let (ctx_key, ctx_val) = if label.is_some()
+            && is_selinux_enabled()
+            && get_mount_label_how(&fstype) == MountLabelHow::Mount
+        {
+            (Some(context_type.unwrap_or("context")), label)
+        } else {
+            (None, None)
+        };
+        let fd = match libcrun_sys::fsopen_mount_with_data(
+            &fstype,
+            src,
+            ctx_key,
+            ctx_val,
+            &opts.data,
+        ) {
+            Ok(fd) => fd,
+            Err(_) if ctx_key.is_some() => {
+                match libcrun_sys::fsopen_mount_with_data(&fstype, src, None, None, &opts.data) {
+                    Ok(fd) => fd,
+                    Err(_) => continue,
+                }
+            }
+            Err(_) => continue,
+        };
+        if mount_inherits_mountpoint_mode(m) {
+            inherit_tmpfs_mountpoint_mode(rootfs, m, &fd);
+        }
+        preopened[i] = Some(fd);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn premount_fs_fds(
+    _rootfs: &Path,
+    _mounts: &[Mount],
+    _preopened: &mut [Option<OwnedFd>],
+    _mount_label: Option<&str>,
+    _context_type: Option<&str>,
+) {
+}
+
+/// C `init_container` before NEWUSER: `fsopen` proc (join pidns, not delayed)
+/// and mqueue (join ipcns) while the joined namespace is still reachable, so
+/// mounts survive the userns credential switch (`linux.c` ~6840–6865).
+///
+/// Errors are ignored per-mount (same as C); missing fds fail later at apply.
+#[cfg(target_os = "linux")]
+pub fn premount_join_ns_fds(
+    mounts: &[Mount],
+    join_pidns: bool,
+    join_ipcns: bool,
+    delayed_pidns_fork: bool,
+) -> Vec<(usize, OwnedFd)> {
+    let mut out = Vec::new();
+    if !join_pidns && !join_ipcns {
+        return out;
+    }
+    for (i, m) in mounts.iter().enumerate() {
+        let Some(ty) = m.r#type.as_deref() else {
+            continue;
+        };
+        let want = if join_pidns && !delayed_pidns_fork && ty == "proc" {
+            true
+        } else if join_ipcns && ty == "mqueue" {
+            true
+        } else {
+            false
+        };
+        if !want {
+            continue;
+        }
+        let source = m.source.as_deref().unwrap_or("");
+        let src = if source.is_empty() {
+            None
+        } else {
+            Some(source)
+        };
+        if let Ok(fd) = libcrun_sys::fsopen_mount(ty, src, None, None) {
+            out.push((i, fd));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn premount_join_ns_fds(
+    _mounts: &[Mount],
+    _join_pidns: bool,
+    _join_ipcns: bool,
+    _delayed_pidns_fork: bool,
+) -> Vec<(usize, OwnedFd)> {
+    Vec::new()
+}
+
 /// Result of [`open_proc_mounts_in_pidns`] (C return 1 vs 0 + filled `mount_fds`).
 #[derive(Debug, Default)]
 pub struct OpenProcMountsInPidns {
@@ -823,8 +1411,16 @@ fn open_proc_mount_of_type(
             None,
             &opts.data,
         )
-        .map_err(|e| RootfsError::Message(format!("fsopen proc: {e}"))),
-        Err(e) => Err(RootfsError::Message(format!("fsopen proc: {e}"))),
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "fsopen `proc`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        }),
+        Err(e) => Err(RootfsError::Message(format!(
+            "fsopen `proc`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))),
     }
 }
 
@@ -864,9 +1460,19 @@ pub fn open_proc_mounts_in_pidns(
     }
 
     let root_fd = open("/", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|e| RootfsError::Message(format!("open `/`: {e}")))?;
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `/`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     let cwd_fd = open(".", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|e| RootfsError::Message(format!("open `.`: {e}")))?;
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `.`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
 
     let (parent_sock, child_sock) = socketpair(
         AddressFamily::UNIX,
@@ -874,7 +1480,12 @@ pub fn open_proc_mounts_in_pidns(
         SocketFlags::CLOEXEC,
         None,
     )
-    .map_err(|e| RootfsError::Message(format!("socketpair: {e}")))?;
+    .map_err(|e| {
+        RootfsError::Message(format!(
+            "socketpair: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     // C: chroot failure → return 0 (create process now), not a hard error.
     if chroot(rootfs).is_err() {
@@ -922,7 +1533,10 @@ pub fn open_proc_mounts_in_pidns(
         }
         Err(e) => {
             let _ = restore();
-            return Err(RootfsError::Message(format!("fork: {e}")));
+            return Err(RootfsError::Message(format!(
+                "fork: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            )));
         }
     };
 
@@ -974,7 +1588,12 @@ fn mount_cgroup_systemd_v1(
     };
     mount_fs("tmpfs", target, "tmpfs", &tmp)?;
     let sub = Path::new(target).join("systemd");
-    fs::create_dir_all(&sub).map_err(|e| RootfsError::Message(format!("mkdir systemd: {e}")))?;
+    fs::create_dir_all(&sub).map_err(|e| {
+        RootfsError::Message(format!(
+            "mkdirat `systemd`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let cg = crate::mount_flags::ParsedMountOptions {
         flags: options.flags & !ms::BIND,
         data: vec!["none,name=systemd,xattr".into()],
@@ -1046,10 +1665,19 @@ fn mount_oci_cgroup_v1(
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
     )
-    .map_err(|e| RootfsError::Message(format!("open `{target}`: {e}")))?;
+    .map_err(|e| {
+        RootfsError::Message(format!(
+            "open `{target}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
-    let content = fs::read_to_string("/proc/self/cgroup")
-        .map_err(|e| RootfsError::Message(format!("read `/proc/self/cgroup`: {e}")))?;
+    let content = fs::read_to_string("/proc/self/cgroup").map_err(|e| {
+        RootfsError::Message(format!(
+            "read from file `self/cgroup`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     if content.is_empty() {
         return Err(RootfsError::Message(
             "invalid content from `/proc/self/cgroup`".into(),
@@ -1084,16 +1712,25 @@ fn mount_oci_cgroup_v1(
             continue;
         }
         let source_path = format!("{source_subsystem}{subpath}");
-        mkdirat(&target_fd, subsystem, Mode::from_bits_truncate(0o755))
-            .map_err(|e| RootfsError::Message(format!("mkdirat `{target}/{subsystem}`: {e}")))?;
+        let subsystem_path = format!("{target}/{subsystem}");
+        mkdirat(&target_fd, subsystem, Mode::from_bits_truncate(0o755)).map_err(|e| {
+            RootfsError::Message(format!(
+                "mkdirat `{subsystem_path}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         let subsystem_fd = openat(
             &target_fd,
             subsystem,
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
-        .map_err(|e| RootfsError::Message(format!("open `{target}/{subsystem}`: {e}")))?;
-        let subsystem_path = format!("{target}/{subsystem}");
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `{subsystem_path}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         let mounted = if opts.has_cgroup_ns {
             let cg = crate::mount_flags::ParsedMountOptions {
                 flags: options.flags & !ms::BIND,
@@ -1103,12 +1740,9 @@ fn mount_oci_cgroup_v1(
             match mount_fs(&source_path, &subsystem_path, "cgroup", &cg) {
                 Ok(()) => true,
                 Err(e) => {
-                    let s = e.to_string();
-                    if s.contains("os error 2")
-                        || s.contains("No such file")
-                        || s.contains("os error 19")
-                        || s.contains("No such device")
-                    {
+                    // C soft-skip ENOENT / ENODEV for missing v1 controllers.
+                    use libcrun_sys::rustix::io::Errno;
+                    if mount_err_is(&e, Errno::NOENT) || mount_err_is(&e, Errno::NODEV) {
                         false
                     } else {
                         return Err(e.into());
@@ -1127,8 +1761,8 @@ fn mount_oci_cgroup_v1(
                     match mount_bind(&source_subsystem, &subsystem_path, &bind) {
                         Ok(()) => true,
                         Err(e) => {
-                            let s = e.to_string();
-                            if s.contains("os error 2") || s.contains("No such file") {
+                            use libcrun_sys::rustix::io::Errno;
+                            if mount_err_is(&e, Errno::NOENT) {
                                 false
                             } else {
                                 return Err(e.into());
@@ -1181,16 +1815,11 @@ fn mount_oci_cgroup_from(
     match mount_fs("cgroup2", target, "cgroup2", &cg2) {
         Ok(()) => return Ok(()),
         Err(e) => {
-            let err_s = e.to_string();
-            let busy =
-                err_s.contains("busy") || err_s.contains("Busy") || err_s.contains("os error 16");
-            let perm = err_s.contains("Permission")
-                || err_s.contains("permission")
-                || err_s.contains("os error 1")
-                || err_s.contains("os error 13");
-            let inval = err_s.contains("Invalid")
-                || err_s.contains("invalid")
-                || err_s.contains("os error 22");
+            // Match C strerror (not Rust `(os error N)`).
+            use libcrun_sys::rustix::io::Errno;
+            let busy = mount_err_is(&e, Errno::BUSY);
+            let perm = mount_err_is(&e, Errno::PERM) || mount_err_is(&e, Errno::ACCESS);
+            let inval = mount_err_is(&e, Errno::INVAL);
             // C: EPERM/EBUSY fall back. Some hosts (rbind of /sys covering
             // /sys/fs/cgroup as sysfs) return EINVAL instead of EBUSY — treat
             // that like busy when there are no cgroup data options (invalid
@@ -1219,12 +1848,8 @@ fn mount_oci_cgroup_from(
                     match mount_fs("cgroup2", target, "cgroup2", &cg2) {
                         Ok(()) => return Ok(()),
                         Err(e2) => {
-                            let s2 = e2.to_string();
                             // Invalid options must still fail after underlay.
-                            if s2.contains("Invalid")
-                                || s2.contains("invalid")
-                                || s2.contains("os error 22")
-                            {
+                            if mount_err_is(&e2, Errno::INVAL) {
                                 let _ = unmount(target, UnmountFlags::DETACH);
                                 return Err(e2.into());
                             }
@@ -1353,7 +1978,19 @@ pub fn apply_mount_with_opts(
 ) -> Result<(), RootfsError> {
     let dest_s = m.destination.as_deref().unwrap_or("/");
     let target = dest_under_root(rootfs, dest_s)?;
-    let mut options = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+    // C empty mount target → replace rootfs (`do_mount_replace_rootfs`).
+    let replace_rootfs = dest_s.trim_matches('/').is_empty();
+    // C `process_single_mount`: defaults only when `options == NULL`.
+    let mut options = if m.options.is_none() {
+        let (flags, data) = crate::mount_flags::get_default_flags(dest_s, opts.host_uid);
+        ParsedMountOptions {
+            flags,
+            data,
+            ..Default::default()
+        }
+    } else {
+        parse_mount_options(m.options.as_deref().unwrap_or(&[]))
+    };
     let fstype = m.r#type.as_deref().unwrap_or("");
     let source = m.source.as_deref().unwrap_or("");
 
@@ -1373,25 +2010,31 @@ pub fn apply_mount_with_opts(
     }
     // C handles `copy-symlink` of a real symlink before destination creation.
     // Creating a regular file via `ensure_dest` first makes `symlinkat` hit
-    // EEXIST and `readlink` then fails with EINVAL.
+    // EEXIST and `readlink` then fails with EINVAL. Prefer the host-cached
+    // target (C `copy_symlink_targets`) once `host_root_switched`.
     if bind && copy_symlink && !source.is_empty() {
-        let mode = crun_utils::get_file_type(true, source)
-            .map_err(|e| RootfsError::Message(format!("cannot stat `{source}`: {e}")))?;
-        if libcrun_sys::rustix::fs::FileType::from_raw_mode(mode)
-            == libcrun_sys::rustix::fs::FileType::Symlink
-        {
-            let link = fs::read_link(source).map_err(|e| {
-                RootfsError::Message(format!("copy-symlink readlink `{source}`: {e}"))
+        let cached = opts
+            .copy_symlink_targets
+            .and_then(|t| t.get(opts.mount_index))
+            .and_then(|o| o.as_deref());
+        let is_symlink = if cached.is_some() {
+            true
+        } else {
+            let mode = get_bind_source_mode(source, opts.old_root_fd, true)?;
+            libcrun_sys::rustix::fs::FileType::from_raw_mode(mode)
+                == libcrun_sys::rustix::fs::FileType::Symlink
+        };
+        if is_symlink {
+            let owned;
+            let link_s = if let Some(c) = cached {
+                c
+            } else {
+                owned = read_bind_source_link(source, opts.old_root_fd)?;
+                owned.as_str()
+            };
+            crun_utils::safe_create_symlink_under(rootfs, link_s, dest_s).map_err(|e| {
+                RootfsError::Message(format!("copy-symlink `{source}` → `{dest_s}`: {e}"))
             })?;
-            let link_s = link.to_string_lossy();
-            crun_utils::safe_create_symlink_under(rootfs, link_s.as_ref(), dest_s).map_err(
-                |e| {
-                    RootfsError::Message(format!(
-                        "copy-symlink `{}` → `{}`: {e}",
-                        source, dest_s
-                    ))
-                },
-            )?;
             return Ok(());
         }
     }
@@ -1408,8 +2051,11 @@ pub fn apply_mount_with_opts(
                 Err(_) => false,
             }
         } else if !source.is_empty() {
-            match fs::symlink_metadata(source) {
-                Ok(meta) => !meta.is_dir(),
+            match get_bind_source_mode(source, opts.old_root_fd, true) {
+                Ok(mode) => {
+                    libcrun_sys::rustix::fs::FileType::from_raw_mode(mode)
+                        != libcrun_sys::rustix::fs::FileType::Directory
+                }
                 Err(_) => false,
             }
         } else {
@@ -1467,44 +2113,52 @@ pub fn apply_mount_with_opts(
         }
     }
 
-    if bind {
-        // C `get_bind_mount_locked_flags`: in a userns, keep source lock flags
-        // that options did not clear (kernel forbids dropping them).
-        if options.has_flag_options && in_user_namespace() {
-            let locked = crate::mount_flags::get_bind_mount_locked_flags(
-                source,
-                preopened_source,
-                m.options.as_deref().unwrap_or(&[]),
-            );
-            options.flags |= locked;
+    // C `maybe_get_idmapped_mount` applies to bind and non-bind mounts.
+    let want_idmap = idmap.is_some() || has_mount_maps;
+    if want_idmap {
+        let maps = IdmapMountMaps {
+            mount_uid: m.uid_mappings.as_deref(),
+            mount_gid: m.gid_mappings.as_deref(),
+            container_uid: container_uid_maps,
+            container_gid: container_gid_maps,
+            option_rest: idmap.as_ref().and_then(|id| id.rest.as_deref()),
+        };
+        let setattr_rec = idmap.as_ref().map(|id| id.recursive).unwrap_or(false);
+        let target_s = target.to_string_lossy();
+
+        // Prefer parent-prepared idmap fd (create prepare / runtime).
+        if let Some(fd) = preopened_source {
+            let target_fd = move_bind_onto_dest(fd, &target, dest_nofollow)?;
+            #[cfg(target_os = "linux")]
+            if bind {
+                after_bind_move(
+                    &target,
+                    &target_fd,
+                    &options,
+                    opts.remounts,
+                    replace_rootfs,
+                    rootfs,
+                    opts.proc_fd,
+                )?;
+            } else {
+                let src = if source.is_empty() { fstype } else { source };
+                apply_fsopen_mount_flags(&target_s, src, fstype, &options, opts.remounts)?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (target_fd, &options);
+            return Ok(());
         }
-        if source.is_empty() {
-            return Err(RootfsError::Message(format!(
-                "bind mount `{dest_s}` missing source"
-            )));
-        }
-        if idmap.is_some() || has_mount_maps {
-            // Prefer parent-prepared idmap fd (C `maybe_get_idmapped_mount`).
-            if let Some(fd) = preopened_source {
-                let target_fd = move_bind_onto_dest(fd, &target, dest_nofollow)?;
-                #[cfg(target_os = "linux")]
-                after_bind_move(&target, &target_fd, &options, opts.remounts)?;
-                #[cfg(not(target_os = "linux"))]
-                let _ = (target_fd, &options);
-                return Ok(());
+
+        if bind {
+            if source.is_empty() {
+                return Err(RootfsError::Message(format!(
+                    "bind mount `{dest_s}` missing source"
+                )));
             }
             let open_rec = recursive_bind || options.flags & ms::REC != 0;
-            let setattr_rec = idmap.as_ref().map(|id| id.recursive).unwrap_or(false);
-            let maps = IdmapMountMaps {
-                mount_uid: m.uid_mappings.as_deref(),
-                mount_gid: m.gid_mappings.as_deref(),
-                container_uid: container_uid_maps,
-                container_gid: container_gid_maps,
-                option_rest: idmap.as_ref().and_then(|id| id.rest.as_deref()),
-            };
             crate::idmap::apply_idmapped_bind(
                 source,
-                &target.to_string_lossy(),
+                &target_s,
                 open_rec,
                 setattr_rec,
                 src_nofollow,
@@ -1516,18 +2170,170 @@ pub fn apply_mount_with_opts(
                     flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
                     ..options.clone()
                 };
-                let target_s = target.to_string_lossy();
                 let _ = mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts);
             }
+            apply_recursive_mount_attrs(&target_s, None, &options)?;
             return Ok(());
         }
-        if let Some(fd) = preopened_source {
-            let target_fd = move_bind_onto_dest(fd, &target, dest_nofollow)?;
-            #[cfg(target_os = "linux")]
-            after_bind_move(&target, &target_fd, &options, opts.remounts)?;
-            #[cfg(not(target_os = "linux"))]
-            let _ = (target_fd, &options);
+
+        // Non-bind: open_mount_type + MOUNT_ATTR_IDMAP (fail closed, not classic mount).
+        if fstype.is_empty() {
+            return Err(RootfsError::Message(format!(
+                "idmapped mount `{dest_s}` missing type"
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let fd = crate::idmap::prepare_idmapped_fs_mount_fd(
+                fstype,
+                setattr_rec,
+                &maps,
+                None,
+            )
+            .map_err(|e| RootfsError::Message(e.to_string()))?;
+            let target_fd = move_bind_onto_dest(&fd, &target, dest_nofollow)?;
+            let src = if source.is_empty() { fstype } else { source };
+            apply_fsopen_mount_flags(&target_s, src, fstype, &options, opts.remounts)?;
+            let _ = target_fd;
             return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (setattr_rec, &maps);
+            return Err(RootfsError::Message(
+                "idmapped mounts require Linux".into(),
+            ));
+        }
+    }
+
+    if bind {
+        if source.is_empty() {
+            return Err(RootfsError::Message(format!(
+                "bind mount `{dest_s}` missing source"
+            )));
+        }
+        // C: `S_ISLNK` + `DEST_NOFOLLOW` without a parent-prepared fd →
+        // `get_bind_mount(..., recursive=true, rdonly=true)` via `old_root_fd`
+        // for absolute sources (host `/` may be gone after OPEN_TREE `setns`).
+        let symlink_dest_nofollow_fd: Option<OwnedFd> = if preopened_source.is_none()
+            && dest_nofollow
+        {
+            match get_bind_source_mode(source, opts.old_root_fd, true) {
+                Ok(mode)
+                    if libcrun_sys::rustix::fs::FileType::from_raw_mode(mode)
+                        == libcrun_sys::rustix::fs::FileType::Symlink =>
+                {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::fd::AsFd;
+                        let tree = with_old_root_fd(opts.old_root_fd, |old| {
+                            if let (Some(old), Some(rel)) =
+                                (old, abs_source_under_old_root(source))
+                            {
+                                crate::mount::get_bind_mount(
+                                    Some(old.as_fd()),
+                                    rel,
+                                    true,
+                                    true,
+                                    src_nofollow,
+                                    ms::PRIVATE,
+                                )
+                                .map_err(|e| {
+                                    RootfsError::Message(format!(
+                                        "open mount source `{source}`: {e}"
+                                    ))
+                                })
+                            } else if opts.host_root_switched {
+                                Err(RootfsError::Message(format!(
+                                    "move_mount `{source}` to `{dest_s}`"
+                                )))
+                            } else {
+                                crate::mount::get_bind_mount(
+                                    None,
+                                    source,
+                                    true,
+                                    true,
+                                    src_nofollow,
+                                    ms::PRIVATE,
+                                )
+                                .map_err(|e| {
+                                    RootfsError::Message(format!(
+                                        "open mount source `{source}`: {e}"
+                                    ))
+                                })
+                            }
+                        })?;
+                        Some(tree)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let preopened_or_symlink = preopened_source.or(symlink_dest_nofollow_fd.as_ref());
+        // C `get_bind_mount_locked_flags`: in a userns, keep source lock flags
+        // that options did not clear (kernel forbids dropping them). Prefer
+        // absolute sources via cached `old_root_fd` when host `/` is gone.
+        if options.has_flag_options && in_user_namespace() {
+            let opts_slice = m.options.as_deref().unwrap_or(&[]);
+            let locked = if preopened_or_symlink.is_some() {
+                crate::mount_flags::get_bind_mount_locked_flags(
+                    source,
+                    preopened_or_symlink,
+                    opts_slice,
+                )
+            } else {
+                with_old_root_fd(opts.old_root_fd, |old| {
+                    if let (Some(old), Some(rel)) = (old, abs_source_under_old_root(source)) {
+                        #[cfg(target_os = "linux")]
+                        {
+                            use std::os::fd::AsRawFd;
+                            let via = format!("/proc/self/fd/{}/{}", old.as_raw_fd(), rel);
+                            crate::mount_flags::get_bind_mount_locked_flags(
+                                &via, None, opts_slice,
+                            )
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = (old, rel);
+                            crate::mount_flags::get_bind_mount_locked_flags(
+                                source, None, opts_slice,
+                            )
+                        }
+                    } else {
+                        crate::mount_flags::get_bind_mount_locked_flags(source, None, opts_slice)
+                    }
+                })
+            };
+            options.flags |= locked;
+        }
+        if let Some(fd) = preopened_or_symlink {
+            match move_bind_onto_dest(fd, &target, dest_nofollow) {
+                Ok(target_fd) => {
+                    #[cfg(target_os = "linux")]
+                    after_bind_move(
+                        &target,
+                        &target_fd,
+                        &options,
+                        opts.remounts,
+                        replace_rootfs,
+                        rootfs,
+                        opts.proc_fd,
+                    )?;
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (target_fd, &options);
+                    return Ok(());
+                }
+                Err(e) => {
+                    // C: failed move of preopened bind → warn + mount(2) fallback.
+                    preopened_move_mount_outcome(&e, source, dest_s, "bind", opts)?;
+                }
+            }
         }
         // C `get_path_in_rootfs`: bind sources inside the container rootfs must
         // be opened relative to the rootfs dirfd (sees prior mounts). Compare
@@ -1550,7 +2356,11 @@ pub fn apply_mount_with_opts(
                     Mode::empty(),
                 )
                 .map_err(|e| {
-                    RootfsError::Message(format!("open rootfs `{}`: {e}", rootfs.display()))
+                    RootfsError::Message(format!(
+                        "open `{}`: {}",
+                        rootfs.display(),
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
                 })?;
                 let tree = crate::mount::get_bind_mount(
                     Some(root_fd.as_fd()),
@@ -1560,9 +2370,20 @@ pub fn apply_mount_with_opts(
                     src_nofollow,
                     prop,
                 )
-                .map_err(|e| RootfsError::Message(format!("open mount source `{source}`: {e}")))?;
+                .map_err(|e| {
+                    // C `crun_error_wrap (err, "open mount source `%s`", source)`.
+                    RootfsError::Message(format!("open mount source `{source}`: {e}"))
+                })?;
                 let target_fd = move_bind_onto_dest(&tree, &target, dest_nofollow)?;
-                after_bind_move(&target, &target_fd, &options, opts.remounts)?;
+                after_bind_move(
+                    &target,
+                    &target_fd,
+                    &options,
+                    opts.remounts,
+                    replace_rootfs,
+                    rootfs,
+                    opts.proc_fd,
+                )?;
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1586,22 +2407,99 @@ pub fn apply_mount_with_opts(
             != 0;
         if dest_nofollow || src_nofollow || wants_peer {
             let open_prop = if wants_peer { 0 } else { ms::PRIVATE };
-            let tree = crate::mount::get_bind_mount(
-                None,
-                source,
-                recursive,
-                false,
-                src_nofollow,
-                open_prop,
-            )?;
+            // C: absolute sources via `old_root_fd` after host root is gone.
+            #[cfg(target_os = "linux")]
+            let tree = {
+                use std::os::fd::AsFd;
+                with_old_root_fd(opts.old_root_fd, |old| {
+                    if let (Some(old), Some(rel)) = (old, abs_source_under_old_root(source)) {
+                        crate::mount::get_bind_mount(
+                            Some(old.as_fd()),
+                            rel,
+                            recursive,
+                            false,
+                            src_nofollow,
+                            open_prop,
+                        )
+                    } else if opts.host_root_switched {
+                        Err(crate::mount::MountError::Message(format!(
+                            "move_mount `{source}` to `{dest_s}`"
+                        )))
+                    } else {
+                        crate::mount::get_bind_mount(
+                            None,
+                            source,
+                            recursive,
+                            false,
+                            src_nofollow,
+                            open_prop,
+                        )
+                    }
+                })?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let tree = {
+                let _ = open_prop;
+                if opts.host_root_switched {
+                    return Err(RootfsError::Message(format!(
+                        "move_mount `{source}` to `{dest_s}`"
+                    )));
+                }
+                crate::mount::get_bind_mount(
+                    None,
+                    source,
+                    recursive,
+                    false,
+                    src_nofollow,
+                    ms::PRIVATE,
+                )?
+            };
             let target_fd = move_bind_onto_dest(&tree, &target, dest_nofollow)?;
             #[cfg(target_os = "linux")]
-            after_bind_move(&target, &target_fd, &options, opts.remounts)?;
+            after_bind_move(
+                &target,
+                &target_fd,
+                &options,
+                opts.remounts,
+                replace_rootfs,
+                rootfs,
+                opts.proc_fd,
+            )?;
             #[cfg(not(target_os = "linux"))]
             let _ = target_fd;
             return Ok(());
         }
-        mount_bind_with_remounts(source, &target.to_string_lossy(), &options, opts.remounts)?;
+        let target_s = target.to_string_lossy();
+        // C classic mount(2) fallback: absolute via `/proc/self/fd/<old_root>/…`.
+        #[cfg(target_os = "linux")]
+        {
+            let via_old = with_old_root_fd(opts.old_root_fd, |old| {
+                if let (Some(old), Some(rel)) = (old, abs_source_under_old_root(source)) {
+                    use std::os::fd::AsRawFd;
+                    Some(format!("/proc/self/fd/{}/{}", old.as_raw_fd(), rel))
+                } else {
+                    None
+                }
+            });
+            if let Some(via) = via_old {
+                mount_bind_with_remounts(&via, &target_s, &options, opts.remounts)?;
+                apply_recursive_mount_attrs(&target_s, None, &options)?;
+                if replace_rootfs {
+                    do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
+                }
+                return Ok(());
+            }
+        }
+        if opts.host_root_switched {
+            return Err(RootfsError::Message(format!(
+                "move_mount `{source}` to `{dest_s}`"
+            )));
+        }
+        mount_bind_with_remounts(source, &target_s, &options, opts.remounts)?;
+        apply_recursive_mount_attrs(&target_s, None, &options)?;
+        if replace_rootfs {
+            do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
+        }
         return Ok(());
     }
 
@@ -1630,20 +2528,32 @@ pub fn apply_mount_with_opts(
 
     // C: parent/child premount fds for non-bind mounts (overlay, …) are
     // attached with move_mount — do this before the classic mount(2) path.
+    // On failure: C warns (unless ENOSYS) and falls back unless host_root_switched
+    // or delayed-pidns proc.
     if !bind
         && let Some(fd) = preopened_source
     {
-        let target_fd = move_bind_onto_dest(fd, &target, dest_nofollow)?;
-        #[cfg(target_os = "linux")]
-        {
-            let target_s = target.to_string_lossy();
-            let src = if source.is_empty() { fstype } else { source };
-            apply_fsopen_mount_flags(&target_s, src, fstype, &options, opts.remounts)?;
-            let _ = target_fd;
+        match move_bind_onto_dest(fd, &target, dest_nofollow) {
+            Ok(target_fd) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let target_s = target.to_string_lossy();
+                    let src = if source.is_empty() { fstype } else { source };
+                    apply_fsopen_mount_flags(&target_s, src, fstype, &options, opts.remounts)?;
+                    let _ = target_fd;
+                    if replace_rootfs {
+                        do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (target_fd, replace_rootfs);
+                return Ok(());
+            }
+            Err(e) => {
+                let src = if source.is_empty() { fstype } else { source };
+                preopened_move_mount_outcome(&e, src, dest_s, fstype, opts)?;
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = target_fd;
-        return Ok(());
     }
 
     match fstype {
@@ -1698,68 +2608,122 @@ pub fn apply_mount_with_opts(
                     crate::lsm::apply_selinux_xattr(&target_s, opts.mount_label);
                 }
                 finish_tmpcopyup(copy_from, rootfs, &target_s)?;
+                if replace_rootfs {
+                    do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
+                }
                 return Ok(());
             }
             match mount_fs(src, &target_s, fstype, &mount_opts) {
                 Ok(()) => {
-                    if want_ro {
-                        defer_or_do_rdonly_remount(&target_s, options.flags, opts.remounts)?;
+                    // C: RDONLY, or proc with mount data → remount.
+                    let need_remount =
+                        want_ro || (fstype == "proc" && !options.data.is_empty());
+                    if need_remount {
+                        defer_or_do_rdonly_remount(
+                            &target_s,
+                            options.flags,
+                            opts.remounts,
+                            fstype == "proc",
+                        )?;
                     }
+                    apply_recursive_mount_attrs(&target_s, None, &options)?;
                 }
                 Err(e) if fstype == "sysfs" => {
-                    // C `sysfs_userns_fallback`: inside a userns, mounting
-                    // sysfs often EPERM — `open_tree` the host `/sys` and
-                    // `move_mount` it (optionally RDONLY via mount_setattr).
+                    // C `sysfs_userns_fallback`: only when RDONLY + in a userns;
+                    // bind-mount host `/sys` (optionally via old-root fd).
                     let rdonly = options.flags & ms::RDONLY != 0;
                     #[cfg(target_os = "linux")]
                     {
                         use std::os::fd::AsFd;
+                        if !(rdonly && in_user_namespace()) {
+                            return Err(e.into());
+                        }
                         let orig = e.to_string();
-                        let mut ok = false;
-                        let old_root = crate::mount::get_old_root_fd().ok();
-                        if let Some(ref old_root) = old_root
-                            && let Ok(fd) = crate::mount::get_bind_mount(
-                                Some(old_root.as_fd()),
+                        let mut sysfd: Option<OwnedFd> = None;
+                        // Prefer create-time cached host `/` (before OPEN_TREE
+                        // setns); else lazy open (classic path still has host `/`).
+                        let lazy_old_root = if opts.old_root_fd.is_none() {
+                            crate::mount::get_old_root_fd().ok()
+                        } else {
+                            None
+                        };
+                        let opened = with_old_root_fd(opts.old_root_fd, |cached| {
+                            let old = cached.or(lazy_old_root.as_ref())?;
+                            let fd = crate::mount::get_bind_mount(
+                                Some(old.as_fd()),
                                 "sys",
                                 true,
-                                rdonly,
+                                true,
                                 false,
                                 ms::PRIVATE,
                             )
-                            && move_bind_onto_dest(&fd, &target, false).is_ok()
-                        {
-                            ok = true;
+                            .ok()?;
+                            move_bind_onto_dest(&fd, &target, false).ok()
+                        });
+                        if let Some(reopened) = opened {
+                            sysfd = Some(reopened);
                         }
-                        if !ok
+                        if sysfd.is_none()
                             && let Ok(fd) = crate::mount::get_bind_mount(
                                 None,
                                 "/sys",
                                 true,
-                                rdonly,
+                                true,
                                 false,
                                 ms::PRIVATE,
                             )
-                            && move_bind_onto_dest(&fd, &target, false).is_ok()
+                            && let Ok(reopened) = move_bind_onto_dest(&fd, &target, false)
                         {
-                            ok = true;
+                            sysfd = Some(reopened);
                         }
-                        if !ok {
-                            let mut bind_flags = ms::BIND | ms::REC;
-                            if rdonly {
-                                bind_flags |= ms::RDONLY;
-                            }
+                        if sysfd.is_none() {
+                            use std::os::fd::AsRawFd;
                             let bind = crate::mount_flags::ParsedMountOptions {
-                                flags: bind_flags,
-                                has_flag_options: rdonly,
+                                flags: ms::BIND | ms::REC | ms::RDONLY,
+                                has_flag_options: true,
                                 ..Default::default()
                             };
-                            let via_old = old_root
-                                .as_ref()
-                                .map(|fd| format!("/proc/self/fd/{}/sys", fd.as_raw_fd()));
+                            let via_old = with_old_root_fd(opts.old_root_fd, |cached| {
+                                cached
+                                    .or(lazy_old_root.as_ref())
+                                    .map(|fd| format!("/proc/self/fd/{}/sys", fd.as_raw_fd()))
+                            });
                             let src = via_old.as_deref().unwrap_or("/sys");
                             mount_bind(src, &target_s, &bind).map_err(|_| {
                                 RootfsError::Message(format!("sysfs userns fallback: {orig}"))
                             })?;
+                            // C `open_mount_target` after classic bind.
+                            let reopen = libcrun_sys::rustix::fs::OFlags::PATH
+                                | libcrun_sys::rustix::fs::OFlags::CLOEXEC;
+                            sysfd = libcrun_sys::rustix::fs::open(
+                                &target,
+                                reopen | libcrun_sys::rustix::fs::OFlags::DIRECTORY,
+                                libcrun_sys::rustix::fs::Mode::empty(),
+                            )
+                            .or_else(|_| {
+                                libcrun_sys::rustix::fs::open(
+                                    &target,
+                                    reopen,
+                                    libcrun_sys::rustix::fs::Mode::empty(),
+                                )
+                            })
+                            .ok();
+                        }
+                        // C `do_remount` after reopen (flags without propagation).
+                        if let Some(ref fd) = sysfd {
+                            let remount_flags = (ms::REMOUNT | ms::BIND | options.flags)
+                                & !(ms::SHARED
+                                    | ms::SLAVE
+                                    | ms::PRIVATE
+                                    | ms::UNBINDABLE
+                                    | ms::REC);
+                            crate::remount::do_remount(Some(fd), &target_s, remount_flags)
+                                .map_err(|err| {
+                                    RootfsError::Message(format!(
+                                        "sysfs userns remount `{}`: {err}",
+                                        target.display()
+                                    ))
+                                })?;
                         }
                         // C: no `/sys/fs/cgroup` mount, or that mount is ro/rro.
                         if !opts.has_sys_fs_cgroup_mount || opts.sys_fs_cgroup_readonly {
@@ -1778,6 +2742,9 @@ pub fn apply_mount_with_opts(
                 crate::lsm::apply_selinux_xattr(&target_s, opts.mount_label);
             }
             finish_tmpcopyup(copy_from, rootfs, &target_s)?;
+            if replace_rootfs {
+                do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
+            }
         }
 
         "" => {
@@ -1813,6 +2780,9 @@ pub fn apply_mount_with_opts(
                     &options,
                     opts.remounts,
                 )?;
+                if replace_rootfs {
+                    do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
+                }
                 return Ok(());
             }
             // Strip MS_RDONLY on first mount; remount RO after (C do_mount).
@@ -1820,8 +2790,19 @@ pub fn apply_mount_with_opts(
             let mut mount_opts = options.clone();
             mount_opts.flags &= !ms::RDONLY;
             mount_fs(src, &target_s, other, &mount_opts)?;
-            if want_ro {
-                defer_or_do_rdonly_remount(&target_s, options.flags, opts.remounts)?;
+            // C: RDONLY, or proc with mount data → remount.
+            let need_remount = want_ro || (other == "proc" && !options.data.is_empty());
+            if need_remount {
+                defer_or_do_rdonly_remount(
+                    &target_s,
+                    options.flags,
+                    opts.remounts,
+                    other == "proc",
+                )?;
+            }
+            apply_recursive_mount_attrs(&target_s, None, &options)?;
+            if replace_rootfs {
+                do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
             }
         }
     }
@@ -1878,12 +2859,14 @@ pub fn apply_mounts_with_opts(
             }
             continue;
         }
+        let mut mopts = opts.clone();
+        mopts.mount_index = i;
         apply_mount_with_opts(
             rootfs,
             m,
             container_uid_maps,
             container_gid_maps,
-            opts,
+            &mopts,
             src_fd,
         )?;
     }

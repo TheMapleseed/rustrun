@@ -37,7 +37,28 @@ pub struct SeccompListenerInfo<'a> {
     pub container_id: &'a str,
     pub bundle: &'a str,
     pub pid: i32,
+    /// OCI state status in the notify payload (`creating` on create, `running` on exec).
+    pub status: &'a str,
+    /// Optional OCI annotations embedded under `state` (C `gen_annotations`).
+    pub annotations: Option<&'a std::collections::HashMap<String, Option<String>>>,
     pub receiver_fd: std::os::fd::RawFd,
+}
+
+/// Linked libseccomp version string (`major.minor.micro`), if available.
+///
+/// Used for `features` annotation `io.github.seccomp.libseccomp.version`
+/// (C `seccomp_version()`).
+pub fn library_version() -> Option<String> {
+    #[cfg(feature = "native")]
+    {
+        libseccomp::ScmpVersion::current()
+            .ok()
+            .map(|v| v.to_string())
+    }
+    #[cfg(not(feature = "native"))]
+    {
+        None
+    }
 }
 
 /// Apply OCI seccomp profile to the current process (no-op if `None`).
@@ -95,7 +116,10 @@ pub fn load_seccomp_bpf(
             load_flags |= libcrun_sys::SECCOMP_FILTER_FLAG_NEW_LISTENER;
         }
         let notify = libcrun_sys::seccomp_set_mode_filter(bpf, load_flags).map_err(|e| {
-            SeccompError::Message(format!("seccomp (SECCOMP_SET_MODE_FILTER): {e}"))
+            SeccompError::Message(format!(
+                "seccomp (SECCOMP_SET_MODE_FILTER): {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
         })?;
         if let Some((info, meta)) = listener {
             let notify_fd = notify.ok_or_else(|| {
@@ -229,6 +253,20 @@ fn resolve_load_flags(flags: Option<&[String]>) -> Result<u32, SeccompError> {
     Ok(out)
 }
 
+/// Map a libseccomp API failure to C `crun_make_error (err, -ret, …)` text.
+#[cfg(feature = "native")]
+fn map_seccomp_api(op: &str, e: libseccomp::error::SeccompError) -> SeccompError {
+    if let Some(rc) = e.sysrawrc() {
+        // `sysrawrc` is the negative errno returned by libseccomp.
+        SeccompError::Message(format!(
+            "{op}: {}",
+            crun_utils::errno_message(-rc)
+        ))
+    } else {
+        SeccompError::Message(format!("{op}: {e}"))
+    }
+}
+
 #[cfg(feature = "native")]
 fn build_filter_context(
     seccomp: &LinuxSeccomp,
@@ -243,8 +281,9 @@ fn build_filter_context(
         .ok_or_else(|| SeccompError::Message("seccomp misses the default action".into()))?;
     let default_action = parse_action(default_action_s, default_errno)?;
 
+    // C `error seccomp_init` with status 0 (no strerror suffix).
     let mut ctx = ScmpFilterContext::new(default_action)
-        .map_err(|e| SeccompError::Message(format!("seccomp_init: {e}")))?;
+        .map_err(|_| SeccompError::Message("error seccomp_init".into()))?;
 
     if let Some(ref arches) = seccomp.architectures {
         for arch in arches {
@@ -253,9 +292,7 @@ fn build_filter_context(
                 Ok(_) => {}
                 Err(e) if e.to_string().contains("Exist") => {}
                 Err(e) => {
-                    return Err(SeccompError::Message(format!(
-                        "seccomp adding architecture: {e}"
-                    )));
+                    return Err(map_seccomp_api("seccomp adding architecture", e));
                 }
             }
         }
@@ -334,7 +371,7 @@ fn build_filter_context(
                 };
                 if args.is_empty() {
                     ctx.add_rule(action, syscall).map_err(|e| {
-                        SeccompError::Message(format!("seccomp_rule_add `{name}`: {e}"))
+                        map_seccomp_api(&format!("seccomp_rule_add `{name}`"), e)
                     })?;
                 } else if multiple_args {
                     // C/runc: any repeated index → each condition is its own rule.
@@ -348,11 +385,7 @@ fn build_filter_context(
                         let cmp =
                             libseccomp::ScmpArgCompare::new(index, op, arg.value.unwrap_or(0));
                         ctx.add_rule_conditional(action, syscall, &[cmp])
-                            .map_err(|e| {
-                                SeccompError::Message(format!(
-                                    "seccomp_rule_add_array `{name}`: {e}"
-                                ))
-                            })?;
+                            .map_err(|e| map_seccomp_api("seccomp_rule_add_array", e))?;
                     }
                 } else {
                     let mut rule_args = Vec::with_capacity(args.len());
@@ -370,9 +403,7 @@ fn build_filter_context(
                         ));
                     }
                     ctx.add_rule_conditional(action, syscall, &rule_args)
-                        .map_err(|e| {
-                            SeccompError::Message(format!("seccomp_rule_add_array `{name}`: {e}"))
-                        })?;
+                        .map_err(|e| map_seccomp_api("seccomp_rule_add_array", e))?;
                 }
             }
         }
@@ -391,11 +422,14 @@ fn export_ctx_bpf(ctx: &libseccomp::ScmpFilterContext) -> Result<Vec<u8>, Seccom
         Ok((mut reader, writer)) => {
             use std::io::Read;
             ctx.export_bpf(&writer)
-                .map_err(|e| SeccompError::Message(format!("seccomp_export_bpf: {e}")))?;
+                .map_err(|e| map_seccomp_api("seccomp_export_bpf", e))?;
             drop(writer);
             let mut bpf = Vec::new();
             reader.read_to_end(&mut bpf).map_err(|e| {
-                SeccompError::Message(format!("read seccomp bpf pipe: {e}"))
+                SeccompError::Message(format!(
+                    "read from file `seccomp bpf pipe`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?;
             if bpf.is_empty() {
                 return Err(SeccompError::Message(
@@ -408,13 +442,23 @@ fn export_ctx_bpf(ctx: &libseccomp::ScmpFilterContext) -> Result<Vec<u8>, Seccom
     }
     let tmp = tempfile_bpf_path()?;
     {
-        let file = std::fs::File::create(&tmp)
-            .map_err(|e| SeccompError::Message(format!("create seccomp bpf tempfile: {e}")))?;
+        let file = std::fs::File::create(&tmp).map_err(|e| {
+            SeccompError::Message(format!(
+                "open `{}` for writing: {}",
+                tmp.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         ctx.export_bpf(&file)
-            .map_err(|e| SeccompError::Message(format!("seccomp_export_bpf: {e}")))?;
+            .map_err(|e| map_seccomp_api("seccomp_export_bpf", e))?;
     }
-    let bpf = std::fs::read(&tmp)
-        .map_err(|e| SeccompError::Message(format!("read seccomp bpf tempfile: {e}")))?;
+    let bpf = std::fs::read(&tmp).map_err(|e| {
+        SeccompError::Message(format!(
+            "open `{}`: {}",
+            tmp.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let _ = std::fs::remove_file(&tmp);
     Ok(bpf)
 }
@@ -459,10 +503,33 @@ fn listener_payload(info: SeccompListenerInfo<'_>, metadata: &str) -> Vec<u8> {
     s.push_str("\"state\": {\n");
     s.push_str("\"ociVersion\": \"0.2.0\",\n");
     s.push_str(&format!("\"id\": {},\n", json_string(info.container_id)));
-    s.push_str("\"status\": \"creating\",\n");
+    s.push_str(&format!("\"status\": {},\n", json_string(info.status)));
     s.push_str(&format!("\"pid\": {},\n", info.pid));
-    s.push_str(&format!("\"bundle\": {}\n", json_string(info.bundle)));
-    s.push_str("}\n");
+    s.push_str(&format!("\"bundle\": {}", json_string(info.bundle)));
+    if let Some(anns) = info.annotations.filter(|a| !a.is_empty()) {
+        s.push_str(",\n\"annotations\": {\n");
+        let mut first = true;
+        // Stable order matching typical C map iteration is not guaranteed;
+        // emit sorted keys for deterministic payloads.
+        let mut keys: Vec<_> = anns.keys().collect();
+        keys.sort();
+        for key in keys {
+            let Some(val) = anns.get(key).and_then(|v| v.as_ref()) else {
+                continue;
+            };
+            if !first {
+                s.push_str(",\n");
+            }
+            first = false;
+            s.push_str(&format!(
+                "{}: {}",
+                json_string(key),
+                json_string(val)
+            ));
+        }
+        s.push_str("\n}");
+    }
+    s.push_str("\n}\n");
     s.push('}');
     s.into_bytes()
 }
@@ -518,8 +585,13 @@ fn send_listener_fd(
     notify_fd: std::os::fd::RawFd,
     payload: &[u8],
 ) -> Result<(), SeccompError> {
-    libcrun_sys::send_fd_raw(receiver_fd, notify_fd, payload)
-        .map_err(|e| SeccompError::Message(format!("sendmsg seccomp listener fd: {e}")))
+    // C `send_fd_to_socket_with_payload` → `sendmsg`.
+    libcrun_sys::send_fd_raw(receiver_fd, notify_fd, payload).map_err(|e| {
+        SeccompError::Message(format!(
+            "sendmsg: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(not(feature = "native"))]

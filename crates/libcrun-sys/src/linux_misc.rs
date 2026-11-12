@@ -50,21 +50,192 @@ pub fn keyctl_join_session_keyring(name: Option<&str>) -> Result<c_long, Errno> 
 }
 
 /// Bring up the loopback interface (`lo`) in the current netns.
-pub fn set_loopback_up() -> Result<(), Errno> {
+///
+/// C `libcrun_configure_network`: prefer `AF_INET` + `SIOCSIFFLAGS`; when the
+/// datagram socket cannot be created, fall back to `RTM_NEWLINK` on
+/// `NETLINK_ROUTE` (ifi_index=1, `IFF_UP`).
+///
+/// On error returns `(errno, C op text)` so callers can format like
+/// `crun_make_error(err, errno, "ioctl SIOCSIFFLAGS")`.
+pub fn set_loopback_up() -> Result<(), (Errno, &'static str)> {
     // SAFETY: open an AF_INET datagram socket for ioctl.
     #[allow(unsafe_code)]
     let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-    if sock < 0 {
-        return Err(errno_last());
+    if sock >= 0 {
+        let mut ifr = Ifreq::lo_up();
+        // SAFETY: sock owned by us; ifr has name "lo" and IFF_UP|IFF_RUNNING.
+        #[allow(unsafe_code)]
+        let ret = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS, &mut ifr as *mut _) };
+        let err = if ret < 0 { Some(errno_last()) } else { None };
+        // SAFETY: close the socket we opened.
+        #[allow(unsafe_code)]
+        let _ = unsafe { libc::close(sock) };
+        return match err {
+            Some(e) => Err((e, "ioctl SIOCSIFFLAGS")),
+            None => Ok(()),
+        };
     }
-    let mut ifr = Ifreq::lo_up();
-    // SAFETY: sock owned by us; ifr has name "lo" and IFF_UP|IFF_RUNNING.
+    set_loopback_up_netlink()
+}
+
+/// C netlink fallback when `socket(AF_INET, SOCK_DGRAM, 0)` fails.
+fn set_loopback_up_netlink() -> Result<(), (Errno, &'static str)> {
+    #[repr(C)]
+    struct IfInfoMsg {
+        family: u8,
+        _pad: u8,
+        type_: u16,
+        index: i32,
+        flags: u32,
+        change: u32,
+    }
+    #[repr(C)]
+    struct NlMsgHdr {
+        len: u32,
+        type_: u16,
+        flags: u16,
+        seq: u32,
+        pid: u32,
+    }
+    const RTM_NEWLINK: u16 = 16;
+    const NLM_F_REQUEST: u16 = 0x01;
+    const NLM_F_ACK: u16 = 0x04;
+    const NLMSG_ERROR: u16 = 0x02;
+
+    let hdr_len = std::mem::size_of::<NlMsgHdr>() + std::mem::size_of::<IfInfoMsg>();
+    // C uses `sizeof(nlmsghdr) + sizeof(nlmsgerr)` for the send/recv buffer.
+    let mut buf = vec![0_u8; std::mem::size_of::<NlMsgHdr>() + 4 + hdr_len];
+    let hdr = NlMsgHdr {
+        len: hdr_len as u32,
+        type_: RTM_NEWLINK,
+        flags: NLM_F_REQUEST | NLM_F_ACK,
+        seq: 1,
+        pid: 0,
+    };
+    let msg = IfInfoMsg {
+        family: libc::AF_UNSPEC as u8,
+        _pad: 0,
+        type_: 0,
+        index: 1,
+        flags: libc::IFF_UP as u32,
+        change: libc::IFF_UP as u32,
+    };
+    // SAFETY: write fixed headers into the buffer.
     #[allow(unsafe_code)]
-    let ret = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS, &mut ifr as *mut _) };
-    // SAFETY: close the socket we opened.
+    unsafe {
+        std::ptr::write_unaligned(buf.as_mut_ptr() as *mut NlMsgHdr, hdr);
+        std::ptr::write_unaligned(
+            buf.as_mut_ptr().add(std::mem::size_of::<NlMsgHdr>()) as *mut IfInfoMsg,
+            msg,
+        );
+    }
+
+    // SAFETY: PF_NETLINK SOCK_RAW|CLOEXEC NETLINK_ROUTE.
     #[allow(unsafe_code)]
-    let _ = unsafe { libc::close(sock) };
-    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+    let sock = unsafe {
+        libc::socket(
+            libc::PF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if sock < 0 {
+        return Err((errno_last(), "socket PF_NETLINK"));
+    }
+
+    // SAFETY: sockaddr_nl POD; zeroed is a valid empty address.
+    #[allow(unsafe_code)]
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    // SAFETY: getpid is always defined for the calling process.
+    #[allow(unsafe_code)]
+    {
+        addr.nl_pid = unsafe { libc::getpid() as u32 };
+    }
+    // SAFETY: bind to netlink.
+    #[allow(unsafe_code)]
+    let bind_ret = unsafe {
+        libc::bind(
+            sock,
+            &addr as *const _ as *const libc::sockaddr,
+            std::mem::size_of_val(&addr) as libc::socklen_t,
+        )
+    };
+    if bind_ret < 0 {
+        let e = errno_last();
+        // SAFETY: close on failure.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::close(sock);
+        }
+        return Err((e, "bind PF_NETLINK"));
+    }
+
+    // SAFETY: sockaddr_nl for kernel (nl_pid=0).
+    #[allow(unsafe_code)]
+    let mut addr_to: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr_to.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    // SAFETY: send RTM_NEWLINK request.
+    #[allow(unsafe_code)]
+    let sent = unsafe {
+        libc::sendto(
+            sock,
+            buf.as_ptr() as *const _,
+            buf.len(),
+            0,
+            &addr_to as *const _ as *const libc::sockaddr,
+            std::mem::size_of_val(&addr_to) as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        let e = errno_last();
+        // SAFETY: close on failure.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::close(sock);
+        }
+        return Err((e, "sendto PF_NETLINK"));
+    }
+
+    // SAFETY: receive ACK / error.
+    #[allow(unsafe_code)]
+    let got = unsafe { libc::recvfrom(sock, buf.as_mut_ptr() as *mut _, buf.len(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    // SAFETY: close after recv.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::close(sock);
+    }
+    if got < 0 {
+        return Err((errno_last(), "recvfrom PF_NETLINK"));
+    }
+    if (got as usize) < std::mem::size_of::<NlMsgHdr>() {
+        return Err((Errno::INVAL, "netlink error while configuring network"));
+    }
+    // SAFETY: buffer holds at least an nlmsghdr.
+    #[allow(unsafe_code)]
+    let hdr_recv = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const NlMsgHdr) };
+    if hdr_recv.type_ == NLMSG_ERROR {
+        if (got as usize) < std::mem::size_of::<NlMsgHdr>() + 4 {
+            return Err((Errno::INVAL, "netlink error while configuring network"));
+        }
+        // nlmsgerr.error is an i32 immediately after the header.
+        // SAFETY: ACK payload present.
+        #[allow(unsafe_code)]
+        let err_code = unsafe {
+            std::ptr::read_unaligned(
+                buf.as_ptr()
+                    .add(std::mem::size_of::<NlMsgHdr>()) as *const i32,
+            )
+        };
+        // 0 means success acknowledgement (NLM_F_ACK).
+        if err_code < 0 {
+            return Err((
+                Errno::from_raw_os_error(-err_code),
+                "netlink error while configuring network",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn errno_last() -> Errno {
@@ -152,6 +323,29 @@ pub fn set_dumpable(dumpable: bool) -> Result<(), Errno> {
     #[allow(unsafe_code)]
     let ret = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, v, 0, 0, 0) };
     if ret < 0 { Err(errno_last()) } else { Ok(()) }
+}
+
+/// `prctl(PR_SET_NAME, name)` — set the thread name (C handler path before `run_func`).
+///
+/// The kernel truncates to 15 bytes; pass the handler vtable name as C does.
+pub fn set_process_name(name: &str) -> Result<(), Errno> {
+    let cname = CString::new(name).map_err(|_| Errno::INVAL)?;
+    // SAFETY: PR_SET_NAME takes a NUL-terminated string pointer; remaining args unused.
+    #[allow(unsafe_code)]
+    let ret = unsafe {
+        libc::prctl(
+            libc::PR_SET_NAME,
+            cname.as_ptr() as usize,
+            0usize,
+            0usize,
+            0usize,
+        )
+    };
+    if ret < 0 {
+        Err(errno_last())
+    } else {
+        Ok(())
+    }
 }
 
 /// Block all signals (C `block_signals` via `sigprocmask(SIG_BLOCK, fillset)`).
@@ -433,6 +627,316 @@ pub fn mark_or_close_fds_ge(n: i32, close_now: bool) -> Result<(), Errno> {
         }
     }
     Ok(())
+}
+
+/// Parse `/proc/self/stat` mm string bounds (arg_start/end, env_start/end).
+///
+/// Used for C `erase_initial_environment` / `rewrite_argv` without needing the
+/// original `argv` pointer array (which Rust `main` does not receive).
+fn proc_self_mm_arg_env() -> Option<(usize, usize, usize, usize)> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // `comm` may contain spaces/parens; fields after the final `)` are reliable.
+    let rest = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // man proc(5): field 3 = state = fields[0] here; 48..=51 → indices 45..=48.
+    let arg_start: usize = fields.get(45)?.parse().ok()?;
+    let arg_end: usize = fields.get(46)?.parse().ok()?;
+    let env_start: usize = fields.get(47)?.parse().ok()?;
+    let env_end: usize = fields.get(48)?.parse().ok()?;
+    Some((arg_start, arg_end, env_start, env_end))
+}
+
+/// C `erase_initial_environment` — zero leftover initial environ strings on the
+/// stack after `clearenv(3)` (visible via `/proc/self/environ` until exec).
+///
+/// Best-effort; no-ops when `/proc/self/stat` mm fields are unavailable.
+pub fn erase_initial_environment() {
+    let Some((_arg_start, _arg_end, env_start, env_end)) = proc_self_mm_arg_env() else {
+        return;
+    };
+    if env_end <= env_start {
+        return;
+    }
+    let len = env_end - env_start;
+    // SAFETY: env_start..env_end is this process's initial environ string
+    // region on the stack (kernel mm); writable and not concurrently used
+    // after clearenv in the single-threaded container init/exec child.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::ptr::write_bytes(env_start as *mut u8, 0, len);
+    }
+}
+
+/// C `rewrite_argv` — replace `/proc/self/cmdline` contents with
+/// `[libcrun:name]` + NUL-separated process args (truncated to the original
+/// argv string region). Used on the create-time custom-handler path.
+pub fn rewrite_argv(handler_name: &str, args: &[String]) {
+    let Some((arg_start, arg_end, _env_start, _env_end)) = proc_self_mm_arg_env() else {
+        return;
+    };
+    if arg_end <= arg_start {
+        return;
+    }
+    let available = arg_end - arg_start;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(format!("[libcrun:{handler_name}]").as_bytes());
+    buf.push(0);
+    let needed_tail: usize = args.iter().map(|a| a.len() + 1).sum();
+    if available >= buf.len() + needed_tail {
+        for a in args {
+            buf.extend_from_slice(a.as_bytes());
+            buf.push(0);
+        }
+    }
+    let mut so_far = buf.len();
+    if so_far >= available {
+        so_far = available.saturating_sub(1);
+    }
+    // SAFETY: arg_start..arg_end is this process's initial argv string region.
+    #[allow(unsafe_code)]
+    unsafe {
+        let ptr = arg_start as *mut u8;
+        std::ptr::write_bytes(ptr, 0, available);
+        if so_far > 0 {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), ptr, so_far);
+        }
+    }
+}
+
+/// Install `pre_exec` that marks fds ≥ 3 CLOEXEC (C `run_process_child` before
+/// hook `execvpe`).
+///
+/// Best-effort: ignore mark-fds errors (and never panic) so a flaky
+/// `/proc/self/fd` walk cannot abort the hook child under `panic=abort`.
+pub fn command_mark_fds_cloexec_at_exec(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `pre_exec` runs in the forked child before exec; single-threaded.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = mark_or_close_fds_ge(3, false);
+            Ok(())
+        });
+    }
+}
+
+/// Run a hook like C `run_process_with_stdin_timeout_envp` (fork + exec + wait).
+///
+/// Avoids `std::process::Command`/`pre_exec`, which raced under join-pidns +
+/// `PR_SET_CHILD_SUBREAPER` (createContainer flaked with a silent init death).
+///
+/// `argv` is the full argv including argv0. `env` is `KEY=VAL` entries; `None`
+/// inherits the current environment (`environ`). Returns the process exit code
+/// (0 = success). `timeout_secs == 0` means wait indefinitely.
+pub fn run_hook_process(
+    path: &str,
+    argv: &[&str],
+    cwd: Option<&str>,
+    env: Option<&[String]>,
+    stdin_bytes: &[u8],
+    out_fd: Option<std::os::fd::RawFd>,
+    err_fd: Option<std::os::fd::RawFd>,
+    timeout_secs: u64,
+) -> Result<i32, Errno> {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+
+    // C only blocks SIGCHLD when timeout > 0; always blocking is safe and
+    // avoids SIGCHLD races with PR_SET_CHILD_SUBREAPER parents.
+    let _sig = block_sigchld()?;
+
+    // SAFETY: pipe2 with CLOEXEC.
+    #[allow(unsafe_code)]
+    let (pipe_r_raw, pipe_w_raw) = unsafe {
+        let mut fds = [0; 2];
+        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) < 0 {
+            return Err(errno_last());
+        }
+        (fds[0], fds[1])
+    };
+
+    let fork_res = crate::linux_process::fork()?;
+    match fork_res {
+        crate::linux_process::ForkResult::Child => {
+            // SAFETY: child — dup2/exec/_exit only (no Rust Drop after fork).
+            #[allow(unsafe_code)]
+            unsafe {
+                // Match C `run_process_child`: mark fds ≥ 3 CLOEXEC before
+                // wiring stdin/stdout/stderr.
+                if mark_or_close_fds_ge(3, false).is_err() {
+                    exit_immediately(1);
+                }
+                let _ = libc::close(pipe_w_raw);
+                if libc::dup2(pipe_r_raw, 0) < 0 {
+                    exit_immediately(1);
+                }
+                let _ = libc::close(pipe_r_raw);
+
+                let need_null = out_fd.is_none() || err_fd.is_none();
+                let null_fd = if need_null {
+                    libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC)
+                } else {
+                    -1
+                };
+                if need_null && null_fd < 0 {
+                    exit_immediately(1);
+                }
+                let out = out_fd.unwrap_or(null_fd);
+                let err = err_fd.unwrap_or(null_fd);
+                if libc::dup2(out, 1) < 0 || libc::dup2(err, 2) < 0 {
+                    exit_immediately(1);
+                }
+                // C closes the originals after dup2 (dup2 clears CLOEXEC on 1/2).
+                if null_fd >= 0 {
+                    let _ = libc::close(null_fd);
+                }
+                if let Some(fd) = out_fd
+                    && fd != 1
+                    && fd != 2
+                {
+                    let _ = libc::close(fd);
+                }
+                if let Some(fd) = err_fd
+                    && fd != 1
+                    && fd != 2
+                    && Some(fd) != out_fd
+                {
+                    let _ = libc::close(fd);
+                }
+                if let Some(dir) = cwd
+                    && let Ok(c) = std::ffi::CString::new(dir)
+                    && libc::chdir(c.as_ptr()) < 0
+                {
+                    // createContainer passes cwd=NULL; host hooks may ignore
+                    // EACCES/EPERM like C `can_ignore_chdir_errors`.
+                    let e = *libc::__errno_location();
+                    if e != libc::EACCES && e != libc::EPERM {
+                        exit_immediately(1);
+                    }
+                }
+
+                let Ok(c_path) = std::ffi::CString::new(path) else {
+                    exit_immediately(1);
+                };
+                let c_args: Vec<std::ffi::CString> = argv
+                    .iter()
+                    .filter_map(|a| std::ffi::CString::new(*a).ok())
+                    .collect();
+                if c_args.is_empty() {
+                    exit_immediately(1);
+                }
+                let mut arg_ptrs: Vec<*const libc::c_char> =
+                    c_args.iter().map(|s| s.as_ptr()).collect();
+                arg_ptrs.push(std::ptr::null());
+
+                match env {
+                    Some(entries) => {
+                        let c_env: Vec<std::ffi::CString> = entries
+                            .iter()
+                            .filter_map(|e| std::ffi::CString::new(e.as_str()).ok())
+                            .collect();
+                        let mut env_ptrs: Vec<*const libc::c_char> =
+                            c_env.iter().map(|s| s.as_ptr()).collect();
+                        env_ptrs.push(std::ptr::null());
+                        libc::execvpe(
+                            c_path.as_ptr(),
+                            arg_ptrs.as_ptr(),
+                            env_ptrs.as_ptr(),
+                        );
+                    }
+                    None => {
+                        // Inherit environ (C `env = environ`).
+                        libc::execvp(c_path.as_ptr(), arg_ptrs.as_ptr());
+                    }
+                }
+                exit_immediately(1);
+            }
+        }
+        crate::linux_process::ForkResult::Parent(pid) => {
+            // SAFETY: close read end; take write end as File.
+            #[allow(unsafe_code)]
+            let mut pipe_w = unsafe {
+                let _ = libc::close(pipe_r_raw);
+                std::fs::File::from_raw_fd(pipe_w_raw)
+            };
+            // C ignores EPIPE if the hook already exited.
+            let _ = pipe_w.write_all(stdin_bytes);
+            drop(pipe_w);
+
+            let status = if timeout_secs > 0 {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs(timeout_secs);
+                loop {
+                    match crate::linux_process::waitpid_ignore_stopped(
+                        Some(pid),
+                        rustix::process::WaitOptions::NOHANG,
+                    ) {
+                        Ok(Some((_p, st))) => break st,
+                        Ok(None) if std::time::Instant::now() > deadline => {
+                            let _ = rustix::process::kill_process(
+                                pid,
+                                rustix::process::Signal::KILL,
+                            );
+                            let _ = crate::linux_process::waitpid_ignore_stopped(
+                                Some(pid),
+                                rustix::process::WaitOptions::empty(),
+                            );
+                            return Err(Errno::TIMEDOUT);
+                        }
+                        Ok(None) => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            } else {
+                match crate::linux_process::waitpid_ignore_stopped(
+                    Some(pid),
+                    rustix::process::WaitOptions::empty(),
+                )? {
+                    Some((_p, st)) => st,
+                    None => return Err(Errno::CHILD),
+                }
+            };
+            Ok(crate::linux_process::get_process_exit_status(status))
+        }
+    }
+}
+
+/// RAII guard that blocks SIGCHLD (C hook wait path).
+pub struct SigchldBlockGuard {
+    old: libc::sigset_t,
+}
+
+/// Block SIGCHLD until the returned guard is dropped.
+pub fn block_sigchld() -> Result<SigchldBlockGuard, Errno> {
+    // SAFETY: stack sigsets + sigprocmask; restore in Drop.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut old = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(mask.as_mut_ptr()) < 0
+            || libc::sigaddset(mask.as_mut_ptr(), libc::SIGCHLD) < 0
+        {
+            return Err(errno_last());
+        }
+        if libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), old.as_mut_ptr()) < 0 {
+            return Err(errno_last());
+        }
+        Ok(SigchldBlockGuard {
+            old: old.assume_init(),
+        })
+    }
+}
+
+impl Drop for SigchldBlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: restore mask captured by [`block_sigchld`].
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = libc::sigprocmask(libc::SIG_SETMASK, &self.old, std::ptr::null_mut());
+        }
+    }
 }
 
 #[repr(C)]

@@ -48,8 +48,9 @@ pub use descriptors::{
     restore_external_descriptors, save_external_descriptors,
 };
 pub use devices::{
-    DeviceError, create_default_devices, create_oci_devices, path_is_slash_dev,
-    precreate_oci_devices_to_dir, setup_devices,
+    DeviceError, NEEDED_DEVS_LEN, create_default_devices, create_oci_devices,
+    fill_needed_dev_holes, path_is_slash_dev, precreate_oci_devices_to_dir, preopen_needed_devs,
+    prepare_needed_dev_fds, prepare_oci_dev_fds, setup_devices,
 };
 pub use exec::{
     ExecError, ExecProcessOptions, close_preserved_fds, exec_process, exec_process_with_annotations,
@@ -63,7 +64,7 @@ pub use idmap::{
     format_id_mappings, parse_idmapped_mount_option,
 };
 #[cfg(target_os = "linux")]
-pub use idmap::prepare_idmapped_mount_fd;
+pub use idmap::{prepare_idmapped_fs_mount_fd, prepare_idmapped_mount_fd};
 pub use intelrdt::{
     IntelRdtActions, IntelRdtError, apply_intelrdt, clean_l3_cache_schema,
     compare_rdt_configurations, destroy_intelrdt, update_intel_rdt,
@@ -77,14 +78,16 @@ pub use lsm::{
 };
 pub use mempolicy::{MempolicyError, set_mempolicy};
 pub use mount::{
-    MountError, apply_propagation_flags, do_bind_mount, get_bind_mount, get_old_root_fd,
-    get_path_in_rootfs, make_parent_mount_private, mount_bind, mount_bind_with_remounts, mount_fs,
-    mount_id_of, mount_remount, mount_set_propagation, path_relative_to_rootfs, path_under_rootfs,
+    MountError, apply_propagation_flags, cache_copy_symlink_targets, can_use_open_tree_namespace,
+    do_bind_mount, get_bind_mount, get_old_root_fd, get_path_in_rootfs, has_early_open_tree_hooks,
+    make_parent_mount_private, maybe_open_tree_namespace, mount_bind, mount_bind_with_remounts,
+    mount_fs, mount_id_of, mounts_hit_pinned_mount_namespace, mount_remount,
+    mount_set_propagation, path_relative_to_rootfs, path_under_rootfs,
     prepare_userns_bind_mount_fds, remount_path_readonly, unmount_host_mntns_rootfs,
 };
 pub use mount_flags::{
     ExtraMountFlags, ParsedMountOptions, cleared_mount_flags, get_bind_mount_locked_flags,
-    is_bind_mount, mount_flags_from_statfs, ms, parse_mount_options,
+    get_default_flags, is_bind_mount, mount_flags_from_statfs, ms, parse_mount_options,
 };
 pub use namespace::{
     NamespaceError, NamespaceSpec, clone_flags, enter_cgroup_ns, enter_namespace_fds,
@@ -96,7 +99,8 @@ pub use notify::{
     NotifyError, NotifySocket, create_notify_socket, recv_ready, send_sd_notify, wait_ready,
 };
 pub use paths::{
-    MaskDirState, PathsError, apply_masked_and_readonly_paths, mask_path, mask_path_with_state,
+    MaskDirState, PathsError, apply_masked_and_readonly_paths,
+    apply_masked_and_readonly_paths_with_state, mask_path, mask_path_with_state,
     readonly_path,
 };
 pub use personality::{PersonalityError, set_personality};
@@ -107,22 +111,28 @@ pub use rlimits::{RlimitError, set_rlimits};
 pub use rootfs::{
     ApplyMountsOpts, DeferredMounts, OpenProcMountsInPidns, RootfsError,
     apply_deferred_cgroup_mounts, apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts,
-    apply_mounts, apply_mounts_with_opts, is_cgroup_mount, is_proc_mount, open_proc_mounts_in_pidns,
-    partition_deferred_mounts, partition_proc_mounts, premount_fill_fds, premount_proc_fds,
+    apply_mounts, apply_mounts_with_opts, close_old_root_fd, is_cgroup_mount, is_proc_mount,
+    open_proc_mounts_in_pidns, mount_inherits_mountpoint_mode, partition_deferred_mounts,
+    partition_proc_mounts, premount_bind_fds, premount_fill_fds, premount_fs_fds,
+    premount_join_ns_fds, premount_proc_fds,
 };
 pub use runtime_mounts::{
-    RuntimeMountError, RuntimeUsernsInfo, destroy_runtime_mounts, make_runtime_mounts,
+    RuntimeMountError, RuntimeMountSpec, RuntimeUsernsInfo, destroy_runtime_mounts,
+    make_runtime_mounts,
     restrict_mounts_in_container,
 };
 pub use scheduler::{
     SchedulerError, apply_exec_cpu_affinity_final, apply_exec_cpu_affinity_initial,
     cpuset_string_to_bitmask, reset_cpu_affinity, set_cpu_affinity_from_string, set_scheduler,
 };
-pub use signal::{SignalError, kill_cgroup_procs, kill_pid, parse_signal, parse_signal_number};
+pub use signal::{
+    SignalError, kill_cgroup_procs, kill_linux, kill_pid, parse_signal, parse_signal_number,
+};
 pub use sysctl::{SysctlError, set_oom_score_adj, set_sysctl, sysctl_key_to_proc_path};
 pub use terminal::{
-    TerminalError, new_terminal, send_master_on_console_fd, send_master_to_console_socket,
-    set_terminal, setup_size,
+    TerminalError, clear_onlcr, flush_fd_to_err, new_terminal, open_terminal,
+    send_master_on_console_fd, send_master_to_console_socket, set_raw_stdin, set_terminal,
+    setup_size,
 };
 pub use terminal_proxy::{
     ProxyError, wait_with_terminal_proxy, wait_with_terminal_proxy_full,
@@ -130,8 +140,9 @@ pub use terminal_proxy::{
 };
 pub use timens::{TimensError, apply_time_offsets, open_timens_offsets, write_time_offsets};
 pub use userns::{
-    UsernsError, check_running_in_user_namespace, format_default_id_mapping, set_id_init,
-    write_id_mappings, write_id_mappings_with_host, write_id_mappings_with_ids,
+    UsernsError, check_running_in_user_namespace, format_default_id_mapping,
+    get_id_in_user_namespace, get_root_in_the_userns, set_id_init, write_id_mappings,
+    write_id_mappings_with_host, write_id_mappings_with_ids,
 };
 
 use crun_utils as _;

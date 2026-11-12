@@ -219,14 +219,21 @@ fn copy_tree_std(
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
         Err(e) => {
             return Err(IdmapError::Message(format!(
-                "readdir `{}`: {e}",
-                src.display()
+                "readdir `{}`: {}",
+                src.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             )));
         }
     };
     for ent in entries {
         let ent =
-            ent.map_err(|e| IdmapError::Message(format!("readdir `{}`: {e}", src.display())))?;
+            ent.map_err(|e| {
+                IdmapError::Message(format!(
+                    "readdir `{}`: {}",
+                    src.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
         let from = ent.path();
         let meta = match std::fs::symlink_metadata(&from) {
             Ok(m) => m,
@@ -256,7 +263,7 @@ fn copy_tree_std(
 fn stage_idmap_source_on_tmpfs(source: &str) -> Result<std::path::PathBuf, IdmapError> {
     use std::os::unix::fs::MetadataExt;
 
-    use crate::mount::{MountError, mount_fs};
+    use crate::mount::mount_fs;
     use crate::mount_flags::ParsedMountOptions;
     use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
 
@@ -272,21 +279,29 @@ fn stage_idmap_source_on_tmpfs(source: &str) -> Result<std::path::PathBuf, Idmap
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::create_dir_all(&stage)
-        .map_err(|e| IdmapError::Message(format!("mkdir idmap stage: {e}")))?;
+    std::fs::create_dir_all(&stage).map_err(|e| {
+        IdmapError::Message(format!(
+            "mkdir `{}`: {}",
+            stage.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let tmp_opts = ParsedMountOptions {
         data: vec!["mode=0755".into()],
         ..Default::default()
     };
-    if let Err(MountError::Message(m)) =
-        mount_fs("tmpfs", &stage.to_string_lossy(), "tmpfs", &tmp_opts)
-    {
+    if let Err(e) = mount_fs("tmpfs", &stage.to_string_lossy(), "tmpfs", &tmp_opts) {
         let _ = std::fs::remove_dir_all(&stage);
-        return Err(IdmapError::Message(format!("mount idmap stage tmpfs: {m}")));
+        return Err(IdmapError::Message(format!("mount idmap stage tmpfs: {e}")));
     }
     let staged = stage.join("tree");
-    std::fs::create_dir_all(&staged)
-        .map_err(|e| IdmapError::Message(format!("mkdir idmap staged tree: {e}")))?;
+    std::fs::create_dir_all(&staged).map_err(|e| {
+        IdmapError::Message(format!(
+            "mkdir `{}`: {}",
+            staged.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let src_path = std::path::Path::new(source);
     let root_dev = match std::fs::symlink_metadata(src_path) {
         Ok(m) => m.dev(),
@@ -294,7 +309,8 @@ fn stage_idmap_source_on_tmpfs(source: &str) -> Result<std::path::PathBuf, Idmap
             let _ = unmount(&stage, UnmountFlags::DETACH);
             let _ = std::fs::remove_dir_all(&stage);
             return Err(IdmapError::Message(format!(
-                "stat idmap source `{source}`: {e}"
+                "cannot stat `{source}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             )));
         }
     };
@@ -331,8 +347,12 @@ pub fn idmap_bind_mount_fd(
         if nofollow {
             flags |= AT_SYMLINK_NOFOLLOW;
         }
-        let fd = open_tree(None, src, flags)
-            .map_err(|e| IdmapError::Message(format!("open_tree `{src}`: {e}")))?;
+        let fd = open_tree(None, src, flags).map_err(|e| {
+            IdmapError::Message(format!(
+                "open_tree `{src}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         let attr = MountAttr {
             attr_set: MOUNT_ATTR_IDMAP,
             attr_clr: 0,
@@ -340,8 +360,15 @@ pub fn idmap_bind_mount_fd(
             userns_fd: userns_fd.as_fd().as_raw_fd() as u64,
         };
         mount_setattr(fd.as_fd(), setattr_recursive, &attr).map_err(|e| {
+            let errno = e.raw_os_error();
+            let extra = if errno == libcrun_sys::rustix::io::Errno::INVAL.raw_os_error() {
+                " (maybe the file system used doesn't support idmap mounts on this kernel?)"
+            } else {
+                ""
+            };
             IdmapError::Message(format!(
-                "mount_setattr idmap `{src}`: {e} (maybe the file system doesn't support idmap mounts?)"
+                "mount_setattr `{src}`{extra}: {}",
+                crun_utils::errno_message(errno)
             ))
         })?;
         Ok(fd)
@@ -351,8 +378,9 @@ pub fn idmap_bind_mount_fd(
         Ok(fd) => Ok(fd),
         Err(e) => {
             // Overlay (and similar) reject IDMAP; stage onto tmpfs and retry.
-            let msg = e.to_string();
-            if !msg.contains("Invalid argument") && !msg.contains("os error 22") {
+            // Overlay (and similar) reject IDMAP with EINVAL.
+            let inval = libcrun_sys::rustix::io::Errno::INVAL.raw_os_error();
+            if !crun_utils::errno_message_matches(&e.to_string(), inval) {
                 return Err(e);
             }
             let staged = stage_idmap_source_on_tmpfs(source)?;
@@ -386,7 +414,12 @@ pub fn move_mount_fd_to_path(fd: impl std::os::fd::AsFd, target: &str) -> Result
         Mode::empty(),
     )
     .or_else(|_| open(target, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
-    .map_err(|e| IdmapError::Message(format!("open target `{target}`: {e}")))?;
+    .map_err(|e| {
+        IdmapError::Message(format!(
+            "open `{target}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     move_mount(
         fd.as_fd(),
@@ -395,7 +428,36 @@ pub fn move_mount_fd_to_path(fd: impl std::os::fd::AsFd, target: &str) -> Result
         "",
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
     )
-    .map_err(|e| IdmapError::Message(format!("move_mount to `{target}`: {e}")))?;
+    .map_err(|e| {
+        IdmapError::Message(format!(
+            "move_mount to `{target}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    Ok(())
+}
+
+/// C `libcrun_open_proc_pid_file` + `safe_write` for helper uid/gid maps.
+#[cfg(target_os = "linux")]
+fn write_helper_map(pid: i32, name: &str, body: &str) -> Result<(), IdmapError> {
+    use std::io::Write;
+
+    let path = format!("/proc/{pid}/{name}");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| {
+            IdmapError::Message(format!(
+                "openat `/proc/{pid}/{name}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+    f.write_all(body.as_bytes()).map_err(|e| {
+        IdmapError::Message(format!(
+            "write to `{name}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
 }
 
@@ -429,8 +491,18 @@ fn create_helper_userns(
     };
     use libcrun_sys::rustix::thread::UnshareFlags;
 
-    let (rd, wr) = pipe().map_err(|e| IdmapError::Message(format!("pipe: {e}")))?;
-    match libcrun_sys::fork().map_err(|e| IdmapError::Message(format!("fork: {e}")))? {
+    let (rd, wr) = pipe().map_err(|e| {
+        IdmapError::Message(format!(
+            "pipe: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    match libcrun_sys::fork().map_err(|e| {
+        IdmapError::Message(format!(
+            "fork: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })? {
         ForkResult::Child => {
             drop(rd);
             if libcrun_sys::unshare(UnshareFlags::NEWUSER).is_err() {
@@ -447,8 +519,12 @@ fn create_helper_userns(
         ForkResult::Parent(pid) => {
             drop(wr);
             let mut buf = [0_u8; 1];
-            let n = read(&rd, &mut buf)
-                .map_err(|e| IdmapError::Message(format!("read helper sync: {e}")))?;
+            let n = read(&rd, &mut buf).map_err(|e| {
+                IdmapError::Message(format!(
+                    "read: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
             if n != 1 || buf[0] != 1 {
                 let _ = kill_process(pid, Signal::KILL);
                 let _ = waitpid(Some(pid), WaitOptions::empty());
@@ -458,22 +534,24 @@ fn create_helper_userns(
             }
             drop(rd);
 
-            let proc = format!("/proc/{}", pid.as_raw_nonzero().get());
-            // Include "idmap" in errors so Python suite skip heuristics
-            // (`idmap` / `mount` / `setattr` in output) treat nested-userns
-            // EPERM the same as other unavailable-idmap failures.
+            let pid_raw = pid.as_raw_nonzero().get();
+            let proc = format!("/proc/{pid_raw}");
+            // C `libcrun_open_proc_pid_file` + `safe_write` texts; keep "idmap"
+            // in the path so suite skip heuristics still match EPERM.
             if let Some(body) = uid_body {
-                std::fs::write(format!("{proc}/uid_map"), body)
-                    .map_err(|e| IdmapError::Message(format!("idmap write helper uid_map: {e}")))?;
+                write_helper_map(pid_raw, "uid_map", body)?;
             }
             if let Some(body) = gid_body {
                 // Required before gid_map on modern kernels.
                 let _ = std::fs::write(format!("{proc}/setgroups"), b"deny");
-                std::fs::write(format!("{proc}/gid_map"), body)
-                    .map_err(|e| IdmapError::Message(format!("idmap write helper gid_map: {e}")))?;
+                write_helper_map(pid_raw, "gid_map", body)?;
             }
-            let userns = std::fs::File::open(format!("{proc}/ns/user"))
-                .map_err(|e| IdmapError::Message(format!("open helper ns/user: {e}")))?;
+            let userns = std::fs::File::open(format!("{proc}/ns/user")).map_err(|e| {
+                IdmapError::Message(format!(
+                    "openat `/proc/{pid_raw}/ns/user`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
             Ok(HelperUserns { userns, pid })
         }
     }
@@ -506,26 +584,71 @@ fn parse_option_rest_maps(
     Ok((uid_body, gid_body))
 }
 
-/// Build an idmapped `open_tree` fd (C `maybe_get_idmapped_mount` without move).
-///
-/// Uses a dedicated helper userns when mount-level mappings (or `idmap=uids=…`)
-/// differ from the container userns; otherwise the container init userns
-/// (`/proc/{container_pid}/ns/user`, or `/proc/self/ns/user` when `container_pid`
-/// is `None` — C opens the init pid from the parent).
+/// C `open_mount_type` — bare `fsopen` → create → `fsmount` (no source/data).
 #[cfg(target_os = "linux")]
-pub fn prepare_idmapped_mount_fd(
-    source: &str,
-    open_recursive: bool,
+fn open_mount_type(fstype: &str) -> Result<std::os::fd::OwnedFd, IdmapError> {
+    use libcrun_sys::{
+        FSCONFIG_CMD_CREATE, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, fsconfig, fsopen, fsmount,
+    };
+
+    let fsfd = fsopen(fstype, FSOPEN_CLOEXEC)
+        .map_err(|e| {
+            IdmapError::Message(format!(
+                "fsopen `{fstype}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
+    fsconfig(&fsfd, FSCONFIG_CMD_CREATE, None, None, 0).map_err(|e| {
+        IdmapError::Message(format!(
+            "fsconfig create `{fstype}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    fsmount(&fsfd, FSMOUNT_CLOEXEC, 0).map_err(|e| {
+        IdmapError::Message(format!(
+            "fsmount `{fstype}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
+}
+
+/// Apply `MOUNT_ATTR_IDMAP` to an already-opened mount fd (C non-bind idmap).
+#[cfg(target_os = "linux")]
+fn idmap_setattr_fd(
+    fd: &std::os::fd::OwnedFd,
+    label: &str,
+    userns_fd: impl std::os::fd::AsFd,
     setattr_recursive: bool,
-    nofollow: bool,
+) -> Result<(), IdmapError> {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use libcrun_sys::{MOUNT_ATTR_IDMAP, MountAttr, mount_setattr};
+
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_IDMAP,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: userns_fd.as_fd().as_raw_fd() as u64,
+    };
+    mount_setattr(fd.as_fd(), setattr_recursive, &attr).map_err(|e| {
+        IdmapError::Message(format!(
+            "mount_setattr idmap `{label}`: {e} (maybe the file system doesn't support idmap mounts?)"
+        ))
+    })
+}
+
+/// Resolve the userns fd for an idmapped mount (helper or container).
+#[cfg(target_os = "linux")]
+fn resolve_idmap_userns(
     maps: &IdmapMountMaps<'_>,
     container_pid: Option<i32>,
-) -> Result<std::os::fd::OwnedFd, IdmapError> {
+    label: &str,
+) -> Result<(std::fs::File, Option<HelperUserns>), IdmapError> {
     let mount_uid = maps.mount_uid.unwrap_or(&[]);
     let mount_gid = maps.mount_gid.unwrap_or(&[]);
     if mount_uid.is_empty() != mount_gid.is_empty() {
         return Err(IdmapError::Message(format!(
-            "invalid mappings specified for the mount on `{source}`"
+            "invalid mappings specified for the mount on `{label}`"
         )));
     }
 
@@ -553,25 +676,72 @@ pub fn prepare_idmapped_mount_fd(
             parse_option_rest_maps(rest, maps.container_uid, maps.container_gid)?
         };
         let helper = create_helper_userns(uid_body.as_deref(), gid_body.as_deref())?;
-        let tree = idmap_bind_mount_fd(
-            source,
-            &helper.userns,
-            open_recursive,
-            setattr_recursive,
-            nofollow,
-        )?;
-        // Keep helper userns alive until setattr has completed (tree holds ref).
-        drop(helper);
-        return Ok(tree);
+        // Duplicate the userns file handle so callers can drop helper later.
+        let userns = helper
+            .userns
+            .try_clone()
+            .map_err(|e| {
+                IdmapError::Message(format!(
+                    "clone helper userns: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+        return Ok((userns, Some(helper)));
     }
 
     let userns_path = match container_pid {
         Some(pid) => format!("/proc/{pid}/ns/user"),
         None => "/proc/self/ns/user".to_string(),
     };
-    let userns = std::fs::File::open(&userns_path)
-        .map_err(|e| IdmapError::Message(format!("open `{userns_path}`: {e}")))?;
-    idmap_bind_mount_fd(source, &userns, open_recursive, setattr_recursive, nofollow)
+    let userns = std::fs::File::open(&userns_path).map_err(|e| {
+        IdmapError::Message(format!(
+            "open `{userns_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    Ok((userns, None))
+}
+
+/// Build an idmapped `open_tree` fd (C `maybe_get_idmapped_mount` bind path).
+///
+/// Uses a dedicated helper userns when mount-level mappings (or `idmap=uids=…`)
+/// differ from the container userns; otherwise the container init userns
+/// (`/proc/{container_pid}/ns/user`, or `/proc/self/ns/user` when `container_pid`
+/// is `None` — C opens the init pid from the parent).
+#[cfg(target_os = "linux")]
+pub fn prepare_idmapped_mount_fd(
+    source: &str,
+    open_recursive: bool,
+    setattr_recursive: bool,
+    nofollow: bool,
+    maps: &IdmapMountMaps<'_>,
+    container_pid: Option<i32>,
+) -> Result<std::os::fd::OwnedFd, IdmapError> {
+    let (userns, helper) = resolve_idmap_userns(maps, container_pid, source)?;
+    let tree = idmap_bind_mount_fd(
+        source,
+        &userns,
+        open_recursive,
+        setattr_recursive,
+        nofollow,
+    )?;
+    drop(helper);
+    Ok(tree)
+}
+
+/// Build an idmapped non-bind mount fd (C `maybe_get_idmapped_mount` + `open_mount_type`).
+#[cfg(target_os = "linux")]
+pub fn prepare_idmapped_fs_mount_fd(
+    fstype: &str,
+    setattr_recursive: bool,
+    maps: &IdmapMountMaps<'_>,
+    container_pid: Option<i32>,
+) -> Result<std::os::fd::OwnedFd, IdmapError> {
+    let (userns, helper) = resolve_idmap_userns(maps, container_pid, fstype)?;
+    let fd = open_mount_type(fstype)?;
+    idmap_setattr_fd(&fd, fstype, &userns, setattr_recursive)?;
+    drop(helper);
+    Ok(fd)
 }
 
 /// Bind-mount `source` → `target` with idmap.

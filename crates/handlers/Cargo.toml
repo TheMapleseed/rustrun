@@ -26,6 +26,7 @@ krun = []
 
 [dependencies]
 crun-oci-spec = { path = "../oci-spec" }
+crun-utils = { path = "../utils" }
 libcrun-sys = { path = "../libcrun-sys" }
 # Latest stable Wasmtime (C linked `libwasmtime.so` via dlopen).
 wasmtime = { version = "50.0.1", optional = true, default-features = false, features = [

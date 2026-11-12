@@ -50,8 +50,13 @@ pub fn apply_delegate_cgroup(
         delegate.trim_matches('/')
     );
     let abs = Path::new(CGROUP_ROOT).join(target.trim_start_matches('/'));
+    // C `crun_ensure_directory` → `create directory `%s``.
     fs::create_dir_all(&abs).map_err(|e| {
-        CgroupError::Message(format!("create delegate cgroup `{}`: {e}", abs.display()))
+        CgroupError::Message(format!(
+            "create directory `{}`: {}",
+            abs.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
     })?;
     move_process_to_cgroup(pid, &target, None)?;
     enable_controllers(&target)?;

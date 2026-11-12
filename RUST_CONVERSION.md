@@ -6,7 +6,14 @@ characteristics, and the security posture in [THREAT_MODEL.md](THREAT_MODEL.md)
 and [SECURITY.md](SECURITY.md).
 
 Status: **in progress**. Product default binary is Rust `crates/crun` (2026-11-11).
-Remaining work: threat-model sign-off, handler/bindings cutover, C deletion (M5).
+Milestone 3 (create/start/run/exec/linux path) **DONE** (2026-11-12) with
+threat-model checklist signed in `RUST_CONVERSION_TODO.md` M3.11.2.
+Milestone 4 **DONE** (2026-11-12). Milestone 5 **IN PROGRESS**: M5.2
+bindings + M5.5 packaging/docs + M5.6.4 threat review #2 landed; Automake
+no longer builds C CLI / C `libcrun.la` (Rust install + `libcrun-capi`).
+Remaining for exit: CRIU host-complete (M5.1.6/c), delete transitional C
+test library sources (M5.4.1b/3/4/5), fuzz keep-green note (M5.3),
+`make distcheck` (M5.4.7), full engine CI (M5.6.1), then M5.6.5.
 
 ### Locked product decision (2026-11-07)
 
@@ -33,6 +40,10 @@ Remaining work: threat-model sign-off, handler/bindings cutover, C deletion (M5)
   API. Prefer pure-Rust alternatives when available.
 - Existing C under `src/` remains until each area is **replaced**, then that
   C is deleted—not wrapped.
+- **Post full parity:** remove the **entire product C tree** (`src/libcrun/*.c`,
+  `src/*.c` CLI, libocispec product path). **Keep the original test suite**
+  (`tests/test_*.py`, `tests/tests_libcrun_*.c`, engine/OCI harnesses)
+  unchanged as the permanent parity bar. See TODO **M5.4**.
 
 ---
 
@@ -115,7 +126,7 @@ CLI (src/*.c)  →  libcrun public API (libcrun.h)
 
 ### Public library surface
 
-`src/libcrun/libcrun.h` is the **only** supported external C header. Opaque
+`tests/libcrun/libcrun.h` is the **only** supported external C header. Opaque
 handles, JSON crossing the boundary, trailing `libcrun_error_t *err`, and the
 lifecycle/status/checkpoint APIs defined there are the ABI contract to keep.
 

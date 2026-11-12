@@ -23,7 +23,11 @@ pub enum LoadError {
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LoadError::Io(e) => write!(f, "load: {e}"),
+            LoadError::Io(e) => write!(
+                f,
+                "load: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ),
             LoadError::Json(e) => write!(f, "load: `{e}`"),
         }
     }

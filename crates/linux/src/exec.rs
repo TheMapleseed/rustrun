@@ -36,7 +36,14 @@ fn env_map(process: &Process) -> HashMap<String, String> {
     // C `setup_environment` / `set_home_env`: HOME from passwd, else `/`.
     if map.get("HOME").map(|h| h.is_empty()).unwrap_or(true) {
         let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
-        let home = crun_utils::home_for_uid(uid).unwrap_or_else(|| "/".into());
+        let home = match crun_utils::home_for_uid(uid) {
+            Some(h) if !h.is_empty() => h,
+            _ => {
+                // C `libcrun_warning` when `set_home_env` fails.
+                eprintln!("cannot detect HOME environment variable, setting default");
+                "/".into()
+            }
+        };
         map.insert("HOME".into(), home);
     }
     map
@@ -50,7 +57,7 @@ fn env_map(process: &Process) -> HashMap<String, String> {
 pub fn setup_environment(
     process: &mut Process,
     container_uid: u32,
-    preserve_fds: u32,
+    listen_fds: u32,
     notify_socket: Option<&str>,
 ) -> Result<(), ExecError> {
     let mut env = process.env.take().unwrap_or_default();
@@ -71,16 +78,29 @@ pub fn setup_environment(
     });
     if home_missing {
         env.retain(|e| !e.starts_with("HOME="));
-        let home = crun_utils::home_for_uid(container_uid).unwrap_or_else(|| "/".into());
+        let home = match crun_utils::home_for_uid(container_uid) {
+            Some(h) if !h.is_empty() => h,
+            _ => {
+                // C `libcrun_warning` when `set_home_env` fails.
+                eprintln!("cannot detect HOME environment variable, setting default");
+                "/".into()
+            }
+        };
         env.push(format!("HOME={home}"));
     }
 
-    if preserve_fds > 0 {
+    // C: only when `context->listen_fds > 0` (socket activation), not for
+    // bare `--preserve-fds`.
+    if listen_fds > 0 {
         if !env.iter().any(|e| e.starts_with("LISTEN_PID=")) {
+            // C `libcrun_warning` when listen_fds > 0 and LISTEN_PID unset.
+            eprintln!("setting LISTEN_PID=1 since no previous configuration was found");
             env.push("LISTEN_PID=1".into());
         }
+        // C does not re-set LISTEN_FDS after clearenv; keep the activation
+        // count for the container (runc / sd_listen_fds consumers).
         if !env.iter().any(|e| e.starts_with("LISTEN_FDS=")) {
-            env.push(format!("LISTEN_FDS={preserve_fds}"));
+            env.push(format!("LISTEN_FDS={listen_fds}"));
         }
     }
 
@@ -89,7 +109,12 @@ pub fn setup_environment(
         env.push(format!("NOTIFY_SOCKET={path}"));
     }
 
-    libcrun_sys::clearenv().map_err(|e| ExecError::Message(format!("clearenv: {e}")))?;
+    libcrun_sys::clearenv().map_err(|e| {
+        ExecError::Message(format!(
+            "clearenv: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     for e in &env {
         let (k, v) = e
             .split_once('=')
@@ -99,8 +124,18 @@ pub fn setup_environment(
                 "environment variable is not specified".into(),
             ));
         }
-        libcrun_sys::setenv(k, v)
-            .map_err(|err| ExecError::Message(format!("setenv `{k}`: {err}")))?;
+        // C uses `putenv`; message is `putenv \`KEY=VAL\``.
+        libcrun_sys::setenv(k, v).map_err(|err| {
+            // C: `setenv HOME` / `setenv LISTEN_PID`; other keys via `putenv`.
+            let strerror = crun_utils::errno_message(err.raw_os_error());
+            if k == "HOME" {
+                ExecError::Message(format!("setenv HOME: {strerror}"))
+            } else if k == "LISTEN_PID" {
+                ExecError::Message(format!("setenv LISTEN_PID: {strerror}"))
+            } else {
+                ExecError::Message(format!("putenv `{e}`: {strerror}"))
+            }
+        })?;
     }
 
     process.env = Some(env);
@@ -111,7 +146,7 @@ pub fn setup_environment(
 pub fn setup_environment(
     _process: &mut Process,
     _container_uid: u32,
-    _preserve_fds: u32,
+    _listen_fds: u32,
     _notify_socket: Option<&str>,
 ) -> Result<(), ExecError> {
     Ok(())
@@ -123,6 +158,9 @@ pub struct ExecProcessOptions {
     /// Groups/uid/caps/`noNewPrivileges` already applied (C create path does
     /// this before the exec fifo wait so a paused init shows the final caps).
     pub security_already_applied: bool,
+    /// Use C `container_init` execve error text (`exec container process…`)
+    /// instead of the exec-entrypoint `exec \`path\`` form.
+    pub create_exec_error: bool,
 }
 
 /// `execve` the OCI process. Only returns if exec fails.
@@ -149,7 +187,7 @@ pub fn exec_process_with_options(
         .args
         .as_ref()
         .filter(|a| !a.is_empty())
-        .ok_or_else(|| ExecError::Message("process.args is empty".into()))?;
+        .ok_or_else(|| ExecError::Message("executable path not specified".into()))?;
 
     if let Some(ref rlimits) = process.rlimits {
         crate::rlimits::set_rlimits(rlimits).map_err(|e| ExecError::Message(e.to_string()))?;
@@ -157,18 +195,46 @@ pub fn exec_process_with_options(
     if let Some(score) = process.oom_score_adj {
         crate::sysctl::set_oom_score_adj(score).map_err(|e| ExecError::Message(e.to_string()))?;
     }
-    // C defaults umask to 0022 when `process.user.umask` is absent.
+    // C: umask only when `process.user` is set; default 0022 when umask omitted.
     #[cfg(target_os = "linux")]
-    {
-        let umask_bits = process.user.as_ref().and_then(|u| u.umask).unwrap_or(0o022);
+    if let Some(ref user) = process.user {
+        let umask_bits = user.umask.unwrap_or(0o022);
         libcrun_sys::rustix::process::umask(libcrun_sys::rustix::fs::Mode::from_raw_mode(
             umask_bits,
         ));
     }
 
-    let cwd = process.cwd.as_deref().unwrap_or("/");
-    // Try chdir before uid/gid switch (C); ignore failure and retry after.
-    let mut chdir_done = crate::chdir::safe_chdir(cwd).is_ok();
+    // C: soft chdir only when `process.cwd` is set.
+    let cwd_opt = process.cwd.as_deref().filter(|c| !c.is_empty());
+    let mut chdir_done = if let Some(cwd) = cwd_opt {
+        crate::chdir::safe_chdir(cwd).is_ok()
+    } else {
+        true
+    };
+
+    // C `setup_executable_path`: early lookup; soft-fail non-ENOENT for post-setuid retry.
+    let mut exec_path_early: Option<String> = None;
+    if !opts.security_already_applied {
+        let path_env = process.env.as_ref().and_then(|env| {
+            env.iter().find_map(|kv| kv.strip_prefix("PATH="))
+        });
+        match crun_utils::find_executable(&args[0], cwd_opt, path_env) {
+            Ok(p) => exec_path_early = Some(p),
+            Err(e)
+                if e.raw_os_error()
+                    == Some(libcrun_sys::rustix::io::Errno::NOENT.raw_os_error()) =>
+            {
+                let allow_raw = annotations.is_some_and(|a| {
+                    a.get("run.oci.handler")
+                        .is_some_and(|v| v.as_ref().is_some_and(|s| !s.is_empty()))
+                });
+                if !allow_raw {
+                    return Err(ExecError::Message(e.to_string()));
+                }
+            }
+            Err(_) => {}
+        }
+    }
 
     if !opts.security_already_applied {
         // Scheduler / ioprio need privileges (e.g. IOPRIO_CLASS_RT → CAP_SYS_ADMIN).
@@ -192,7 +258,8 @@ pub fn exec_process_with_options(
         }
         crate::descriptors::maybe_chown_std_streams(uid, gid)
             .map_err(|e| ExecError::Message(e.to_string()))?;
-        crate::caps::apply_process_security(process)
+        // Non-handler exec path: execve clears KEEPCAPS (C `no_exec=false`).
+        crate::caps::apply_process_security(process, false)
             .map_err(|e| ExecError::Message(e.to_string()))?;
     } else {
         crate::scheduler::apply_exec_cpu_affinity_final(process)
@@ -200,30 +267,32 @@ pub fn exec_process_with_options(
     }
 
     if !chdir_done {
-        crate::chdir::safe_chdir(cwd).map_err(|e| ExecError::Message(e.to_string()))?;
+        if let Some(cwd) = cwd_opt {
+            crate::chdir::safe_chdir(cwd).map_err(|e| ExecError::Message(e.to_string()))?;
+        }
         chdir_done = true;
     }
     debug_assert!(chdir_done);
 
     let env = env_map(process);
     let path_env = env.get("PATH").map(String::as_str);
-    // C `find_executable`: prefer resolving before exec so errors match C and
-    // relative argv0 is found via the container PATH (not the host).
-    let exec_path = match crun_utils::find_executable(&args[0], Some(cwd), path_env) {
-        Ok(p) => p,
-        Err(e) => {
-            // C retries after setuid when the first lookup failed for a reason
-            // other than ENOENT (e.g. NFS + CAP_DAC_OVERRIDE). We already dropped
-            // caps; surface the error. Custom handlers may pass argv0 as-is.
-            // C: custom handlers may pass argv0 even when `+x` is missing (e.g. wasm).
-            let allow_raw = annotations.is_some_and(|a| {
-                a.get("run.oci.handler")
-                    .is_some_and(|v| v.as_ref().is_some_and(|s| !s.is_empty()))
-            });
-            if allow_raw && !args[0].is_empty() {
-                args[0].clone()
-            } else {
-                return Err(ExecError::Message(e.to_string()));
+    // C: reuse early success, else retry after setuid (NFS / DAC_OVERRIDE).
+    let exec_path = if let Some(p) = exec_path_early {
+        p
+    } else {
+        match crun_utils::find_executable(&args[0], cwd_opt, path_env) {
+            Ok(p) => p,
+            Err(e) => {
+                // C: custom handlers may pass argv0 even when `+x` is missing (e.g. wasm).
+                let allow_raw = annotations.is_some_and(|a| {
+                    a.get("run.oci.handler")
+                        .is_some_and(|v| v.as_ref().is_some_and(|s| !s.is_empty()))
+                });
+                if allow_raw && !args[0].is_empty() {
+                    args[0].clone()
+                } else {
+                    return Err(ExecError::Message(e.to_string()));
+                }
             }
         }
     };
@@ -242,15 +311,37 @@ pub fn exec_process_with_options(
     cmd.current_dir(".");
 
     let err = cmd.exec();
-    Err(ExecError::Message(format!("exec `{exec_path}`: {err}")))
+    let errno = err.raw_os_error().unwrap_or(0);
+    let strerror = crun_utils::errno_message(errno);
+    if opts.create_exec_error {
+        // C `container_init` + `crun_error_write_warning_and_release`:
+        // `msg: strerror` (podman matches `no such file or directory` → 127).
+        if errno == libcrun_sys::rustix::io::Errno::NOENT.raw_os_error() {
+            Err(ExecError::Message(format!(
+                "exec container process (missing dynamic library?) `{exec_path}`: {strerror}"
+            )))
+        } else {
+            Err(ExecError::Message(format!(
+                "exec container process `{exec_path}`: {strerror}"
+            )))
+        }
+    } else {
+        // C `libcrun_fail_with_error`: log `exec \`path\`: strerror`.
+        Err(ExecError::Message(format!("exec `{exec_path}`: {strerror}")))
+    }
 }
 
 /// Close fds ≥ `preserve_fds + 3` before exec (C `mark_or_close_fds_ge_than`).
 #[cfg(target_os = "linux")]
 pub fn close_preserved_fds(preserve_fds: u32, close_now: bool) -> Result<(), ExecError> {
     let n = (preserve_fds as i32).saturating_add(3);
-    libcrun_sys::mark_or_close_fds_ge(n, close_now)
-        .map_err(|e| ExecError::Message(format!("close fds ≥ {n}: {e}")))
+    // C `mark_or_close_fds_ge_than`: primary path is `close_range from `%d``.
+    libcrun_sys::mark_or_close_fds_ge(n, close_now).map_err(|e| {
+        ExecError::Message(format!(
+            "close_range from `{n}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]

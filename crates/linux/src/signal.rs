@@ -1,7 +1,10 @@
 //! Signal name parsing and process kill helpers (safe rustix).
 //!
-//! Parity target: C `str2sig` in `signals.perf` / `signals.c`.
+//! Parity target: C `str2sig` in `signals.perf` / `signals.c`,
+//! `libcrun_kill_linux` in `linux.c`.
 
+use crun_status::{StatusFile, check_pid_valid_result};
+use libcrun_sys::rustix::io::Errno;
 use libcrun_sys::rustix::process::{self, Pid, Signal};
 
 #[derive(Debug)]
@@ -15,13 +18,33 @@ impl std::fmt::Display for SignalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SignalError::Unknown(s) => write!(f, "unknown signal `{s}`"),
-            SignalError::Kill(e) => write!(f, "kill: {e}"),
+            SignalError::Kill(e) => write!(
+                f,
+                "kill: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ),
             SignalError::Message(m) => write!(f, "{m}"),
         }
     }
 }
 
 impl std::error::Error for SignalError {}
+
+impl SignalError {
+    /// True when the target process is already gone (C ESRCH soft-ignore paths).
+    pub fn is_gone(&self) -> bool {
+        match self {
+            SignalError::Kill(e) if *e == Errno::SRCH => true,
+            SignalError::Message(m) => {
+                // C: `process not running` / `kill container` with ESRCH.
+                let srch = crun_utils::errno_message(Errno::SRCH.raw_os_error());
+                (m.starts_with("process not running:") || m.starts_with("kill container:"))
+                    && m.ends_with(srch.as_str())
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Fixed realtime bounds from C `signals.perf` (not glibc `SIGRTMIN()`).
 const RTMIN: i32 = 34;
@@ -146,6 +169,92 @@ pub fn kill_pid(pid: i64, sig: Signal) -> Result<(), SignalError> {
         return Err(SignalError::Message(format!("invalid pid `{pid}`")));
     };
     process::kill_process(pid, sig).map_err(SignalError::Kill)
+}
+
+/// Fallback `kill(2)` path (C `libcrun_kill_linux_no_pidfd`).
+fn kill_linux_no_pidfd(
+    status: &StatusFile,
+    check_pid: bool,
+    sig: Signal,
+) -> Result<(), SignalError> {
+    if check_pid {
+        match check_pid_valid_result(status) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(SignalError::Message(format!(
+                    "kill container: {}",
+                    crun_utils::errno_message(Errno::SRCH.raw_os_error())
+                )));
+            }
+            Err(e) => return Err(SignalError::Message(e.to_string())),
+        }
+    }
+    kill_pid(status.pid, sig).map_err(|e| match e {
+        SignalError::Kill(err) => SignalError::Message(format!(
+            "kill container: {}",
+            crun_utils::errno_message(err.raw_os_error())
+        )),
+        other => other,
+    })
+}
+
+/// Signal the container init with pidfd + starttime validation (C `libcrun_kill_linux`).
+pub fn kill_linux(status: &StatusFile, sig: Signal) -> Result<(), SignalError> {
+    #[cfg(target_os = "linux")]
+    {
+        if status.pid <= 0 || status.pid > i32::MAX as i64 {
+            return Err(SignalError::Message(format!(
+                "process not running: {}",
+                crun_utils::errno_message(Errno::SRCH.raw_os_error())
+            )));
+        }
+        let pid = status.pid as i32;
+        match libcrun_sys::pidfd_open(pid, 0) {
+            Err(e) if e == Errno::NOSYS => return kill_linux_no_pidfd(status, true, sig),
+            // Kernels < 6.16 return EINVAL, newer ENOENT, when pid is not a
+            // thread-group leader (reused). Map to ESRCH like C.
+            Err(e) if e == Errno::SRCH || e == Errno::NOENT || e == Errno::INVAL => {
+                return Err(SignalError::Message(format!(
+                    "process not running: {}",
+                    crun_utils::errno_message(Errno::SRCH.raw_os_error())
+                )));
+            }
+            Err(e) => {
+                return Err(SignalError::Message(format!(
+                    "open pidfd: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
+            }
+            Ok(pidfd) => {
+                match check_pid_valid_result(status) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(SignalError::Message(format!(
+                            "kill container: {}",
+                            crun_utils::errno_message(Errno::SRCH.raw_os_error())
+                        )));
+                    }
+                    Err(e) => return Err(SignalError::Message(e.to_string())),
+                }
+                match libcrun_sys::pidfd_send_signal(&pidfd, sig.as_raw()) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e == Errno::NOSYS => {
+                        return kill_linux_no_pidfd(status, false, sig);
+                    }
+                    Err(e) => {
+                        return Err(SignalError::Message(format!(
+                            "send signal to pidfd: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        kill_linux_no_pidfd(status, true, sig)
+    }
 }
 
 /// Best-effort: signal every pid listed in a cgroup `cgroup.procs` file.

@@ -25,9 +25,11 @@ Subset of the C `libcrun_run_linux_container` graph used by the product Rust pat
 - Notify: host binds `NOTIFY_SOCKET`; waits for `READY=1` when requested.
 - Terminal: child sends master fd over console socket; parent proxies with `RingBuffer`.
 
-## Still thinner than C
+## Parity notes (vs historical C)
 
-- Prefork / `LIBCRUN_RUN_OPTIONS_*` keep modes
-- Full epoll edge toggles on the pty channel
-- `open_proc_mounts_in_pidns` (fsopen/fsmount) for delayed pidns `/proc`
-- Handler / seccomp-notify steward processes (Milestone 4)
+Most create/run/exec sync and wait paths are at C parity on the Rust product
+binary (prefork/keep, terminal epoll + signalfd/notify/seccomp-notify drain,
+early pidns fork, OPEN_TREE namespace, hooks via `run_hook_process`). Remaining
+product gaps are tracked under Milestone 4–5 (handler dynload plugins, CRIU
+nested-netns harness, bindings, C tree removal)—not as missing create graph
+nodes.

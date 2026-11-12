@@ -59,8 +59,13 @@ fn absolute_cgroup(rel: &str) -> PathBuf {
 
 fn read_controllers_at(rel: &str) -> Result<Vec<String>, CgroupError> {
     let path = absolute_cgroup(rel).join("cgroup.controllers");
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| CgroupError::Message(format!("read `{}`: {e}", path.display())))?;
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        CgroupError::Message(format!(
+            "open `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(raw
         .split_whitespace()
         .filter(|s| !s.is_empty())
@@ -77,6 +82,17 @@ fn write_cgroup_file(path: &Path, data: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+fn write_cgroup_err(path: &Path, e: &std::io::Error) -> CgroupError {
+    // Prefer `write to` (post-open); open failures still use C open-for-writing text.
+    let msg = crun_utils::errno_message(e.raw_os_error().unwrap_or(0));
+    match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+            CgroupError::Message(format!("open `{}` for writing: {msg}", path.display()))
+        }
+        _ => CgroupError::Message(format!("write to `{}`: {msg}", path.display())),
+    }
+}
+
 /// C `maybe_make_cgroup_threaded` — convert domain→threaded up the parents.
 pub fn maybe_make_cgroup_threaded(rel: &str) -> Result<(), CgroupError> {
     let path = rel.trim_matches('/');
@@ -88,8 +104,9 @@ pub fn maybe_make_cgroup_threaded(rel: &str) -> Result<(), CgroupError> {
         Ok(c) => c.trim().to_string(),
         Err(e) => {
             return Err(CgroupError::Message(format!(
-                "read `{}`: {e}",
-                type_path.display()
+                "open `{}`: {}",
+                type_path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             )));
         }
     };
@@ -101,8 +118,7 @@ pub fn maybe_make_cgroup_threaded(rel: &str) -> Result<(), CgroupError> {
     {
         maybe_make_cgroup_threaded(parent)?;
     }
-    write_cgroup_file(&type_path, "threaded")
-        .map_err(|e| CgroupError::Message(format!("write `{}`: {e}", type_path.display())))?;
+    write_cgroup_file(&type_path, "threaded").map_err(|e| write_cgroup_err(&type_path, &e))?;
     Ok(())
 }
 
@@ -132,20 +148,18 @@ fn write_subtree_control(rel: &str, controllers: &[String]) -> Result<(), Cgroup
             // Unexpected errors propagate (C `write_controller_file`).
             match errno {
                 Some(EPERM) | Some(EACCES) | Some(EBUSY) | Some(ENOENT) | Some(EOPNOTSUPP) => {}
-                Some(EINVAL) => {
-                    return Err(CgroupError::Message(format!(
-                        "enable controllers `{batch}`: {e}"
-                    )));
-                }
                 _ => {
+                    // C `crun_error_wrap(..., "enable controllers `%s`")`.
                     return Err(CgroupError::Message(format!(
-                        "enable controllers `{batch}`: {e}"
+                        "enable controllers `{batch}`: {}",
+                        write_cgroup_err(&path, &e)
                     )));
                 }
             }
             if errno == Some(ENOENT) && !path.exists() {
                 return Err(CgroupError::Message(format!(
-                    "enable controllers `{batch}`: {e}"
+                    "enable controllers `{batch}`: {}",
+                    write_cgroup_err(&path, &e)
                 )));
             }
             if errno == Some(EOPNOTSUPP) {
@@ -231,8 +245,9 @@ pub fn enable_controllers(rel_path: &str) -> Result<(), CgroupError> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 return Err(CgroupError::Message(format!(
-                    "create `{}`: {e}",
-                    abs.display()
+                    "create directory `{}`: {}",
+                    abs.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
                 )));
             }
         }
@@ -257,7 +272,11 @@ fn ensure_cgroup_dir(rel_path: &str, mode: CgroupMode) -> Result<(), CgroupError
                 let dir = Path::new(CGROUP_ROOT).join(sub).join(trimmed);
                 if Path::new(CGROUP_ROOT).join(sub).is_dir() {
                     fs::create_dir_all(&dir).map_err(|e| {
-                        CgroupError::Message(format!("create `{}`: {e}", dir.display()))
+                        CgroupError::Message(format!(
+                            "create directory `{}`: {}",
+                            dir.display(),
+                            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                        ))
                     })?;
                     // C `enter_cgroup_v1_subsystem` after mkdir.
                     crate::setup::maybe_init_v1_subsystem(sub, &dir)?;

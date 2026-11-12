@@ -85,8 +85,13 @@ impl RuntimeContext {
         if let Some(ref bundle) = self.bundle.clone() {
             let abs = absolute_path(Path::new(bundle))?;
             self.bundle = Some(abs.to_string_lossy().into_owned());
-            std::env::set_current_dir(&abs)
-                .map_err(|e| Error::Message(format!("chdir `{}` failed: {e}", abs.display())))?;
+            std::env::set_current_dir(&abs).map_err(|e| {
+                Error::Message(format!(
+                    "chdir to `{}`: {}",
+                    abs.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
         } else {
             let cwd = std::env::current_dir()?;
             self.bundle = Some(cwd.to_string_lossy().into_owned());
@@ -114,6 +119,8 @@ impl RuntimeContext {
         };
         let config_path = bundle.join(config_name);
         let container = Container::from_file(&config_path)?;
+        // C `libcrun_container_restore` calls `check_config_file` before CRIU.
+        crate::create::check_config_file(self, &container, &bundle)?;
 
         let state_dir = store.state_dir(id)?;
         fs::create_dir_all(&state_dir)?;
@@ -314,9 +321,19 @@ fn restore_with_systemd_proxy(
 
     let (r, w): (OwnedFd, OwnedFd) =
         libcrun_sys::rustix::pipe::pipe_with(libcrun_sys::rustix::pipe::PipeFlags::CLOEXEC)
-            .map_err(|e| Error::Message(format!("restore proxy pipe: {e}")))?;
+            .map_err(|e| {
+                Error::Message(format!(
+                    "pipe: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
 
-    let proxy_pid = match fork().map_err(|e| Error::Message(format!("restore proxy fork: {e}")))? {
+    let proxy_pid = match fork().map_err(|e| {
+        Error::Message(format!(
+            "fork: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })? {
         ForkResult::Parent(pid) => {
             drop(r);
             pid.as_raw_nonzero().get()
@@ -442,8 +459,14 @@ fn write_restore_seccomp_bpf(container: &Container, state_dir: &Path) -> Result<
         crate::annotations::seccomp_fail_unknown_syscall(container.spec.annotations.as_ref());
     let bpf = crun_seccomp::export_seccomp_bpf(seccomp, fail_unknown)
         .map_err(|e| Error::Message(e.to_string()))?;
-    fs::write(state_dir.join("seccomp.bpf"), bpf)
-        .map_err(|e| Error::Message(format!("write `{}/seccomp.bpf`: {e}", state_dir.display())))?;
+    let bpf_path = state_dir.join("seccomp.bpf");
+    fs::write(&bpf_path, bpf).map_err(|e| {
+        Error::Message(format!(
+            "open `{}` for writing: {}",
+            bpf_path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
 }
 
@@ -576,8 +599,12 @@ fn collect_dump_externals(container: &Container) -> Result<Vec<String>> {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::MetadataExt;
-            let meta = fs::metadata(path)
-                .map_err(|e| Error::Message(format!("unable to stat(): `{path}`: {e}")))?;
+            let meta = fs::metadata(path).map_err(|e| {
+                Error::Message(format!(
+                    "unable to stat(): `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
             out.push(format!("{prefix}[{}]:{key}", meta.ino()));
         }
         #[cfg(not(target_os = "linux"))]
@@ -682,7 +709,12 @@ fn collect_namespace_inherit_fds(container: &Container) -> Result<Vec<(i32, Stri
         let file = OpenOptions::new()
             .read(true)
             .open(path)
-            .map_err(|e| Error::Message(format!("unable to open(): `{path}`: {e}")))?;
+            .map_err(|e| {
+                Error::Message(format!(
+                    "unable to open(): `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
         // Must not be CLOEXEC so criu swrk inherits it (rust-criu docs).
         let fd = file.into_raw_fd();
         out.push((fd, key.to_string()));
@@ -788,19 +820,37 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
     let mut main = Some(child);
     let mut exit_code = 0i32;
     // Same signalfd drain as create `wait_for_process` (C restore wait path).
-    libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
-    let sfd =
-        libcrun_sys::create_signalfd().map_err(|e| Error::Message(format!("signalfd: {e}")))?;
+    libcrun_sys::block_all_signals().map_err(|e| {
+        Error::Message(format!(
+            "sigprocmask: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let sfd = libcrun_sys::create_signalfd().map_err(|e| {
+        Error::Message(format!(
+            "signalfd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
         Ok(true) => return Ok(exit_code),
         Ok(false) => {}
         Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
-        Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
+        Err(e) => {
+            return Err(Error::Message(format!(
+                "waitpid: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            )));
+        }
     }
     loop {
-        let signo = libcrun_sys::read_signalfd_signo(&sfd)
-            .map_err(|e| Error::Message(format!("read signalfd: {e}")))?;
+        let signo = libcrun_sys::read_signalfd_signo(&sfd).map_err(|e| {
+            Error::Message(format!(
+                "read from signalfd: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         let Some(sig) = Signal::from_named_raw(signo as i32) else {
             continue;
         };
@@ -809,7 +859,12 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
                 Ok(true) => return Ok(exit_code),
                 Ok(false) => {}
                 Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
-                Err(e) => return Err(Error::Message(format!("waitpid: {e}"))),
+                Err(e) => {
+                    return Err(Error::Message(format!(
+                        "waitpid: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    )));
+                }
             }
         } else if sig != Signal::WINCH {
             if let Some(target) = main {

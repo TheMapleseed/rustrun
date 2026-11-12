@@ -168,7 +168,7 @@ pub fn enter_systemd(
     } else {
         Connection::system()
     }
-    .map_err(|e| CgroupError::Message(format!("systemd bus connect: {e}")))?;
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
     let proxy = zbus::blocking::Proxy::new(
         &conn,
@@ -176,7 +176,7 @@ pub fn enter_systemd(
         "/org/freedesktop/systemd1",
         "org.freedesktop.systemd1.Manager",
     )
-    .map_err(|e| CgroupError::Message(format!("systemd proxy: {e}")))?;
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
     fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
         OwnedValue::try_from(v.into())
@@ -196,7 +196,8 @@ pub fn enter_systemd(
     ];
 
     append_resource_props(&mut owned_props, resources, &missing)?;
-    let devices_via_bpf = append_device_props(&mut owned_props, &scope, resources, &missing)?;
+    let devices_via_bpf =
+        append_device_props(&mut owned_props, &scope, resources, &missing, false)?;
     append_annotation_props(&mut owned_props, annotations)?;
 
     // Keep OwnedValues alive for the duration of the call.
@@ -213,7 +214,8 @@ pub fn enter_systemd(
     let _job: OwnedObjectPath = proxy
         .call("StartTransientUnit", &(scope.as_str(), "fail", props, aux))
         .map_err(|e| {
-            let msg = format!("StartTransientUnit `{scope}`: {e}");
+            // C `sd-bus call: %s` (D-Bus error message / name).
+            let msg = format!("sd-bus call: {e}");
             maybe_register_missing_property(state_dir, &msg);
             CgroupError::Message(msg)
         })?;
@@ -222,8 +224,13 @@ pub fn enter_systemd(
     if let Some(sub) = subgroup.filter(|s| !s.is_empty() && *s != ".") {
         let sub_path = format!("{}/{}", path.trim_end_matches('/'), sub.trim_matches('/'));
         let abs = format!("{}{}", crate::mode::CGROUP_ROOT, sub_path);
-        std::fs::create_dir_all(&abs)
-            .map_err(|e| CgroupError::Message(format!("create systemd subgroup `{abs}`: {e}")))?;
+        // C `crun_ensure_directory` → `create directory `%s``.
+        std::fs::create_dir_all(&abs).map_err(|e| {
+            CgroupError::Message(format!(
+                "create directory `{abs}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         crate::move_pid::move_process_to_cgroup(pid, &sub_path, None)?;
         path = sub_path;
     }
@@ -238,19 +245,34 @@ pub fn enter_systemd(
             let _ = update_cgroup_resources(&path, res);
         }
     }
+
+    // C post-StartTransientUnit: check the scope (not the delegate subgroup)
+    // for freeze, then verify systemd attached the device BPF filter there.
+    let scope_path = get_cgroup_scope_path(&path, &scope).unwrap_or_else(|| path.clone());
+    crate::freezer::ensure_not_frozen(&scope_path)?;
+    if devices_via_bpf {
+        crate::devices_ebpf::verify_ebpf_device_filter_installed(&scope_path)?;
+    }
+
     Ok(SystemdCgroupStatus { path, scope })
 }
 
 /// Append `BPFProgram` or `DeviceAllow` properties (C `add_bpf_program` / `append_devices`).
 ///
-/// Returns `true` when devices were set via `BPFProgram` (caller should not
-/// re-apply the device eBPF filter on the cgroup path).
+/// Returns `true` when devices were handled via `BPFProgram` (or marked handled
+/// on update with no device list — C `*devices_set = true`) so the caller
+/// should not re-apply the device eBPF filter on the cgroup path.
+///
+/// When `is_update` is true and `resources.devices` is omitted/empty, skip
+/// pinning and DeviceAllow entirely (C `add_bpf_program` + `append_resources`
+/// gate: do not touch device policy on memory/CPU-only updates).
 #[cfg(all(feature = "systemd", target_os = "linux"))]
 fn append_device_props(
     props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
     scope: &str,
     resources: Option<&LinuxResources>,
     missing: &[String],
+    is_update: bool,
 ) -> Result<bool, CgroupError> {
     use zbus::zvariant::{OwnedValue, Value};
 
@@ -265,14 +287,33 @@ fn append_device_props(
     let device_rules: &[crun_oci_spec::LinuxDeviceCgroup] = res.devices.as_deref().unwrap_or(&[]);
 
     // Prefer BPFProgram when possible (C `add_bpf_program`).
-    if can_use_bpf_program(missing)?
-        && let Ok(pin_path) =
+    if can_use_bpf_program(missing)? {
+        if is_update {
+            if device_rules.is_empty() {
+                // C: `*devices_set = true; return 0;` — leave existing pin alone.
+                return Ok(true);
+            }
+            // C update: compare to pinned program; refuse real changes.
+            if crate::devices_ebpf::systemd_bpf_devices_unchanged(scope, device_rules)? {
+                return Ok(true);
+            }
+            return Err(CgroupError::Message(
+                "updating device access list not supported when using BPFProgram".into(),
+            ));
+        }
+        if let Ok(pin_path) =
             crate::devices_ebpf::pin_devices_program_for_systemd(scope, device_rules)
-    {
-        let path_s = pin_path.to_string_lossy().into_owned();
-        let entries: Vec<(String, String)> = vec![("device".into(), path_s)];
-        props.push(("BPFProgram".into(), ov(entries)?));
-        return Ok(true);
+        {
+            let path_s = pin_path.to_string_lossy().into_owned();
+            let entries: Vec<(String, String)> = vec![("device".into(), path_s)];
+            props.push(("BPFProgram".into(), ov(entries)?));
+            return Ok(true);
+        }
+    }
+
+    // C `append_resources`: DeviceAllow only when `!devices_set && (!is_update || devices)`.
+    if is_update && device_rules.is_empty() {
+        return Ok(false);
     }
 
     append_device_allow_props(device_rules, props)?;
@@ -285,6 +326,7 @@ fn append_device_props(
     _scope: &str,
     _resources: Option<&LinuxResources>,
     _missing: &[String],
+    _is_update: bool,
 ) -> Result<bool, CgroupError> {
     Ok(false)
 }
@@ -1005,7 +1047,7 @@ pub fn update_systemd_resources(
     } else {
         Connection::system()
     }
-    .map_err(|e| CgroupError::Message(format!("systemd bus connect: {e}")))?;
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
     let proxy = zbus::blocking::Proxy::new(
         &conn,
@@ -1013,11 +1055,12 @@ pub fn update_systemd_resources(
         "/org/freedesktop/systemd1",
         "org.freedesktop.systemd1.Manager",
     )
-    .map_err(|e| CgroupError::Message(format!("systemd proxy: {e}")))?;
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
     let mut owned_props: Vec<(String, OwnedValue)> = Vec::new();
     append_resource_props(&mut owned_props, Some(resources), &missing)?;
-    let devices_via_bpf = append_device_props(&mut owned_props, scope, Some(resources), &missing)?;
+    let devices_via_bpf =
+        append_device_props(&mut owned_props, scope, Some(resources), &missing, true)?;
 
     // Runtime=true: apply immediately (C `sb` append with 1).
     let props: Vec<(&str, Value<'_>)> = owned_props
@@ -1032,7 +1075,7 @@ pub fn update_systemd_resources(
     let _: () = proxy
         .call("SetUnitProperties", &(scope, true, props))
         .map_err(|e| {
-            let msg = format!("SetUnitProperties `{scope}`: {e}");
+            let msg = format!("sd-bus call: {e}");
             maybe_register_missing_property(state_dir, &msg);
             CgroupError::Message(msg)
         })?;
@@ -1063,7 +1106,7 @@ pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError>
     } else {
         Connection::system()
     }
-    .map_err(|e| CgroupError::Message(format!("systemd bus connect: {e}")))?;
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
     let proxy = zbus::blocking::Proxy::new(
         &conn,
@@ -1071,14 +1114,14 @@ pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError>
         "/org/freedesktop/systemd1",
         "org.freedesktop.systemd1.Manager",
     )
-    .map_err(|e| CgroupError::Message(format!("systemd proxy: {e}")))?;
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
     let stop_result = proxy.call("StopUnit", &(scope, "replace"));
     // C unlinks the BPF pin after StopUnit regardless of stop errors.
     #[cfg(target_os = "linux")]
     crate::devices_ebpf::unlink_bpfprog_for_scope(scope);
     let _job: OwnedObjectPath =
-        stop_result.map_err(|e| CgroupError::Message(format!("StopUnit `{scope}`: {e}")))?;
+        stop_result.map_err(|e| CgroupError::Message(format!("sd-bus call: {e}")))?;
     Ok(())
 }
 

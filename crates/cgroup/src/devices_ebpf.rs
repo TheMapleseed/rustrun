@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crun_oci_spec::LinuxDeviceCgroup;
 use libcrun_sys::{
-    BpfInsn, bpf_obj_pin, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device,
+    BpfInsn, bpf_obj_get, bpf_obj_pin, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device,
+    bpf_prog_query_cgroup_device, bpf_prog_xlated_bytes,
 };
 
 use crate::mode::CgroupError;
@@ -311,10 +312,11 @@ pub fn write_devices_resources_v2(
 ) -> Result<(), CgroupError> {
     let program = build_program(devices);
     let prog = bpf_prog_load_cgroup_device(&program.insns).map_err(|(e, log)| {
+        let msg = crun_utils::errno_message(e.raw_os_error());
         if log.is_empty() {
-            CgroupError::Message(format!("bpf create: {e}"))
+            CgroupError::Message(format!("bpf create: {msg}"))
         } else {
-            CgroupError::Message(format!("bpf create `{log}`: {e}"))
+            CgroupError::Message(format!("bpf create `{log}`: {msg}"))
         }
     })?;
 
@@ -326,9 +328,19 @@ pub fn write_devices_resources_v2(
             | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
         libcrun_sys::rustix::fs::Mode::empty(),
     )
-    .map_err(|e| CgroupError::Message(format!("open `{}`: {e}", cgroup_dir.display())))?;
-    bpf_prog_attach_cgroup_device(&prog, dir.as_raw_fd())
-        .map_err(|e| CgroupError::Message(format!("bpf attach: {e}")))?;
+    .map_err(|e| {
+        CgroupError::Message(format!(
+            "open `{}`: {}",
+            cgroup_dir.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    bpf_prog_attach_cgroup_device(&prog, dir.as_raw_fd()).map_err(|e| {
+        CgroupError::Message(format!(
+            "bpf attach: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(())
 }
 
@@ -364,6 +376,39 @@ pub fn has_bpf_fs() -> bool {
     libcrun_sys::has_bpf_fs()
 }
 
+/// Confirm systemd attached at least one `BPF_CGROUP_DEVICE` program on the
+/// scope cgroup (C `verify_ebpf_device_filter_installed`).
+pub fn verify_ebpf_device_filter_installed(cgroup_path: &str) -> Result<(), CgroupError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+
+    let trimmed = cgroup_path.trim_start_matches('/');
+    let full = Path::new(crate::mode::CGROUP_ROOT).join(trimmed);
+    let full_s = full.display().to_string();
+    let dir = open(
+        &full,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        CgroupError::Message(format!(
+            "open `{full_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let progs = bpf_prog_query_cgroup_device(dir.as_raw_fd()).map_err(|e| {
+        CgroupError::Message(format!(
+            "bpf query: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    if progs.is_empty() {
+        return Err(CgroupError::Message(format!(
+            "systemd failed to install eBPF device filter on cgroup `{full_s}`"
+        )));
+    }
+    Ok(())
+}
+
 /// Pin path for a systemd scope (C `bpfprog_path_from_scope`).
 pub fn bpfprog_path_from_scope(scope: &str) -> PathBuf {
     let flat: String = scope
@@ -381,6 +426,83 @@ pub fn unlink_bpfprog_for_scope(scope: &str) {
     let _ = std::fs::remove_file(bpfprog_path_from_scope(scope));
 }
 
+fn program_insns_bytes(insns: &[BpfInsn]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(std::mem::size_of_val(insns));
+    for insn in insns {
+        out.push(insn.code);
+        out.push(insn.regs);
+        out.extend_from_slice(&insn.off.to_ne_bytes());
+        out.extend_from_slice(&insn.imm.to_ne_bytes());
+    }
+    out
+}
+
+fn read_pinned_xlated(path: &Path) -> Result<Vec<u8>, CgroupError> {
+    let prog = bpf_obj_get(path).map_err(|e| {
+        CgroupError::Message(format!(
+            "bpf get `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    bpf_prog_xlated_bytes(&prog).map_err(|e| {
+        CgroupError::Message(format!(
+            "bpf get info `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
+}
+
+fn load_and_read_xlated(insns: &[BpfInsn], pin: &Path) -> Result<Vec<u8>, CgroupError> {
+    let _ = std::fs::remove_file(pin);
+    let prog = bpf_prog_load_cgroup_device(insns).map_err(|(e, log)| {
+        let msg = crun_utils::errno_message(e.raw_os_error());
+        if log.is_empty() {
+            CgroupError::Message(format!("bpf create: {msg}"))
+        } else {
+            CgroupError::Message(format!("bpf create `{log}`: {msg}"))
+        }
+    })?;
+    bpf_obj_pin(&prog, pin).map_err(|e| {
+        CgroupError::Message(format!(
+            "bpf pin to `{}`: {}",
+            pin.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let bytes = read_pinned_xlated(pin);
+    let _ = std::fs::remove_file(pin);
+    bytes
+}
+
+/// True when the device list matches the pinned systemd BPFProgram (C
+/// `libcrun_ebpf_cmp_programs` path inside `add_bpf_program` update).
+///
+/// Returns `Ok(true)` when unchanged, `Ok(false)` when different (caller must
+/// error — systemd cannot replace `BPFProgram`). Missing pin → `Ok(false)`.
+pub fn systemd_bpf_devices_unchanged(
+    scope: &str,
+    devices: &[LinuxDeviceCgroup],
+) -> Result<bool, CgroupError> {
+    let path = bpfprog_path_from_scope(scope);
+    let loaded = match read_pinned_xlated(&path) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    };
+    let program = build_program(devices);
+    let raw = program_insns_bytes(&program.insns);
+    if raw == loaded {
+        return Ok(true);
+    }
+    // Some arches rewrite the program on load; compare xlated vs xlated (C).
+    let tmp = Path::new(SYS_FS_BPF)
+        .join("crun")
+        .join(std::process::id().to_string());
+    let new_xlated = load_and_read_xlated(&program.insns, &tmp)?;
+    Ok(new_xlated == loaded)
+}
+
 /// Pin a device eBPF program for systemd `BPFProgram=` (C `add_bpf_program`).
 ///
 /// Loads and pins under `/sys/fs/bpf/crun/<flat_scope>` without attaching;
@@ -394,22 +516,33 @@ pub fn pin_devices_program_for_systemd(
     }
     // C `CRUN_BPF_DIR` = `SYS_FS_BPF "/crun"`.
     let crun_bpf_dir = Path::new(SYS_FS_BPF).join("crun");
-    std::fs::create_dir_all(&crun_bpf_dir)
-        .map_err(|e| CgroupError::Message(format!("mkdir `{}`: {e}", crun_bpf_dir.display())))?;
+    std::fs::create_dir_all(&crun_bpf_dir).map_err(|e| {
+        CgroupError::Message(format!(
+            "mkdir `{}`: {}",
+            crun_bpf_dir.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
 
     let path = bpfprog_path_from_scope(scope);
     let _ = std::fs::remove_file(&path);
 
     let program = build_program(devices);
     let prog = bpf_prog_load_cgroup_device(&program.insns).map_err(|(e, log)| {
+        let msg = crun_utils::errno_message(e.raw_os_error());
         if log.is_empty() {
-            CgroupError::Message(format!("bpf create: {e}"))
+            CgroupError::Message(format!("bpf create: {msg}"))
         } else {
-            CgroupError::Message(format!("bpf create `{log}`: {e}"))
+            CgroupError::Message(format!("bpf create `{log}`: {msg}"))
         }
     })?;
-    bpf_obj_pin(&prog, &path)
-        .map_err(|e| CgroupError::Message(format!("bpf pin to `{}`: {e}", path.display())))?;
+    bpf_obj_pin(&prog, &path).map_err(|e| {
+        CgroupError::Message(format!(
+            "bpf pin to `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(path)
 }
 

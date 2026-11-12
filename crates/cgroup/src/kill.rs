@@ -47,7 +47,10 @@ pub fn cgroup_killall_path(cgroup_path: &str, signal: Signal) -> Result<(), Cgro
                 Ok(()) => {}
                 Err(e) if e == libcrun_sys::rustix::io::Errno::SRCH => {}
                 Err(e) => {
-                    return Err(CgroupError::Message(format!("kill process `{pid}`: {e}")));
+                    return Err(CgroupError::Message(format!(
+                        "kill process `{pid}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    )));
                 }
             }
         }

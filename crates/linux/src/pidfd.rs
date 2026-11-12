@@ -36,12 +36,24 @@ pub fn handle_pidfd_receiver(
     if path.is_empty() {
         return Ok(());
     }
-    let pidfd = libcrun_sys::pidfd_open(pid, 0)
-        .map_err(|e| PidfdError::Message(format!("pidfd_open: {e}")))?;
-    let stream = UnixStream::connect(path)
-        .map_err(|e| PidfdError::Message(format!("connect pidfd receiver `{path}`: {e}")))?;
-    libcrun_sys::send_fd_as(&stream, pidfd.as_raw_fd(), &[])
-        .map_err(|e| PidfdError::Message(format!("send pidfd: {e}")))?;
+    let pidfd = libcrun_sys::pidfd_open(pid, 0).map_err(|e| {
+        PidfdError::Message(format!(
+            "pidfd_open: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let stream = UnixStream::connect(path).map_err(|e| {
+        PidfdError::Message(format!(
+            "connect socket to `{path}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    libcrun_sys::send_fd_as(&stream, pidfd.as_raw_fd(), &[]).map_err(|e| {
+        PidfdError::Message(format!(
+            "sendmsg: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(())
 }
 

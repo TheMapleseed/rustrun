@@ -20,7 +20,11 @@ pub enum CgroupError {
 impl std::fmt::Display for CgroupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CgroupError::Io(e) => write!(f, "{e}"),
+            CgroupError::Io(e) => write!(
+                f,
+                "{}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ),
             CgroupError::Message(m) => write!(f, "{m}"),
         }
     }

@@ -50,9 +50,9 @@ $ make
 $ sudo make install
 ```
 
-The Automake `src/` tree remains for legacy unit tests and an optional C
-rebuild as `noinst`. First-party C will be removed once remaining cutover
-items (handlers, bindings, CRIU host coverage) are finished.
+Frozen C unit-test sources live under `tests/libcrun/` (not the product
+path). Python/Lua bindings link the Rust `libcrun` C ABI
+(`crates/libcrun-capi`, `make rust-libcrun`).
 
 ## Releases
 

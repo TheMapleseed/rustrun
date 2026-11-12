@@ -1148,6 +1148,7 @@ dependencies = [
 name = "crun-criu"
 version = "0.0.0"
 dependencies = [
+ "crun-utils",
  "libcrun-sys",
  "rust-criu",
  "serde_json",
@@ -1158,6 +1159,7 @@ name = "crun-handlers"
 version = "0.0.0"
 dependencies = [
  "crun-oci-spec",
+ "crun-utils",
  "libcrun-sys",
  "tokio",
  "wasmer",
@@ -1172,6 +1174,7 @@ version = "0.0.0"
 dependencies = [
  "bitflags 2.13.2",
  "crun-oci-spec",
+ "crun-status",
  "crun-utils",
  "libcrun-sys",
  "serde_json",
@@ -1190,6 +1193,7 @@ name = "crun-seccomp"
 version = "0.0.0"
 dependencies = [
  "crun-oci-spec",
+ "crun-utils",
  "libcrun-sys",
  "libseccomp",
 ]
@@ -2449,6 +2453,16 @@ dependencies = [
  "crun-utils",
  "libcrun-sys",
  "serde_json",
+]
+
+[[package]]
+name = "libcrun-capi"
+version = "0.0.0"
+dependencies = [
+ "cc",
+ "crun-utils",
+ "libc",
+ "libcrun",
 ]
 
 [[package]]

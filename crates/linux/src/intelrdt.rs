@@ -158,8 +158,12 @@ fn clos_name<'a>(ctr_name: &'a str, rdt: &'a LinuxIntelRdt) -> (&'a str, bool) {
 
 #[cfg(target_os = "linux")]
 fn is_rdt_mounted() -> Result<bool, IntelRdtError> {
-    libcrun_sys::is_resctrl_mounted()
-        .map_err(|e| IntelRdtError::Message(format!("statfs `{INTEL_RDT_MOUNT_POINT}`: {e}")))
+    libcrun_sys::is_resctrl_mounted().map_err(|e| {
+        IntelRdtError::Message(format!(
+            "statfs `{INTEL_RDT_MOUNT_POINT}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -207,8 +211,13 @@ fn resctl_create(name: &str, explicit: bool, rdt: &LinuxIntelRdt) -> Result<bool
     if exist {
         return Ok(false);
     }
-    fs::create_dir_all(&path)
-        .map_err(|e| IntelRdtError::Message(format!("mkdir `{}`: {e}", path.display())))?;
+    fs::create_dir_all(&path).map_err(|e| {
+        IntelRdtError::Message(format!(
+            "mkdir `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let _ = (l3, mb);
     Ok(true)
 }
@@ -221,7 +230,11 @@ fn validate_rdt_configuration(
 ) -> Result<(), IntelRdtError> {
     let path = resctrl_path(name, Some("schemata"));
     let existing = fs::read_to_string(&path).map_err(|e| {
-        IntelRdtError::Message(format!("read `{}`: {e}", path.display()))
+        IntelRdtError::Message(format!(
+            "open `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
     })?;
     for line in existing.lines() {
         if let Some(mb) = mem_bw_schema
@@ -265,12 +278,21 @@ fn resctl_update(name: &str, rdt: &LinuxIntelRdt) -> Result<(), IntelRdtError> {
     };
     let path = resctrl_path(name, Some("schemata"));
     let body = format_rdt_value(actual_l3, mb, schemata);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .map_err(|e| IntelRdtError::Message(format!("open `{}`: {e}", path.display())))?;
-    f.write_all(body.as_bytes())
-        .map_err(|e| IntelRdtError::Message(format!("write `{}`: {e}", path.display())))?;
+    // C `open `%s` for writing` / `write `%s``.
+    let mut f = fs::OpenOptions::new().write(true).open(&path).map_err(|e| {
+        IntelRdtError::Message(format!(
+            "open `{}` for writing: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    f.write_all(body.as_bytes()).map_err(|e| {
+        IntelRdtError::Message(format!(
+            "write `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
 }
 
@@ -282,16 +304,18 @@ fn resctl_move_task(
 ) -> Result<(), IntelRdtError> {
     let path = resctrl_path(name, Some("tasks"));
     let body = format!("{pid}");
-    fs::write(&path, &body)
-        .map_err(|e| IntelRdtError::Message(format!("write `{}`: {e}", path.display())))?;
+    // C `write_file` → open-for-writing / write-to.
+    crun_utils::write_file(&path, body.as_bytes()).map_err(|e| {
+        IntelRdtError::Message(e.to_string())
+    })?;
     if let Some(mon) = monitoring_name {
         let mon_path = Path::new(INTEL_RDT_MOUNT_POINT)
             .join(name.trim_start_matches('/'))
             .join("mon_groups")
             .join(mon)
             .join("tasks");
-        fs::write(&mon_path, &body)
-            .map_err(|e| IntelRdtError::Message(format!("write `{}`: {e}", mon_path.display())))?;
+        crun_utils::write_file(&mon_path, body.as_bytes())
+            .map_err(|e| IntelRdtError::Message(e.to_string()))?;
     }
     Ok(())
 }
@@ -302,8 +326,13 @@ fn resctl_create_monitoring(name: &str, container_id: &str) -> Result<(), IntelR
         .join(name.trim_start_matches('/'))
         .join("mon_groups")
         .join(container_id);
-    fs::create_dir_all(&path)
-        .map_err(|e| IntelRdtError::Message(format!("mkdir `{}`: {e}", path.display())))?;
+    fs::create_dir_all(&path).map_err(|e| {
+        IntelRdtError::Message(format!(
+            "mkdir `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
 }
 
@@ -317,8 +346,9 @@ fn resctl_destroy_monitoring(name: &str, container_id: &str) -> Result<(), Intel
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(IntelRdtError::Message(format!(
-            "rmdir `{}`: {e}",
-            path.display()
+            "rmdir `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))),
     }
 }
@@ -333,8 +363,9 @@ fn resctl_destroy(name: &str) -> Result<(), IntelRdtError> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(IntelRdtError::Message(format!(
-            "rmdir `{}`: {e}",
-            path.display()
+            "rmdir `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))),
     }
 }

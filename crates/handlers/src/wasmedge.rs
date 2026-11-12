@@ -89,16 +89,22 @@ fn bind_dir_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> 
         if dest.exists() {
             return Ok(());
         }
-        std::fs::create_dir_all(&dest)
-            .map_err(|e| HandlerError::Message(format!("mkdir `{}`: {e}", dest.display())))?;
+        std::fs::create_dir_all(&dest).map_err(|e| {
+            HandlerError::Message(format!(
+                "mkdir `{}`: {}",
+                dest.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         match mount::mount_bind_recursive(src, &dest) {
             Ok(()) => {}
             Err(e) if e == libcrun_sys::rustix::io::Errno::NOENT => return Ok(()),
             Err(e) => {
                 return Err(HandlerError::Message(format!(
-                    "bind-mount `{}` → `{}`: {e}",
+                    "mount `{}` to `{}`: {}",
                     src.display(),
-                    dest.display()
+                    dest.display(),
+                    crun_utils::errno_message(e.raw_os_error())
                 )));
             }
         }

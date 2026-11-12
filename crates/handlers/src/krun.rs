@@ -123,7 +123,11 @@ fn dump_krun_config(ctx: &ConfigureCtx<'_>) -> Result<()> {
 
     let bytes = if let Some(src) = ctx.state_config_path {
         std::fs::read(src).map_err(|e| {
-            HandlerError::Message(format!("read state config `{}`: {e}", src.display()))
+            HandlerError::Message(format!(
+                "open `{}`: {}",
+                src.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
         })?
     } else {
         b"{}\n".to_vec()
@@ -140,16 +144,28 @@ fn dump_krun_config(ctx: &ConfigureCtx<'_>) -> Result<()> {
             .mode(0o444)
             .open(&dest)
             .map_err(|e| {
-                HandlerError::Message(format!("create krun config `{}`: {e}", dest.display()))
+                HandlerError::Message(format!(
+                    "open `{}` for writing: {}",
+                    dest.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?;
         f.write_all(&bytes).map_err(|e| {
-            HandlerError::Message(format!("write krun config `{}`: {e}", dest.display()))
+            HandlerError::Message(format!(
+                "write to `{}`: {}",
+                dest.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
         })?;
     }
     #[cfg(not(unix))]
     {
         std::fs::write(&dest, &bytes).map_err(|e| {
-            HandlerError::Message(format!("write krun config `{}`: {e}", dest.display()))
+            HandlerError::Message(format!(
+                "open `{}` for writing: {}",
+                dest.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
         })?;
     }
     Ok(())
@@ -207,13 +223,23 @@ fn bind_or_mknod_char(rootfs: &str, rel: &str, host: &str, major: u32, minor: u3
 
     let dest: PathBuf = Path::new(rootfs).join(rel);
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| HandlerError::Message(format!("mkdir `{}`: {e}", parent.display())))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            HandlerError::Message(format!(
+                "mkdir `{}`: {}",
+                parent.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     }
     if Path::new(host).exists() {
         if !dest.exists() {
-            std::fs::File::create(&dest)
-                .map_err(|e| HandlerError::Message(format!("create `{}`: {e}", dest.display())))?;
+            std::fs::File::create(&dest).map_err(|e| {
+                HandlerError::Message(format!(
+                    "create file `{}`: {}",
+                    dest.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
         }
         if mount::mount_bind(host, &dest).is_ok() {
             return Ok(());
@@ -222,8 +248,15 @@ fn bind_or_mknod_char(rootfs: &str, rel: &str, host: &str, major: u32, minor: u3
     let mode = Mode::from_bits_truncate(0o666);
     let dev = rfs::makedev(major, minor);
     if !dest.exists() {
-        rfs::mknodat(CWD, dest.as_os_str(), FileType::CharacterDevice, mode, dev)
-            .map_err(|e| HandlerError::Message(format!("mknod `{}`: {e}", dest.display())))?;
+        rfs::mknodat(CWD, dest.as_os_str(), FileType::CharacterDevice, mode, dev).map_err(
+            |e| {
+                HandlerError::Message(format!(
+                    "mknodat `{}`: {}",
+                    dest.display(),
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            },
+        )?;
     }
     Ok(())
 }

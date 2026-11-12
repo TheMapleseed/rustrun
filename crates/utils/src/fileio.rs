@@ -29,7 +29,11 @@ impl std::fmt::Display for FileIoError {
             FileIoError::TooBig { description, max } => {
                 write!(f, "`{description}` is bigger than {max} bytes")
             }
-            FileIoError::Io(e) => write!(f, "{e}"),
+            FileIoError::Io(e) => write!(
+                f,
+                "{}",
+                crate::errno_message(e.raw_os_error().unwrap_or(0))
+            ),
         }
     }
 }
@@ -60,11 +64,20 @@ pub fn write_file(path: impl AsRef<Path>, data: &[u8]) -> Result<usize, FileIoEr
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     opts.mode(0o700);
-    let mut f = opts
-        .open(path)
-        .map_err(|e| FileIoError::Message(format!("open `{}` for writing: {e}", path.display())))?;
-    f.write_all(data)
-        .map_err(|e| FileIoError::Message(format!("write to `{}`: {e}", path.display())))?;
+    let mut f = opts.open(path).map_err(|e| {
+        FileIoError::Message(format!(
+            "open `{}` for writing: {}",
+            path.display(),
+            crate::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    f.write_all(data).map_err(|e| {
+        FileIoError::Message(format!(
+            "write to `{}`: {}",
+            path.display(),
+            crate::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(data.len())
 }
 
@@ -76,8 +89,13 @@ pub fn read_all_file(path: impl AsRef<Path>) -> Result<Vec<u8>, FileIoError> {
     } else {
         path
     };
-    let mut f = File::open(path)
-        .map_err(|e| FileIoError::Message(format!("open `{}`: {e}", path.display())))?;
+    let mut f = File::open(path).map_err(|e| {
+        FileIoError::Message(format!(
+            "open `{}`: {}",
+            path.display(),
+            crate::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let known = f.metadata().ok().map(|m| m.len());
     read_all_fd_internal(&mut f, &path.display().to_string(), known, None)
 }
@@ -92,7 +110,12 @@ pub fn read_all_file_at(dirfd: impl AsFd, path: &str) -> Result<Vec<u8>, FileIoE
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| FileIoError::Message(format!("open `{path}`: {e}")))?;
+    .map_err(|e| {
+        FileIoError::Message(format!(
+            "open `{path}`: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     let mut f = File::from(fd);
     let known = f.metadata().ok().map(|m| m.len());
     read_all_fd_internal(&mut f, path, known, None)
@@ -169,13 +192,23 @@ fn read_all_fd_internal(
 
 /// C `set_blocking_fd`.
 pub fn set_blocking_fd(fd: impl AsFd, blocking: bool) -> Result<(), FileIoError> {
-    let flags = fcntl_getfl(&fd).map_err(|e| FileIoError::Message(format!("fcntl: {e}")))?;
+    let flags = fcntl_getfl(&fd).map_err(|e| {
+        FileIoError::Message(format!(
+            "fcntl: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     let new_flags = if blocking {
         flags.difference(OFlags::NONBLOCK)
     } else {
         flags.union(OFlags::NONBLOCK)
     };
-    fcntl_setfl(&fd, new_flags).map_err(|e| FileIoError::Message(format!("fcntl: {e}")))?;
+    fcntl_setfl(&fd, new_flags).map_err(|e| {
+        FileIoError::Message(format!(
+            "fcntl: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(())
 }
 
@@ -193,7 +226,10 @@ pub fn safe_write(fd: impl AsFd, fname: &str, buf: &[u8]) -> Result<(), FileIoEr
             Ok(n) => written += n,
             Err(e) if e == Errno::INTR || e == Errno::AGAIN => continue,
             Err(e) => {
-                return Err(FileIoError::Message(format!("write to `{fname}`: {e}")));
+                return Err(FileIoError::Message(format!(
+                    "write to `{fname}`: {}",
+                    crate::errno_message(e.raw_os_error())
+                )));
             }
         }
     }
@@ -215,7 +251,12 @@ pub fn write_file_at_with_flags(
         OFlags::CLOEXEC | OFlags::WRONLY | flags,
         mode,
     )
-    .map_err(|e| FileIoError::Message(format!("open `{name}` for writing: {e}")))?;
+    .map_err(|e| {
+        FileIoError::Message(format!(
+            "open `{name}` for writing: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     safe_write(&fd, name, data)?;
     Ok(data.len())
 }
@@ -260,7 +301,10 @@ pub fn copy_from_fd_to_fd(
                     Err(e) if consume && e == Errno::AGAIN => return Ok(()),
                     Err(e) if e == Errno::IO => return Ok(()),
                     Err(e) => {
-                        return Err(FileIoError::Message(format!("copy_file_range: {e}")));
+                        return Err(FileIoError::Message(format!(
+                            "copy_file_range: {}",
+                            crate::errno_message(e.raw_os_error())
+                        )));
                     }
                 }
             }
@@ -272,7 +316,12 @@ pub fn copy_from_fd_to_fd(
                 Err(e) if consume && e == Errno::AGAIN => return Ok(()),
                 Err(e) if e == Errno::IO => return Ok(()),
                 Err(e) if e == Errno::INTR => continue,
-                Err(e) => return Err(FileIoError::Message(format!("read: {e}"))),
+                Err(e) => {
+                    return Err(FileIoError::Message(format!(
+                        "read: {}",
+                        crate::errno_message(e.raw_os_error())
+                    )));
+                }
             };
             let mut remaining = nread;
             let mut offset = 0usize;
@@ -286,7 +335,12 @@ pub fn copy_from_fd_to_fd(
                         offset += n;
                     }
                     Err(e) if e == Errno::INTR || e == Errno::AGAIN => continue,
-                    Err(e) => return Err(FileIoError::Message(format!("write: {e}"))),
+                    Err(e) => {
+                        return Err(FileIoError::Message(format!(
+                            "write: {}",
+                            crate::errno_message(e.raw_os_error())
+                        )));
+                    }
                 }
             }
             if !consume {
@@ -305,7 +359,12 @@ pub fn copy_from_fd_to_fd(
                 Err(e) if consume && e == Errno::AGAIN => return Ok(()),
                 Err(e) if e == Errno::IO => return Ok(()),
                 Err(e) if e == Errno::INTR => continue,
-                Err(e) => return Err(FileIoError::Message(format!("read: {e}"))),
+                Err(e) => {
+                    return Err(FileIoError::Message(format!(
+                        "read: {}",
+                        crate::errno_message(e.raw_os_error())
+                    )));
+                }
             };
             let mut remaining = nread;
             let mut offset = 0usize;
@@ -319,7 +378,12 @@ pub fn copy_from_fd_to_fd(
                         offset += n;
                     }
                     Err(e) if e == Errno::INTR || e == Errno::AGAIN => continue,
-                    Err(e) => return Err(FileIoError::Message(format!("write: {e}"))),
+                    Err(e) => {
+                        return Err(FileIoError::Message(format!(
+                            "write: {}",
+                            crate::errno_message(e.raw_os_error())
+                        )));
+                    }
                 }
             }
             if !consume {

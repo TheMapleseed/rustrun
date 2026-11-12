@@ -3,8 +3,6 @@
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
-use std::fs;
-#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
@@ -70,8 +68,11 @@ impl MaskDirState {
 
     /// C `get_shared_empty_dir_cached` — open_tree the shared empty dir once.
     ///
-    /// On failure sets `bind_failed` and returns the error message (caller may
-    /// fall back to tmpfs). Success leaves `maskdir_fd` set.
+    /// On failure sets `bind_failed` and returns the error (caller may fall
+    /// back to tmpfs). Success leaves `maskdir_fd` set.
+    ///
+    /// Prewarm failures are silent like C `crun_error_release` before
+    /// OPEN_TREE setns — warn only when `mount_masked_dir` itself falls back.
     pub fn prewarm_shared_empty_dir(&mut self, empty_dir: &Path) -> Result<(), PathsError> {
         if self.maskdir_fd.is_some() || self.bind_failed {
             return Ok(());
@@ -84,9 +85,7 @@ impl MaskDirState {
             }
             Err(e) => {
                 self.bind_failed = true;
-                let msg = e.to_string();
-                self.warn_tmpfs_fallback_once(&msg);
-                Err(PathsError::Message(msg))
+                Err(PathsError::Message(e.to_string()))
             }
         }
     }
@@ -108,7 +107,12 @@ fn is_empty_ro_tmpfs(fd: impl std::os::fd::AsFd) -> bool {
 fn ensure_dev_null(fd: impl std::os::fd::AsFd) -> Result<(), PathsError> {
     use libcrun_sys::rustix::fs::{FileType, fstat, major, minor};
 
-    let st = fstat(fd).map_err(|e| PathsError::Message(format!("stat `/dev/null`: {e}")))?;
+    let st = fstat(fd).map_err(|e| {
+        PathsError::Message(format!(
+            "stat `/dev/null`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let is_null = FileType::from_raw_mode(st.st_mode) == FileType::CharacterDevice
         && major(st.st_rdev) == 1
         && minor(st.st_rdev) == 3;
@@ -136,7 +140,8 @@ pub fn mask_path_with_state(
 ) -> Result<(), PathsError> {
     use std::os::fd::AsFd;
 
-    use libcrun_sys::rustix::fs::{Mode, OFlags, fstat, open};
+    use libcrun_sys::rustix::fs::{FileType, Mode, OFlags, fstat, open};
+    use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
 
     if rel_path.is_empty() {
@@ -144,34 +149,69 @@ pub fn mask_path_with_state(
             "invalid null path in `maskedPaths`".into(),
         ));
     }
-    let target = join_rootfs(rootfs, rel_path);
-    let meta = match fs::symlink_metadata(&target) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-        Err(e) => {
-            return Err(PathsError::Message(format!(
-                "stat `{}`: {e}",
-                target.display()
-            )));
-        }
-    };
-    let dest = target.to_string_lossy();
-    if !meta.is_dir() {
-        return mask_file_path(rootfs, rel_path, &dest);
-    }
-
-    let pathfd = open(
-        dest.as_ref(),
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+    // C `do_masked_or_readonly_path`: `safe_openat(..., O_PATH|O_CLOEXEC)` then
+    // `get_file_type_fd` (follow symlinks under rootfs; soft-skip ENOENT/EACCES).
+    let rel = crun_utils::consume_slashes(rel_path);
+    let rootfs_s = rootfs.to_string_lossy();
+    let rootfs_fd = open(
+        rootfs,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| PathsError::Message(format!("open `{dest}`: {e}")))?;
+    .map_err(|e| {
+        PathsError::Message(format!(
+            "open `{}`: {}",
+            rootfs.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let pathfd = match crun_utils::safe_openat(
+        &rootfs_fd,
+        Some(rootfs_s.as_ref()),
+        rel,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            // C `do_masked_or_readonly_path`: soft-skip ENOENT / EACCES.
+            match e.raw_os_error() {
+                Some(eno)
+                    if eno == Errno::NOENT.raw_os_error()
+                        || eno == Errno::ACCESS.raw_os_error() =>
+                {
+                    return Ok(());
+                }
+                _ => {
+                    return Err(PathsError::Message(format!(
+                        "openat2 `{rel}`: {}",
+                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                    )));
+                }
+            }
+        }
+    };
+    let mode = crun_utils::get_file_type_fd(&pathfd).map_err(|e| {
+        let msg = e
+            .raw_os_error()
+            .map(crun_utils::errno_message)
+            .unwrap_or_else(|| e.to_string());
+        PathsError::Message(format!("cannot stat `{rel}`: {msg}"))
+    })?;
+    if FileType::from_raw_mode(mode) != FileType::Directory {
+        return mask_file_path_fd(pathfd, rel);
+    }
+
+    let dest = join_rootfs(rootfs, rel).to_string_lossy().into_owned();
 
     // C `mount_masked_dir`: try shared empty dir move_mount, else tmpfs.
     if let Some(mask_fd) = state.maskdir_fd.take() {
-        let before = fstat(mask_fd.as_fd())
-            .map_err(|e| PathsError::Message(format!("fstat masked dir `{rel_path}`: {e}")))?;
+        let before = fstat(mask_fd.as_fd()).map_err(|e| {
+            PathsError::Message(format!(
+                "fstat masked dir `{rel}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         if move_mount(
             mask_fd.as_fd(),
             "",
@@ -181,17 +221,20 @@ pub fn mask_path_with_state(
         )
         .is_ok()
         {
-            let rel = crun_utils::consume_slashes(rel_path);
+            // C `get_bind_mount(rootfsfd, rel_path, …)` after move_mount.
             let newfd = crate::mount::get_bind_mount(
-                None,
-                &join_rootfs(rootfs, rel).to_string_lossy(),
+                Some(rootfs_fd.as_fd()),
+                rel,
                 true,
                 true,
                 false,
                 ms::PRIVATE,
             )?;
             let after = fstat(newfd.as_fd()).map_err(|e| {
-                PathsError::Message(format!("fstat masked dir `{rel_path}`: {e}"))
+                PathsError::Message(format!(
+                    "fstat masked dir `{rel}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
             })?;
             if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
                 return Err(PathsError::Message(format!(
@@ -206,9 +249,7 @@ pub fn mask_path_with_state(
         state.move_failed = true;
         drop(mask_fd);
         state.bind_failed = true;
-        state.warn_tmpfs_fallback_once(&format!(
-            "move mount masked dir `{rel_path}`: {errno}"
-        ));
+        state.warn_tmpfs_fallback_once(&format!("move mount masked dir `{rel}`: {errno}"));
     }
 
     // C tmpfs fallback: nr_blocks=1,nr_inodes=1, then cache if empty RO.
@@ -219,9 +260,16 @@ pub fn mask_path_with_state(
     };
     mount_fs("tmpfs", &dest, "tmpfs", &opts)?;
 
+    // C `get_bind_mount(rootfsfd, rel_path, …)` to reuse the tmpfs.
     if !state.move_failed
-        && let Ok(fd) =
-            crate::mount::get_bind_mount(None, dest.as_ref(), true, true, false, ms::PRIVATE)
+        && let Ok(fd) = crate::mount::get_bind_mount(
+            Some(rootfs_fd.as_fd()),
+            rel,
+            true,
+            true,
+            false,
+            ms::PRIVATE,
+        )
     {
         if is_empty_ro_tmpfs(&fd) {
             state.maskdir_fd = Some(fd);
@@ -233,19 +281,22 @@ pub fn mask_path_with_state(
 }
 
 /// C file-mask branch: O_PATH `/dev/null` + ensure_dev_null + open_tree/move_mount.
+///
+/// `pathfd` is the already-opened masked target (C passes the same O_PATH fd).
 #[cfg(target_os = "linux")]
-fn mask_file_path(_rootfs: &Path, _rel_path: &str, dest: &str) -> Result<(), PathsError> {
+fn mask_file_path_fd(pathfd: OwnedFd, rel_path: &str) -> Result<(), PathsError> {
     use std::os::fd::{AsFd, AsRawFd};
 
     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
     use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
 
-    let nullfd = open("/dev/null", OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|e| PathsError::Message(format!("open `/dev/null`: {e}")))?;
+    let nullfd = open("/dev/null", OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).map_err(|e| {
+        PathsError::Message(format!(
+            "open `/dev/null`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     ensure_dev_null(nullfd.as_fd())?;
-
-    let pathfd = open(dest, OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())
-        .map_err(|e| PathsError::Message(format!("open `{dest}`: {e}")))?;
 
     if let Ok(mountfd) =
         crate::mount::get_bind_mount(Some(nullfd.as_fd()), "", false, true, false, ms::PRIVATE)
@@ -263,11 +314,15 @@ fn mask_file_path(_rootfs: &Path, _rel_path: &str, dest: &str) -> Result<(), Pat
 
     // Classic fallback via `/proc/self/fd/N` (C `get_proc_self_fd_path`).
     let null_path = format!("/proc/self/fd/{}", nullfd.as_raw_fd());
+    let dest = format!("/proc/self/fd/{}", pathfd.as_raw_fd());
     let opts = ParsedMountOptions {
         flags: ms::BIND | ms::RDONLY | ms::PRIVATE | ms::NOSUID,
         ..ParsedMountOptions::default()
     };
-    mount_bind(&null_path, dest, &opts)?;
+    mount_bind(&null_path, &dest, &opts).map_err(|e| {
+        // Underlying mount already carries C strerror; keep mask context.
+        PathsError::Message(format!("mask file `{rel_path}`: {e}"))
+    })?;
     Ok(())
 }
 
@@ -289,9 +344,10 @@ pub fn mask_path_with_state(
 /// (C `do_masked_or_readonly_path` with `keep_flags`).
 #[cfg(target_os = "linux")]
 pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
 
-    use libcrun_sys::rustix::fs::{Mode, OFlags, StatVfsMountFlags, open, statvfs};
+    use libcrun_sys::rustix::fs::{Mode, OFlags, fstatfs, open};
+    use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::mount::{MoveMountFlags, move_mount};
 
     if rel_path.is_empty() {
@@ -299,52 +355,58 @@ pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
             "invalid null path in `readonlyPaths`".into(),
         ));
     }
-    let target = join_rootfs(rootfs, rel_path);
-    if !target.exists() {
-        return Ok(());
-    }
-    let dest = target.to_string_lossy();
+    // C: `safe_openat(..., O_PATH|O_CLOEXEC)`; soft-skip ENOENT/EACCES.
     let rel = crun_utils::consume_slashes(rel_path);
+    let rootfs_s = rootfs.to_string_lossy();
+    let rootfs_fd = open(
+        rootfs,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        PathsError::Message(format!(
+            "open `{}`: {}",
+            rootfs.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let pathfd = match crun_utils::safe_openat(
+        &rootfs_fd,
+        Some(rootfs_s.as_ref()),
+        rel,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            // C `do_masked_or_readonly_path`: soft-skip ENOENT / EACCES.
+            match e.raw_os_error() {
+                Some(eno)
+                    if eno == Errno::NOENT.raw_os_error()
+                        || eno == Errno::ACCESS.raw_os_error() =>
+                {
+                    return Ok(());
+                }
+                _ => {
+                    return Err(PathsError::Message(format!(
+                        "openat2 `{rel}`: {}",
+                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                    )));
+                }
+            }
+        }
+    };
 
-    // Inherit nosuid/nodev/noexec/… from the current mount (fstatfs).
+    // C keep_flags: OR raw `sfs.f_flags` (not the filtered helper — that adds
+    // STRICTATIME and drops bits the inherit tests expect), strip MS_REMOUNT.
     let mut inherit = 0u64;
-    if let Ok(st) = statvfs(target.as_path()) {
-        let f = st.f_flag;
-        if f.contains(StatVfsMountFlags::RDONLY) {
-            inherit |= ms::RDONLY;
-        }
-        if f.contains(StatVfsMountFlags::NOSUID) {
-            inherit |= ms::NOSUID;
-        }
-        if f.contains(StatVfsMountFlags::NODEV) {
-            inherit |= ms::NODEV;
-        }
-        if f.contains(StatVfsMountFlags::NOEXEC) {
-            inherit |= ms::NOEXEC;
-        }
-        if f.contains(StatVfsMountFlags::NOATIME) {
-            inherit |= ms::NOATIME;
-        }
-        if f.contains(StatVfsMountFlags::NODIRATIME) {
-            inherit |= ms::NODIRATIME;
-        }
-        if f.contains(StatVfsMountFlags::RELATIME) {
-            inherit |= ms::RELATIME;
-        }
-        if f.contains(StatVfsMountFlags::SYNCHRONOUS) {
-            inherit |= ms::SYNCHRONOUS;
-        }
-        if f.contains(StatVfsMountFlags::MANDLOCK) {
-            inherit |= ms::MANDLOCK;
-        }
+    if let Ok(sfs) = fstatfs(pathfd.as_fd()) {
+        inherit = sfs.f_flags as u64;
     }
-    // Parent may report MS_REMOUNT; a new readonly bind must not inherit it.
     inherit &= !ms::REMOUNT;
 
-    // C keep_flags path: open_tree + do_mount_setattr(inherit) + move_mount.
-    let pathfd = open(dest.as_ref(), OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
-        .map_err(|e| PathsError::Message(format!("open `{dest}`: {e}")))?;
-    match crate::mount::get_bind_mount(None, dest.as_ref(), true, true, false, ms::PRIVATE) {
+    let via = format!("/proc/self/fd/{}", pathfd.as_raw_fd());
+    match crate::mount::get_bind_mount(None, &via, true, true, false, ms::PRIVATE) {
         Ok(tree) => {
             // C: mount_flags = MS_BIND|PRIVATE|RDONLY|REC|sfs; setattr gets
             // those without BIND/PRIVATE.
@@ -358,16 +420,20 @@ pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
                 MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
             )
             .map_err(|e| {
-                PathsError::Message(format!("move mount for readonly path `{rel}`: {e}"))
+                PathsError::Message(format!(
+                    "move mount for readonly path `{rel}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
             })?;
             return Ok(());
         }
         Err(_) => {
-            // Fall through to classic bind+remount.
+            // Fall through to classic bind+remount (C `do_mount` on abs_source).
         }
     }
 
     // Classic fallback: bind then remount RO (never put propagation bits in remount).
+    let dest = via;
     let bind = ParsedMountOptions {
         flags: ms::BIND | ms::REC,
         propagation: ms::PRIVATE,
@@ -398,19 +464,28 @@ pub fn apply_masked_and_readonly_paths(
     readonly: Option<&[String]>,
     shared_empty_dir: Option<&Path>,
 ) -> Result<(), PathsError> {
+    let mut mask_state = MaskDirState::default();
+    if let Some(empty) = shared_empty_dir {
+        let _ = mask_state.prewarm_shared_empty_dir(empty);
+    }
+    apply_masked_and_readonly_paths_with_state(rootfs, masked, readonly, &mut mask_state)
+}
+
+/// Like [`apply_masked_and_readonly_paths`], reusing a prewarmed [`MaskDirState`]
+/// (C `get_shared_empty_dir_cached` before OPEN_TREE `setns`).
+pub fn apply_masked_and_readonly_paths_with_state(
+    rootfs: &Path,
+    masked: Option<&[String]>,
+    readonly: Option<&[String]>,
+    mask_state: &mut MaskDirState,
+) -> Result<(), PathsError> {
     if let Some(paths) = masked {
-        let mut mask_state = MaskDirState::default();
-        // C `get_shared_empty_dir_cached` after mount prep — failure only
-        // marks bind_failed and continues with tmpfs fallback.
-        if let Some(empty) = shared_empty_dir {
-            let _ = mask_state.prewarm_shared_empty_dir(empty);
-        }
         for (i, p) in paths.iter().enumerate() {
             // C `is_duplicate_path` / `same_path` — skip slash/`.` equivalents.
             if crun_utils::is_duplicate_path(paths, i) {
                 continue;
             }
-            mask_path_with_state(rootfs, p, &mut mask_state)?;
+            mask_path_with_state(rootfs, p, mask_state)?;
         }
     }
     if let Some(paths) = readonly {

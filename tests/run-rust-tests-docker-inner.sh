@@ -5,15 +5,25 @@ set -euo pipefail
 FEATURES="${CRUN_RS_FEATURES:-seccomp}"
 
 echo "==> installing packages"
-dnf -y install \
-  gcc gcc-c++ make automake autoconf libtool pkgconf-pkg-config \
-  python3 git curl rsync util-linux \
-  libseccomp-devel libcap-devel yajl-devel systemd-devel \
-  json-c-devel glibc-static \
+PKGS=(
+  gcc gcc-c++ make automake autoconf libtool pkgconf-pkg-config
+  python3 git curl rsync util-linux
+  libseccomp-devel libcap-devel yajl-devel systemd-devel
+  json-c-devel glibc-static
+)
+# Host `criu` binary is required when the Rust binary is built with `criu`.
+case ",${FEATURES}," in
+  *,criu,*) PKGS+=(criu protobuf-c) ;;
+esac
+dnf -y install "${PKGS[@]}" \
   >/tmp/dnf.log 2>&1 || {
   tail -80 /tmp/dnf.log
   exit 1
 }
+if [[ ",${FEATURES}," == *,criu,* ]]; then
+  echo "==> criu $(command -v criu || echo MISSING)"
+  criu --version 2>/dev/null || true
+fi
 
 # Workspace MSRV is 1.97+ (Wasmtime 50 / Wasmer 7). Prefer rustup over
 # distro rust packages, which lag too far behind on Fedora. Install the

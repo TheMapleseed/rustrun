@@ -1,14 +1,22 @@
 # AGENTS.md
 
+## Product
+
+- The shipped OCI runtime is the pure Rust binary in `crates/crun`
+  (edition **2024**). Install via `cargo build -p crun` / `make install`
+  (`rust-crun` target).
+- First-party business crates use `#![forbid(unsafe_code)]`. The only
+  first-party `unsafe` edges are `crates/libcrun-sys` (syscalls) and
+  `crates/libcrun-capi` (C ABI for Python/Lua / public `libcrun.h`).
+  Do **not** FFI into historic crun C. See [RUST_CODING.md](RUST_CODING.md)
+  and [RUST_CONVERSION.md](RUST_CONVERSION.md).
+
 ## Code Style
 
-- Always preserve existing indentation style in each file, and validate it with
-  `make clang-format`.
-- Do not add inline comments explaining the change they belong to.
-- Rust conversion code uses edition **2024**, `cargo fmt`, and `cargo clippy`.
-  First-party crates use `#![forbid(unsafe_code)]` — no handwritten `unsafe`
-  or FFI into crun C. See [RUST_CODING.md](RUST_CODING.md) and
-  [RUST_CONVERSION.md](RUST_CONVERSION.md).
+- Rust: `cargo fmt`, `cargo clippy` (`-D warnings` in CI). Match
+  surrounding indentation; do not add noise comments for the change itself.
+- Remaining C under `tests/libcrun/` (frozen unit tests / fuzzer only):
+  preserve existing indentation and validate with `make clang-format`.
 
 ## Git Commit Rules
 
@@ -25,14 +33,31 @@
 
 ## Adding New Files
 
-- New source or test files must be added to `Makefile.am`
-- After adding files, verify the build with `make distcheck`
+- New Rust sources live under `crates/` (Cargo workspace). New Automake-
+  packaged files still need an `EXTRA_DIST` / `Makefile.am` entry when the
+  tarball must include them.
+- After adding Automake-tracked files, verify with `make distcheck` when
+  touching the C/Automake packaging path.
 
 ## Adding New Tests
 
-- Python tests go in `tests/test_*.py`, register in `all_tests` dict, and add to `PYTHON_TESTS` in root `Makefile.am`
-- C unit tests go in `tests/tests_libcrun_*.c`, add to `UNIT_TESTS` in root `Makefile.am` with build rules
-- Test functions should return `0` (pass), `-1` (fail), or `77` (skip)
+- Prefer additive Rust unit/integration tests in the relevant crate.
+- Frozen suite (do not rewrite as part of conversion):
+  - Python: `tests/test_*.py`, register in `all_tests`, add to
+    `PYTHON_TESTS` in root `Makefile.am`
+  - C unit: `tests/tests_libcrun_*.c`, add to `UNIT_TESTS` with build rules
+  - Test functions return `0` (pass), `-1` (fail), or `77` (skip)
+- Drive the Python suite at the Rust binary
+  (`./tests/run-rust-tests-docker.sh` or `OCI_RUNTIME=…`).
+
+## Bindings / C ABI
+
+- Public C API header is `tests/libcrun/libcrun.h` (frozen test/library tree),
+  implemented by `crates/libcrun-capi` (`libcrun.a` / `libcrun.so`).
+- Python/Lua Automake modules link `$(CRUN_RUST_LIBCRUN)` (`make rust-libcrun`).
+- Symbol drift gate: `tests/abi/check-libcrun-capi-symbols.sh`.
+- Historic C runtime sources live under `tests/libcrun/` for frozen C unit
+  tests / fuzzer only — not the product binary.
 
 ## Man pages
 
@@ -42,7 +67,10 @@
 
 ## Error handling
 
-- C code error handling convention is described in [design-docs/error_handling.md](design-docs/error_handling.md)
+- C code error handling convention is described in
+  [design-docs/error_handling.md](design-docs/error_handling.md).
+- Rust paths use `crates/libcrun` / `crun-utils` error types; C ABI errors
+  go through `libcrun-capi` `libcrun_error_t`.
 
 ## Pull Requests
 

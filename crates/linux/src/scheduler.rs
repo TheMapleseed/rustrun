@@ -82,8 +82,12 @@ pub fn set_cpu_affinity_from_string(
         return Ok(());
     };
     let mask = cpuset_string_to_bitmask(s)?;
-    libcrun_sys::set_cpu_affinity_bytes(pid, &mask)
-        .map_err(|e| SchedulerError::Message(format!("sched_setaffinity: {e}")))
+    libcrun_sys::set_cpu_affinity_bytes(pid, &mask).map_err(|e| {
+        SchedulerError::Message(format!(
+            "sched_setaffinity: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -101,8 +105,12 @@ pub fn set_cpu_affinity_from_string(
 pub fn reset_cpu_affinity(
     pid: Option<libcrun_sys::rustix::process::Pid>,
 ) -> Result<(), SchedulerError> {
-    libcrun_sys::reset_cpu_affinity_mask(pid)
-        .map_err(|e| SchedulerError::Message(format!("sched_setaffinity: {e}")))
+    libcrun_sys::reset_cpu_affinity_mask(pid).map_err(|e| {
+        SchedulerError::Message(format!(
+            "sched_setaffinity: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -296,7 +304,10 @@ fn diagnose_scheduler_failure(
             attr.sched_runtime, attr.sched_deadline, attr.sched_period
         ));
     }
-    SchedulerError::Message(format!("sched_setattr: {err}"))
+    SchedulerError::Message(format!(
+        "sched_setattr: {}",
+        crun_utils::errno_message(err.raw_os_error())
+    ))
 }
 
 #[cfg(not(target_os = "linux"))]

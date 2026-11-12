@@ -140,7 +140,13 @@ pub fn handle_notify(
         Some(ctx) => ctx
             .inner
             .handle(notify_fd)
-            .map_err(|e| SeccompError::Message(format!("seccomp notify ioctl: {e}"))),
+            .map_err(|e| {
+                // C `ioctl` on NOTIF_RECV / NOTIF_SEND.
+                SeccompError::Message(format!(
+                    "ioctl: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            }),
         None => handle_notify_default(notify_fd),
     }
 }
@@ -159,8 +165,12 @@ pub fn handle_notify(
 /// no plugin claims it (C fallback with an empty plugin list).
 #[cfg(all(feature = "native", target_os = "linux"))]
 pub fn handle_notify_default(notify_fd: RawFd) -> Result<bool, SeccompError> {
-    libcrun_sys::seccomp_notif_reply_enotsup(notify_fd)
-        .map_err(|e| SeccompError::Message(format!("seccomp notify ioctl: {e}")))
+    libcrun_sys::seccomp_notif_reply_enotsup(notify_fd).map_err(|e| {
+        SeccompError::Message(format!(
+            "ioctl: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(not(all(feature = "native", target_os = "linux")))]
@@ -220,6 +230,17 @@ mod tests {
         assert!(
             msg.contains("cannot load"),
             "unexpected error message: {msg}"
+        );
+    }
+
+    /// Mirrors `tests/tests_libcrun_seccomp_notify.c` relative-path rejection.
+    #[test]
+    fn load_rejects_relative_plugin_path() {
+        let conf = NotifyLoadConf::default();
+        let err = load_notify_plugins("./invalid/path.so", &conf).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid relative plugin path"),
+            "unexpected: {err}"
         );
     }
 

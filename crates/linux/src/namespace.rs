@@ -110,11 +110,20 @@ pub fn enter_namespace_paths(specs: &[NamespaceSpec]) -> Result<(), NamespaceErr
         let Some(ref path) = ns.path else {
             continue;
         };
-        let file = File::open(path)
-            .map_err(|e| NamespaceError::Message(format!("open namespace `{path}`: {e}")))?;
+        let file = File::open(path).map_err(|e| {
+            NamespaceError::Message(format!(
+                "open `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         let kind = link_ns_type(&ns.type_name)?;
-        move_into_link_name_space(file.as_fd(), Some(kind))
-            .map_err(|e| NamespaceError::Io(e.to_string()))?;
+        // C join-by-path: `setns `<path>``.
+        move_into_link_name_space(file.as_fd(), Some(kind)).map_err(|e| {
+            NamespaceError::Message(format!(
+                "setns `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     Ok(())
 }
@@ -128,8 +137,12 @@ pub fn enter_namespace_fds(fds: &[(String, std::fs::File)]) -> Result<(), Namesp
 
     for (type_name, file) in fds {
         let kind = link_ns_type(type_name)?;
-        move_into_link_name_space(file.as_fd(), Some(kind))
-            .map_err(|e| NamespaceError::Io(e.to_string()))?;
+        move_into_link_name_space(file.as_fd(), Some(kind)).map_err(|e| {
+            NamespaceError::Message(format!(
+                "setns `{type_name}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     Ok(())
 }
@@ -150,18 +163,25 @@ pub fn enter_namespace_paths(_specs: &[NamespaceSpec]) -> Result<(), NamespaceEr
 
 /// `setns` into the namespaces of an existing process (`/proc/<pid>/ns/*`).
 ///
-/// Matches C `join_process_namespaces`: open every ns file that exists, join
-/// non-user first then user (two passes), then a third pass that ignores
+/// Matches C `join_process_namespaces`: open every ns file that exists, re-check
+/// [`crun_status::check_pid_valid_result`] before joining (PID reuse window),
+/// join non-user first then user (two passes), then a third pass that ignores
 /// `EINVAL`. Non-`EINVAL` failures are fatal only when that namespace type was
 /// requested in the container config (`configured_types`).
+///
+/// When `status` is `Some`, also tries C `try_setns_with_pidfd` first unless
+/// `has_explicit_ns_path` is set.
 #[cfg(target_os = "linux")]
 pub fn join_process_namespaces(
     pid: i32,
     configured_types: &[String],
+    status: Option<&crun_status::StatusFile>,
+    has_explicit_ns_path: bool,
 ) -> Result<(), NamespaceError> {
     use std::fs::File;
     use std::os::fd::AsFd;
 
+    use crun_status::check_pid_valid_result;
     use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::thread::move_into_link_name_space;
 
@@ -177,6 +197,13 @@ pub fn join_process_namespaces(
         ("cgroup", "cgroup"),
         ("time", "time"),
     ];
+
+    if let Some(st) = status
+        && !has_explicit_ns_path
+        && try_setns_with_pidfd(pid, st)?
+    {
+        return Ok(());
+    }
 
     let mut fds: Vec<(String, Option<File>)> = Vec::new();
     for (type_name, ns_file) in JOIN_NS_TYPES {
@@ -201,6 +228,19 @@ pub fn join_process_namespaces(
         return Err(NamespaceError::Message(format!(
             "no namespaces found for pid {pid}"
         )));
+    }
+
+    // C: validate after open, before any setns — pid may have been reused.
+    if let Some(st) = status {
+        match check_pid_valid_result(st) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(NamespaceError::Message(
+                    "container process not found, the pid was reused".into(),
+                ));
+            }
+            Err(e) => return Err(NamespaceError::Message(e.to_string())),
+        }
     }
 
     let configured: std::collections::HashSet<&str> =
@@ -254,17 +294,58 @@ pub fn join_process_namespaces(
                     joined[i] = true;
                     continue;
                 }
-                return Err(NamespaceError::Message(format!("setns `{type_name}`: {e}")));
+                return Err(NamespaceError::Message(format!(
+                    "setns `{type_name}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
             }
         }
     }
     Ok(())
 }
 
+/// C `try_setns_with_pidfd`: one-shot `setns(pidfd, all_flags)` after
+/// `check_pid_valid`. Returns `Ok(true)` when join succeeded.
+#[cfg(target_os = "linux")]
+fn try_setns_with_pidfd(
+    pid: i32,
+    status: &crun_status::StatusFile,
+) -> Result<bool, NamespaceError> {
+    use crun_status::check_pid_valid_result;
+
+    let pidfd = match libcrun_sys::pidfd_open(pid, 0) {
+        Ok(fd) => fd,
+        Err(_) => return Ok(false),
+    };
+    match check_pid_valid_result(status) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(NamespaceError::Message(
+                "container process not found, the pid was reused".into(),
+            ));
+        }
+        Err(e) => return Err(NamespaceError::Message(e.to_string())),
+    }
+    let all_flags = clone_flags::NEWNS
+        | clone_flags::NEWNET
+        | clone_flags::NEWIPC
+        | clone_flags::NEWPID
+        | clone_flags::NEWUTS
+        | clone_flags::NEWUSER
+        | clone_flags::NEWCGROUP
+        | clone_flags::NEWTIME;
+    match libcrun_sys::setns_flags(&pidfd, all_flags) {
+        Ok(()) => Ok(true),
+        Err(_) => Ok(false),
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn join_process_namespaces(
     _pid: i32,
     _configured_types: &[String],
+    _status: Option<&crun_status::StatusFile>,
+    _has_explicit_ns_path: bool,
 ) -> Result<(), NamespaceError> {
     Err(NamespaceError::Message(
         "join namespaces requires Linux".into(),

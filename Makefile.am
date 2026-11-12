@@ -30,83 +30,72 @@ rpm: srpm
 	rpmbuild -ba $(RPM_OPTS) rpm/crun.spec
 	$(MAKE) clean-global-gitconfig
 
-if ENABLE_LIBCRUN
-lib_LTLIBRARIES = libcrun.la
-else
-noinst_LTLIBRARIES = libcrun.la
-endif
-
+# Installed libcrun comes from crates/libcrun-capi (see rust-libcrun /
+# install-exec-local). C sources remain only for frozen unit tests via
+# libcrun_testing.la (M5.4 transitional).
 check_LTLIBRARIES = libcrun_testing.la
 
-libcrun_SOURCES = src/libcrun/utils.c \
-		src/libcrun/string_map.c \
-		src/libcrun/ring_buffer.c \
-		src/libcrun/cgroup-cgroupfs.c \
-		src/libcrun/cgroup-resources.c \
-		src/libcrun/cgroup-setup.c \
-		src/libcrun/cgroup-systemd.c \
-		src/libcrun/cgroup-utils.c \
-		src/libcrun/cgroup.c \
-		src/libcrun/chroot_realpath.c \
-		src/libcrun/cloned_binary.c \
-		src/libcrun/container.c \
-		src/libcrun/features.c \
-		src/libcrun/criu.c \
-		src/libcrun/custom-handler.c \
-		src/libcrun/ebpf.c \
-		src/libcrun/handlers/handler-utils.c \
-		src/libcrun/handlers/krun.c \
-		src/libcrun/handlers/mono.c \
-		src/libcrun/handlers/spin.c \
-		src/libcrun/handlers/wasmedge.c \
-		src/libcrun/handlers/wasmer.c \
-		src/libcrun/handlers/wasmtime.c \
-		src/libcrun/handlers/wamr.c \
-		src/libcrun/intelrdt.c \
-		src/libcrun/io_priority.c \
-		src/libcrun/linux.c \
-		src/libcrun/mount_flags.c \
-		src/libcrun/scheduler.c \
-		src/libcrun/mempolicy.c \
-		src/libcrun/seccomp.c \
-		src/libcrun/seccomp_notify.c \
-		src/libcrun/signals.c \
-		src/libcrun/status.c \
-		src/libcrun/net_device.c \
-		src/libcrun/terminal.c
+libcrun_SOURCES = tests/libcrun/utils.c \
+		tests/libcrun/string_map.c \
+		tests/libcrun/ring_buffer.c \
+		tests/libcrun/cgroup-cgroupfs.c \
+		tests/libcrun/cgroup-resources.c \
+		tests/libcrun/cgroup-setup.c \
+		tests/libcrun/cgroup-systemd.c \
+		tests/libcrun/cgroup-utils.c \
+		tests/libcrun/cgroup.c \
+		tests/libcrun/chroot_realpath.c \
+		tests/libcrun/cloned_binary.c \
+		tests/libcrun/container.c \
+		tests/libcrun/features.c \
+		tests/libcrun/criu.c \
+		tests/libcrun/custom-handler.c \
+		tests/libcrun/ebpf.c \
+		tests/libcrun/handlers/handler-utils.c \
+		tests/libcrun/handlers/krun.c \
+		tests/libcrun/handlers/mono.c \
+		tests/libcrun/handlers/spin.c \
+		tests/libcrun/handlers/wasmedge.c \
+		tests/libcrun/handlers/wasmer.c \
+		tests/libcrun/handlers/wasmtime.c \
+		tests/libcrun/handlers/wamr.c \
+		tests/libcrun/intelrdt.c \
+		tests/libcrun/io_priority.c \
+		tests/libcrun/linux.c \
+		tests/libcrun/mount_flags.c \
+		tests/libcrun/scheduler.c \
+		tests/libcrun/mempolicy.c \
+		tests/libcrun/seccomp.c \
+		tests/libcrun/seccomp_notify.c \
+		tests/libcrun/signals.c \
+		tests/libcrun/status.c \
+		tests/libcrun/net_device.c \
+		tests/libcrun/terminal.c
 
 # Legacy C libcrun sources (unit tests / optional --enable-crun). The product
 # OCI runtime binary is pure Rust (`crates/crun` → $(bindir)/crun).
-libcrun_SOURCES += src/libcrun/error.c \
-		src/libcrun/context.c \
-		src/libcrun/spec.c \
-		src/libcrun/container_load.c
+libcrun_SOURCES += tests/libcrun/error.c \
+		tests/libcrun/context.c \
+		tests/libcrun/spec.c \
+		tests/libcrun/container_load.c
 
 libocispec/libocispec.la:
 	$(MAKE) $(AM_MAKEFLAGS) -C libocispec libocispec.la
 
 if HAVE_EMBEDDED_BLAKE3
-libcrun_SOURCES += src/libcrun/blake3/blake3.c \
-		src/libcrun/blake3/blake3_portable.c
-endif
-
-libcrun_la_SOURCES = $(libcrun_SOURCES)
-libcrun_la_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -fvisibility=hidden -D CRUN_LIBDIR="\"$(CRUN_LIBDIR)\"" $(SANITIZER_CFLAGS)
-if ENABLE_COVERAGE
-libcrun_la_CFLAGS += $(COVERAGE_CFLAGS)
-libcrun_la_LDFLAGS = -version-info 1:0:0 -Wl,--version-script=$(abs_top_srcdir)/libcrun.lds $(COVERAGE_LDFLAGS) $(SANITIZER_LDFLAGS)
-else
-libcrun_la_LDFLAGS = -version-info 1:0:0 -Wl,--version-script=$(abs_top_srcdir)/libcrun.lds $(SANITIZER_LDFLAGS)
+libcrun_SOURCES += tests/libcrun/blake3/blake3.c \
+		tests/libcrun/blake3/blake3_portable.c
 endif
 
 if ENABLE_LIBCRUN
-include_HEADERS = src/libcrun/libcrun.h
+include_HEADERS = tests/libcrun/libcrun.h
 endif
-libcrun_la_LIBADD = libocispec/libocispec.la $(FOUND_LIBS) $(JSON_C_LIBS)
 
 # build a version with all the symbols visible for testing
 libcrun_testing_la_SOURCES = $(libcrun_SOURCES)
-libcrun_testing_la_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -fvisibility=default -D CRUN_LIBDIR="\"$(CRUN_LIBDIR)\"" $(SANITIZER_CFLAGS)
+# -I tests so `#include <libcrun/...>` and same-dir `"utils.h"` resolve after
+# the M5.4 move of the frozen C library into tests/libcrun/.
+libcrun_testing_la_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src -I $(abs_top_srcdir)/tests $(JSON_C_CFLAGS) -fvisibility=default -D CRUN_LIBDIR="\"$(CRUN_LIBDIR)\"" $(SANITIZER_CFLAGS)
 if ENABLE_COVERAGE
 libcrun_testing_la_CFLAGS += $(COVERAGE_CFLAGS)
 libcrun_testing_la_LDFLAGS = $(COVERAGE_LDFLAGS) $(SANITIZER_LDFLAGS)
@@ -118,17 +107,21 @@ libcrun_testing_la_LIBADD = libocispec/libocispec.la $(JSON_C_LIBS)
 if PYTHON_BINDINGS
 pyexec_LTLIBRARIES = python_crun.la
 python_crun_la_SOURCES = python/crun_python.c
-python_crun_la_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_srcdir)/src $(PYTHON_CFLAGS)
+python_crun_la_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_srcdir)/tests $(PYTHON_CFLAGS)
 python_crun_la_LDFLAGS = -avoid-version -module $(PYTHON_LDFLAGS)
-python_crun_la_LIBADD = libcrun.la $(PYTHON_LIBS) $(FOUND_LIBS) $(JSON_C_LIBS)
+# Pure-Rust libcrun C ABI (crates/libcrun-capi); FOUND_LIBS covers seccomp/etc.
+python_crun_la_LIBADD = $(CRUN_RUST_LIBCRUN) $(PYTHON_LIBS) $(FOUND_LIBS) -lpthread -ldl -lm
+python_crun_la_DEPENDENCIES = $(CRUN_RUST_LIBCRUN)
 endif
 
 if LUA_BINDINGS
 luaexec_LTLIBRARIES = luacrun.la
 luacrun_la_SOURCES = lua/lua_crun.c
-luacrun_la_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_srcdir)/src $(LUA_INCLUDE)
+luacrun_la_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_srcdir)/tests $(LUA_INCLUDE)
 luacrun_la_LDFLAGS = -avoid-version -module
-luacrun_la_LIBADD = libcrun.la $(LUA_LIB) $(FOUND_LIBS)
+luacrun_la_LIBADD = $(CRUN_RUST_LIBCRUN) $(LUA_LIB) $(FOUND_LIBS) -lpthread -ldl -lm
+luacrun_la_DEPENDENCIES = $(CRUN_RUST_LIBCRUN)
+endif
 
 LUACRUN_CLEAN_VERSION = $(shell git describe --tags | sed 's/-g[0-9a-f]\{7,9\}//')
 
@@ -155,39 +148,6 @@ dist-luarock: $(LUACRUN_ROCK)
 
 endif
 
-# The crun binary is a pure consumer of the public libcrun API: it includes
-# only <libcrun.h> and links dynamically against libcrun.so.  It therefore
-# does NOT get the libocispec/json-c include paths -- if a binary source file
-# ever reaches for an internal header the build breaks, which is intentional.
-crun_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_srcdir)/src -D CRUN_LIBDIR="\"$(CRUN_LIBDIR)\"" $(SANITIZER_CFLAGS)
-if ENABLE_COVERAGE
-crun_CFLAGS += $(COVERAGE_CFLAGS)
-endif
-crun_SOURCES = src/crun.c src/run.c src/delete.c src/kill.c src/pause.c src/unpause.c src/oci_features.c src/spec.c \
-		src/exec.c src/list.c src/create.c src/start.c src/state.c src/update.c src/ps.c \
-		src/checkpoint.c src/restore.c src/mounts.c src/run_create.c
-
-if DYNLOAD_LIBCRUN
-if ENABLE_COVERAGE
-crun_LDFLAGS = -Wl,--unresolved-symbols=ignore-all $(CRUN_LDFLAGS) $(COVERAGE_LDFLAGS) $(SANITIZER_LDFLAGS)
-else
-crun_LDFLAGS = -Wl,--unresolved-symbols=ignore-all $(CRUN_LDFLAGS) $(SANITIZER_LDFLAGS)
-endif
-else
-# The crun binary links dynamically against libcrun; it resolves 100% of its
-# libcrun symbols from the public API exported by libcrun.lds.  There is no
-# -static-libtool-libs smuggling: if a binary source file reaches for a symbol
-# that is not part of the public API, the dynamic link fails, which is
-# intentional.  It links only against libcrun (no direct libocispec/json-c/
-# system deps): those are transitively provided by libcrun.so.
-crun_LDADD = libcrun.la
-if ENABLE_COVERAGE
-crun_LDFLAGS = -Wl,--as-needed $(CRUN_LDFLAGS) $(COVERAGE_LDFLAGS) $(SANITIZER_LDFLAGS)
-else
-crun_LDFLAGS = -Wl,--as-needed $(CRUN_LDFLAGS) $(SANITIZER_LDFLAGS)
-endif
-endif
-
 EXTRA_DIST = COPYING COPYING.libcrun README.md NEWS SECURITY.md THREAT_MODEL.md \
 	RUST_CONVERSION.md RUST_CONVERSION_TODO.md RUST_CODING.md \
 	Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml \
@@ -203,45 +163,55 @@ EXTRA_DIST = COPYING COPYING.libcrun README.md NEWS SECURITY.md THREAT_MODEL.md 
 	crates/libcrun/Cargo.toml crates/libcrun/src/lib.rs \
 	crates/libcrun/src/error.rs crates/libcrun/src/context.rs crates/libcrun/src/spec.rs \
 	crates/libcrun/src/container.rs \
-	src/libcrun/context.c src/libcrun/container_load.c src/libcrun/container_oci_bridge.c \
-	src/libcrun/features.c \
+	crates/libcrun-capi/Cargo.toml crates/libcrun-capi/build.rs \
+	crates/libcrun-capi/c/vararg.c \
+	crates/libcrun-capi/src/lib.rs \
+	crates/libcrun-capi/src/error.rs crates/libcrun-capi/src/context.rs \
+	crates/libcrun-capi/src/container.rs crates/libcrun-capi/src/lifecycle.rs \
+	crates/libcrun-capi/src/logging.rs crates/libcrun-capi/src/util.rs \
+	crates/libcrun-capi/src/status.rs crates/libcrun-capi/src/checkpoint.rs \
+	crates/libcrun-capi/src/scaffold.rs \
+	tests/libcrun/context.c tests/libcrun/container_load.c tests/libcrun/container_oci_bridge.c \
+	tests/libcrun/features.c \
 	crates/crun/Cargo.toml crates/crun/src/main.rs \
 	build-aux/build-rust.sh docs/abi-checklist.md docs/annotations-inventory.md \
-	docs/status-layout.md tests/abi/smoke.c \
-	src/libcrun/rust_scaffold.c src/libcrun/error_vararg.c \
+	docs/status-layout.md docs/cargo-license-audit.md tests/abi/smoke.c \
+	tests/abi/check-libcrun-capi-symbols.sh \
+	tests/libcrun/rust_scaffold.c tests/libcrun/error_vararg.c \
 	crun.keyring rpm/crun.spec autogen.sh \
-	src/libcrun/blake3/blake3_impl.h src/libcrun/blake3/blake3.h \
-	src/crun.h src/crun_utils.h src/list.h src/run.h src/run_create.h src/delete.h src/kill.h src/pause.h src/unpause.h \
-	src/create.h src/start.h src/state.h src/exec.h src/oci_features.h src/spec.h src/update.h src/ps.h src/mounts.h \
-	src/checkpoint.h src/restore.h src/libcrun/seccomp_notify.h src/libcrun/seccomp_notify_plugin.h \
-	src/libcrun/container.h src/libcrun/seccomp.h src/libcrun/ebpf.h \
-	src/libcrun/cgroup.h src/libcrun/cgroup-cgroupfs.h \
-	src/libcrun/cgroup-internal.h \
-	src/libcrun/cgroup-resources.h src/libcrun/cgroup-setup.h \
-	src/libcrun/cgroup-systemd.h src/libcrun/cgroup-utils.h \
-	src/libcrun/custom-handler.h src/libcrun/io_priority.h \
-	src/libcrun/handlers/handler-utils.h \
-	src/libcrun/linux.h src/libcrun/utils.h src/libcrun/error.h src/libcrun/criu.h \
-	src/libcrun/scheduler.h src/libcrun/mempolicy.h src/libcrun/status.h src/libcrun/terminal.h \
-	src/libcrun/mount_flags.h src/libcrun/intelrdt.h src/libcrun/ring_buffer.h src/libcrun/string_map.h \
-	src/libcrun/json_gen_utils.h \
-	src/libcrun/net_device.h src/libcrun/spec.h \
-	src/libcrun/syscalls.h \
+	tests/libcrun/blake3/blake3_impl.h tests/libcrun/blake3/blake3.h \
+	tests/libcrun/seccomp_notify.h tests/libcrun/seccomp_notify_plugin.h \
+	tests/libcrun/container.h tests/libcrun/seccomp.h tests/libcrun/ebpf.h \
+	tests/libcrun/cgroup.h tests/libcrun/cgroup-cgroupfs.h \
+	tests/libcrun/cgroup-internal.h \
+	tests/libcrun/cgroup-resources.h tests/libcrun/cgroup-setup.h \
+	tests/libcrun/cgroup-systemd.h tests/libcrun/cgroup-utils.h \
+	tests/libcrun/custom-handler.h tests/libcrun/io_priority.h \
+	tests/libcrun/handlers/handler-utils.h \
+	tests/libcrun/linux.h tests/libcrun/utils.h tests/libcrun/error.h tests/libcrun/criu.h \
+	tests/libcrun/scheduler.h tests/libcrun/mempolicy.h tests/libcrun/status.h tests/libcrun/terminal.h \
+	tests/libcrun/mount_flags.h tests/libcrun/intelrdt.h tests/libcrun/ring_buffer.h tests/libcrun/string_map.h \
+	tests/libcrun/json_gen_utils.h \
+	tests/libcrun/net_device.h tests/libcrun/spec.h \
+	tests/libcrun/syscalls.h \
 	crun.1.md crun.1 libcrun.lds \
 	krun.1.md krun.1 \
 	lua/luacrun.rockspec lua/test_lua_bindings.lua \
 	python/test_python_bindings.py
 
 if !HAVE_EMBEDDED_BLAKE3
-EXTRA_DIST += src/libcrun/blake3/blake3.c \
-		src/libcrun/blake3/blake3_portable.c
+EXTRA_DIST += tests/libcrun/blake3/blake3.c \
+		tests/libcrun/blake3/blake3_portable.c
 endif
 
 UNIT_TESTS = tests/tests_libcrun_utils tests/tests_libcrun_ring_buffer tests/tests_libcrun_errors tests/tests_libcrun_intelrdt tests/tests_libcrun_terminal tests/tests_libcrun_custom_handler tests/tests_libcrun_linux tests/tests_libcrun_signals tests/tests_libcrun_mount_flags tests/tests_libcrun_chroot_realpath tests/tests_libcrun_seccomp_notify tests/tests_libcrun_cgroup
 
-# Legacy C `crun` is always noinst (unit/debug). Product install is Rust below.
-# `--enable-crun` is retained for configure compatibility but no longer installs C.
-noinst_PROGRAMS = crun
+# Product `crun` is Rust-only (rust-crun / install-exec-local). No C CLI binary.
+# LDFLAGS shared by frozen C unit tests (formerly attached to the C crun binary).
+CRUN_TEST_LDFLAGS = $(SANITIZER_LDFLAGS)
+if ENABLE_COVERAGE
+CRUN_TEST_LDFLAGS += $(COVERAGE_LDFLAGS)
+endif
 
 check_PROGRAMS = $(UNIT_TESTS) tests/tests_libcrun_fuzzer tests/no_openat2
 
@@ -262,70 +232,70 @@ tests_no_openat2_LDADD =
 tests_no_openat2_CFLAGS = $(WARN_CFLAGS) -g -O2
 tests_no_openat2_SOURCES = tests/no_openat2.c
 
-tests_tests_libcrun_utils_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_utils_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_utils_SOURCES = tests/tests_libcrun_utils.c
 tests_tests_libcrun_utils_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_utils_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_utils_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_ring_buffer_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_ring_buffer_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_ring_buffer_SOURCES = tests/tests_libcrun_ring_buffer.c
 tests_tests_libcrun_ring_buffer_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_ring_buffer_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_ring_buffer_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_intelrdt_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_intelrdt_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_intelrdt_SOURCES = tests/tests_libcrun_intelrdt.c
 tests_tests_libcrun_intelrdt_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_intelrdt_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_intelrdt_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_fuzzer_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_fuzzer_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_fuzzer_SOURCES = tests/tests_libcrun_fuzzer.c
 tests_tests_libcrun_fuzzer_LDADD = $(TESTS_LDADD) libocispec/libocispec.la $(JSON_C_LIBS)
-tests_tests_libcrun_fuzzer_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_fuzzer_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_errors_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_errors_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_errors_SOURCES = tests/tests_libcrun_errors.c
 tests_tests_libcrun_errors_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_errors_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_errors_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_terminal_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_terminal_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_terminal_SOURCES = tests/tests_libcrun_terminal.c
 tests_tests_libcrun_terminal_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_terminal_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_terminal_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_custom_handler_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_custom_handler_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_custom_handler_SOURCES = tests/tests_libcrun_custom_handler.c
 tests_tests_libcrun_custom_handler_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_custom_handler_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_custom_handler_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_linux_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_linux_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_linux_SOURCES = tests/tests_libcrun_linux.c
 tests_tests_libcrun_linux_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_linux_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_linux_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_signals_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_signals_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_signals_SOURCES = tests/tests_libcrun_signals.c
 tests_tests_libcrun_signals_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_signals_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_signals_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_mount_flags_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_mount_flags_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_mount_flags_SOURCES = tests/tests_libcrun_mount_flags.c
 tests_tests_libcrun_mount_flags_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_mount_flags_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_mount_flags_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_chroot_realpath_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_chroot_realpath_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_chroot_realpath_SOURCES = tests/tests_libcrun_chroot_realpath.c
 tests_tests_libcrun_chroot_realpath_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_chroot_realpath_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_chroot_realpath_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_seccomp_notify_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_seccomp_notify_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_seccomp_notify_SOURCES = tests/tests_libcrun_seccomp_notify.c
 tests_tests_libcrun_seccomp_notify_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_seccomp_notify_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_seccomp_notify_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
-tests_tests_libcrun_cgroup_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/src -I $(abs_top_srcdir)/src
+tests_tests_libcrun_cgroup_CFLAGS = $(WARN_CFLAGS) -I $(abs_top_builddir)/libocispec/src -I $(abs_top_srcdir)/libocispec/src $(JSON_C_CFLAGS) -I $(abs_top_builddir)/tests -I $(abs_top_srcdir)/tests
 tests_tests_libcrun_cgroup_SOURCES = tests/tests_libcrun_cgroup.c
 tests_tests_libcrun_cgroup_LDADD = $(TESTS_LDADD)
-tests_tests_libcrun_cgroup_LDFLAGS = $(crun_LDFLAGS)
+tests_tests_libcrun_cgroup_LDFLAGS = $(CRUN_TEST_LDFLAGS)
 
 TEST_EXTENSIONS = .py
 PY_LOG_COMPILER = $(PYTHON)
@@ -426,7 +396,7 @@ dist-hook:
 	$(AM_V_GEN)echo $(VERSION) > $(distdir)/.tarball-version
 	$(AM__GEN)cp git-version.h $(distdir)/.tarball-git-version.h
 
-EXTRA_DIST += $(PYTHON_TESTS) tests/run_rootless_systemd.sh tests/tests_utils.py tests/tap.h build-aux/git-version-gen src/libcrun/signals.perf src/libcrun/mount_flags.perf \
+EXTRA_DIST += $(PYTHON_TESTS) tests/run_rootless_systemd.sh tests/tests_utils.py tests/tap.h build-aux/git-version-gen tests/libcrun/signals.perf tests/libcrun/mount_flags.perf \
 	tests/run-rust-tests-docker.sh tests/run-rust-tests-docker-inner.sh \
 	tests/run-rust-oci-validation-docker.sh tests/run-rust-oci-validation-docker-inner.sh \
 	tests/run-rust-parity-compare-docker.sh tests/run-rust-parity-compare-docker-inner.sh \
@@ -447,8 +417,10 @@ endif
 CARGO ?= cargo
 CRUN_CARGO_FEATURES ?= seccomp,systemd,criu
 CARGO_TARGET_DIR ?= $(abs_top_builddir)/target
+# Shared by Python/Lua bindings (LIBADD above) and rust-libcrun.
+CRUN_RUST_LIBCRUN = $(CARGO_TARGET_DIR)/release/libcrun.a
 
-.PHONY: rust-crun
+.PHONY: rust-crun rust-libcrun
 rust-crun:
 	@command -v $(CARGO) >/dev/null 2>&1 || { \
 	  echo "error: $(CARGO) not found; install Rust to build the product crun" >&2; \
@@ -457,13 +429,38 @@ rust-crun:
 	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(CARGO) build --release -p crun \
 		--manifest-path "$(abs_top_srcdir)/Cargo.toml" \
 		--features "$(CRUN_CARGO_FEATURES)"
+	# Frozen Python suite resolves `./crun` via get_crun_path() when
+	# OCI_RUNTIME is unset — keep a builddir symlink to the Rust binary.
+	$(LN_S) -f "$(CARGO_TARGET_DIR)/release/crun$(EXEEXT)" "$(abs_top_builddir)/crun$(EXEEXT)"
+
+rust-libcrun:
+	@command -v $(CARGO) >/dev/null 2>&1 || { \
+	  echo "error: $(CARGO) not found; install Rust to build libcrun-capi" >&2; \
+	  exit 1; \
+	}
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(CARGO) build --release -p libcrun-capi \
+		--manifest-path "$(abs_top_srcdir)/Cargo.toml" \
+		--features "$(CRUN_CARGO_FEATURES)"
+
+$(CARGO_TARGET_DIR)/release/libcrun.a: rust-libcrun
 
 all-local: rust-crun
+
+CLEANFILES += crun$(EXEEXT)
 
 install-exec-local: rust-crun
 	$(MKDIR_P) "$(DESTDIR)$(bindir)"
 	$(INSTALL_PROGRAM) "$(CARGO_TARGET_DIR)/release/crun$(EXEEXT)" \
 		"$(DESTDIR)$(bindir)/crun$(EXEEXT)"
+if ENABLE_LIBCRUN
+	$(MAKE) $(AM_MAKEFLAGS) rust-libcrun
+	$(MKDIR_P) "$(DESTDIR)$(libdir)"
+	$(INSTALL_DATA) "$(CRUN_RUST_LIBCRUN)" "$(DESTDIR)$(libdir)/libcrun.a"
+	if test -f "$(CARGO_TARGET_DIR)/release/libcrun.so"; then \
+		$(INSTALL_PROGRAM) "$(CARGO_TARGET_DIR)/release/libcrun.so" \
+			"$(DESTDIR)$(libdir)/libcrun.so"; \
+	fi
+endif
 
 install-exec-hook:
 if ENABLE_KRUN
@@ -475,6 +472,9 @@ endif
 
 uninstall-hook:
 	rm -f $(DESTDIR)$(bindir)/crun$(EXEEXT)
+if ENABLE_LIBCRUN
+	rm -f $(DESTDIR)$(libdir)/libcrun.a $(DESTDIR)$(libdir)/libcrun.so
+endif
 if ENABLE_KRUN
 	rm -f $(DESTDIR)$(bindir)/krun$(EXEEXT)
 endif
@@ -492,19 +492,18 @@ sync:
 	(cd libocispec; git pull https://github.com/containers/libocispec main)
 
 coverity:
-	$(MAKE) $(AM_MAKEFLAGS) -C libocispec
-	$(MAKE) $(AM_MAKEFLAGS) crun
+	$(MAKE) $(AM_MAKEFLAGS) rust-crun
 
-libcrun.rs: src/libcrun/libcrun.h
-	bindgen src/libcrun/libcrun.h -- -I$(abs_top_srcdir)/src  > $@
+libcrun.rs: tests/libcrun/libcrun.h
+	bindgen tests/libcrun/libcrun.h -- -I$(abs_top_srcdir)/tests  > $@
 
 generate-rust-bindings: libcrun.rs
 
-generate-signals.c: src/libcrun/signals.perf
-	${GPERF} --lookup-function-name libcrun_signal_in_word_set -m 100 --null-strings --pic -tCEG -S1 $< > src/libcrun/signals.c
+generate-signals.c: tests/libcrun/signals.perf
+	${GPERF} --lookup-function-name libcrun_signal_in_word_set -m 100 --null-strings --pic -tCEG -S1 $< > tests/libcrun/signals.c
 
-generate-mount_flags.c: src/libcrun/mount_flags.perf
-	${GPERF} --lookup-function-name libcrun_mount_flag_in_word_set -m 100 -tCEG -S1 $< > src/libcrun/mount_flags.c
+generate-mount_flags.c: tests/libcrun/mount_flags.perf
+	${GPERF} --lookup-function-name libcrun_mount_flag_in_word_set -m 100 -tCEG -S1 $< > tests/libcrun/mount_flags.c
 
 clang-format:
 	$(srcdir)/build-aux/c-files.sh clang-format -style=file -i
@@ -531,11 +530,11 @@ CPPCHECK_FLAGS = \
 	--suppress=varFuncNullUB \
 	-D__has_attribute\(x\)=0 \
 	'-D__builtin_expect(x,y)=(x)' \
-	-i $(srcdir)/src/libcrun/blake3 \
-	-I $(builddir) -I $(srcdir)/src -I $(srcdir)/libocispec/src -I $(srcdir)/libocispec
+	-i $(srcdir)/tests/libcrun/blake3 \
+	-I $(builddir) -I $(srcdir)/tests -I $(srcdir)/libocispec/src -I $(srcdir)/libocispec
 
 cppcheck:
-	cppcheck $(CPPCHECK_FLAGS) $(srcdir)/src $(srcdir)/tests/*.c $(srcdir)/contrib/*.c
+	cppcheck $(CPPCHECK_FLAGS) $(srcdir)/tests/libcrun $(srcdir)/tests/*.c $(srcdir)/contrib/*.c
 
 # Code coverage targets
 if ENABLE_COVERAGE
@@ -577,7 +576,7 @@ coverage-html: coverage-check
 	else \
 		echo "Generating coverage report with gcov..."; \
 		mkdir -p docs/coverage; \
-		for src in $(libcrun_SOURCES) $(crun_SOURCES); do \
+		for src in $(libcrun_SOURCES); do \
 			if test -f "$${src}.gcno"; then \
 				$(GCOV) -o . $$src || true; \
 			fi; \

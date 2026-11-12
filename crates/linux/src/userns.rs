@@ -22,6 +22,60 @@ impl std::fmt::Display for UsernsError {
 
 impl std::error::Error for UsernsError {}
 
+/// C `get_root_in_the_userns` — host uid/gid mapped to container root.
+///
+/// Returns [`None`] when the caller is not host root, either mapping is
+/// missing, or both equal `host_uid`/`host_gid` (C clears to `-1` — no chown).
+pub fn get_root_in_the_userns(
+    linux: Option<&Linux>,
+    host_uid: u32,
+    host_gid: u32,
+) -> Option<(u32, u32)> {
+    if host_uid != 0 {
+        return None;
+    }
+    let linux = linux?;
+    let uid = linux
+        .uid_mappings
+        .as_deref()?
+        .iter()
+        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
+        .and_then(|m| m.host_id)?;
+    let gid = linux
+        .gid_mappings
+        .as_deref()?
+        .iter()
+        .find(|m| m.container_id.unwrap_or(u32::MAX) == 0)
+        .and_then(|m| m.host_id)?;
+    if uid == host_uid && gid == host_gid {
+        return None;
+    }
+    Some((uid, gid))
+}
+
+/// C `get_id_in_user_namespace` — map a container id to a host id via
+/// `uidMappings` / `gidMappings`, else the kernel overflow id.
+pub fn get_id_in_user_namespace(id: u32, maps: Option<&[IdMapping]>, is_uid: bool) -> u32 {
+    if let Some(maps) = maps {
+        for m in maps {
+            let container_id = m.container_id.unwrap_or(0);
+            let host_id = m.host_id.unwrap_or(0);
+            let size = m.size.unwrap_or(0);
+            if size == 0 {
+                continue;
+            }
+            if container_id <= id && id < container_id.saturating_add(size) {
+                return id - container_id + host_id;
+            }
+        }
+    }
+    if is_uid {
+        crun_utils::get_overflow_uid()
+    } else {
+        crun_utils::get_overflow_gid()
+    }
+}
+
 fn format_mappings(maps: &[IdMapping]) -> Result<String, UsernsError> {
     let mut out = String::new();
     for m in maps {
@@ -149,18 +203,92 @@ fn try_uidgidmap_helper(helper: &str, pid: i32, body: &str) -> Result<bool, User
         Ok(st) if st.success() => Ok(true),
         Ok(_) => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(UsernsError::Message(format!("run `{helper}`: {e}"))),
+        Err(e) => Err(UsernsError::Message(format!(
+            "run `{helper}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))),
     }
 }
 
 fn write_map_file(proc: &Path, name: &str, body: &str) -> Result<(), UsernsError> {
+    // C `libcrun_open_proc_pid_file` → `openat `/proc/<pid>/<name>``.
+    let path = proc.join(name);
+    let rel = path
+        .strip_prefix("/proc/")
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| {
+            format!(
+                "{}/{}",
+                proc.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("?"),
+                name
+            )
+        });
     let mut f = fs::OpenOptions::new()
         .write(true)
-        .open(proc.join(name))
-        .map_err(|e| UsernsError::Message(format!("open `{name}`: {e}")))?;
-    f.write_all(body.as_bytes())
-        .map_err(|e| UsernsError::Message(format!("write `{name}`: {e}")))?;
+        .open(&path)
+        .map_err(|e| {
+            UsernsError::Message(format!(
+                "openat `/proc/{rel}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+    // C `safe_write` → `write to `<fname>`` with fname = map name.
+    f.write_all(body.as_bytes()).map_err(|e| {
+        UsernsError::Message(format!(
+            "write to `{name}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
+}
+
+/// C `is_single_mapping` — one entry mapping `host_id` ↔ `container_id` size 1.
+fn is_single_mapping(maps: &[IdMapping], host_id: u32, container_id: u32) -> bool {
+    if maps.len() != 1 {
+        return false;
+    }
+    let m = &maps[0];
+    m.size.unwrap_or(0) == 1
+        && m.container_id.unwrap_or(u32::MAX) == container_id
+        && m.host_id.unwrap_or(u32::MAX) == host_id
+}
+
+/// C `write_id_map` `/proc` half: try full map; fallback to single mapping only
+/// when OCI maps are empty or already a single host↔container entry.
+fn write_one_map(
+    proc: &Path,
+    name: &str,
+    body: &str,
+    orig_maps: &[IdMapping],
+    host_id: u32,
+    container_id: u32,
+    skip_if_setgroups_denied: bool,
+    denied: &mut bool,
+) -> Result<(), UsernsError> {
+    match write_map_file(proc, name, body) {
+        Ok(()) => return Ok(()),
+        Err(e) => {
+            if !(orig_maps.is_empty() || is_single_mapping(orig_maps, host_id, container_id)) {
+                return Err(e);
+            }
+        }
+    }
+    if !skip_if_setgroups_denied || !*denied {
+        // C `deny_setgroups` → `write to `/proc/<pid>/setgroups``.
+        let setgroups = proc.join("setgroups");
+        fs::write(&setgroups, b"deny").map_err(|e| {
+            UsernsError::Message(format!(
+                "write to `{}`: {}",
+                setgroups.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        *denied = true;
+    }
+    let single = format!("{container_id} {host_id} 1\n");
+    write_map_file(proc, name, &single)
 }
 
 /// Write uid/gid maps for `pid` after it has unshared a user namespace.
@@ -232,35 +360,46 @@ pub fn write_id_mappings_with_ids(
         if gid_ok && uid_ok {
             return Ok(());
         }
+        // C `warn_on_failure` when OCI omitted uid maps (`!uid_mappings_len`).
+        if uid_mappings.is_empty() {
+            if !gid_ok {
+                eprintln!(
+                    "unable to invoke `newgidmap`, will try creating a user namespace with single mapping as an alternative"
+                );
+            }
+            if !uid_ok {
+                eprintln!(
+                    "unable to invoke `newuidmap`, will try creating a user namespace with single mapping as an alternative"
+                );
+            }
+        }
     }
 
-    // C `write_id_map`: try the full mapping first. Only deny setgroups when
-    // falling back to a single mapping — privileged multi-ID maps must leave
-    // setgroups allowed so `additionalGids` works.
+    // C `write_id_map`: try the full mapping first. Fallback only when OCI
+    // maps are empty or a single host↔container entry (use orig slices, not
+    // expanded defaults). Deny setgroups on fallback; uid may skip if already
+    // denied (C `skip_if_setgroups_denied`). Multi-map write failure is hard.
     let mut denied = false;
-    if write_map_file(&proc, "gid_map", &gid_body).is_err() {
-        fs::write(proc.join("setgroups"), b"deny")
-            .map_err(|e| UsernsError::Message(format!("write setgroups: {e}")))?;
-        denied = true;
-        let single = format_mappings(&[IdMapping {
-            container_id: Some(0),
-            host_id: Some(host_gid),
-            size: Some(1),
-        }])?;
-        write_map_file(&proc, "gid_map", &single)?;
-    }
-    if write_map_file(&proc, "uid_map", &uid_body).is_err() {
-        if !denied {
-            fs::write(proc.join("setgroups"), b"deny")
-                .map_err(|e| UsernsError::Message(format!("write setgroups: {e}")))?;
-        }
-        let single = format_mappings(&[IdMapping {
-            container_id: Some(0),
-            host_id: Some(host_uid),
-            size: Some(1),
-        }])?;
-        write_map_file(&proc, "uid_map", &single)?;
-    }
+    write_one_map(
+        &proc,
+        "gid_map",
+        &gid_body,
+        gid_mappings,
+        host_gid,
+        container_gid,
+        false,
+        &mut denied,
+    )?;
+    write_one_map(
+        &proc,
+        "uid_map",
+        &uid_body,
+        uid_mappings,
+        host_uid,
+        container_uid,
+        true,
+        &mut denied,
+    )?;
     Ok(())
 }
 
@@ -302,10 +441,18 @@ pub fn set_id_init(linux: Option<&Linux>, process: Option<&Process>) -> Result<(
     // C order: setresuid then setresgid (capabilities remain until later).
     let u = Uid::from_raw(uid);
     let g = Gid::from_raw(gid);
-    set_thread_res_uid(u, u, u)
-        .map_err(|e| UsernsError::Message(format!("setresuid to `{uid}`: {e}")))?;
-    set_thread_res_gid(g, g, g)
-        .map_err(|e| UsernsError::Message(format!("setresgid to `{gid}`: {e}")))?;
+    set_thread_res_uid(u, u, u).map_err(|e| {
+        UsernsError::Message(format!(
+            "setresuid to `{uid}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    set_thread_res_gid(g, g, g).map_err(|e| {
+        UsernsError::Message(format!(
+            "setresgid to `{gid}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(())
 }
 

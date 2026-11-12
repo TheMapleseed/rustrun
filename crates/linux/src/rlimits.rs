@@ -71,8 +71,12 @@ pub fn set_rlimits(rlimits: &[Rlimit]) -> Result<(), RlimitError> {
             current: r.soft,
             maximum: r.hard,
         };
-        setrlimit(resource, lim)
-            .map_err(|e| RlimitError::Message(format!("setrlimit `{ty}`: {e}")))?;
+        setrlimit(resource, lim).map_err(|e| {
+            RlimitError::Message(format!(
+                "setrlimit `{ty}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     Ok(())
 }

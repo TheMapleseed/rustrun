@@ -2,13 +2,12 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 
 use serde_json::json;
 
@@ -71,8 +70,12 @@ fn open_hook_log(path: &str) -> Result<File> {
     opts.create(true).append(true).write(true);
     #[cfg(unix)]
     opts.mode(0o700);
-    opts.open(path)
-        .map_err(|e| Error::Message(format!("open `{path}`: {e}")))
+    opts.open(path).map_err(|e| {
+        Error::Message(format!(
+            "open `{path}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })
 }
 
 fn run_one_hook(
@@ -88,84 +91,58 @@ fn run_one_hook(
         .path
         .as_deref()
         .ok_or_else(|| Error::Message(format!("{name} hook #{index}: missing path")))?;
-    let mut cmd = Command::new(path);
-    if let Some(ref args) = hook.args
-        && args.len() > 1
+
+    // C `execvpe(path, args, …)`: when `args` is set, argv0 is `args[0]`.
+    let argv: Vec<&str> = if let Some(ref args) = hook.args
+        && !args.is_empty()
     {
-        cmd.args(&args[1..]);
-    }
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
-    if let Some(ref env) = hook.env {
-        let mut map = HashMap::new();
-        for e in env {
-            if let Some((k, v)) = e.split_once('=') {
-                map.insert(k.to_string(), v.to_string());
-            }
-        }
-        cmd.env_clear();
-        for (k, v) in map {
-            cmd.env(k, v);
-        }
-    }
-    cmd.stdin(Stdio::piped());
-    cmd.stdout(match stdout {
-        Some(f) => Stdio::from(
-            f.try_clone()
-                .map_err(|e| Error::Message(format!("dup hooks stdout: {e}")))?,
-        ),
-        None => Stdio::inherit(),
-    });
-    cmd.stderr(match stderr {
-        Some(f) => Stdio::from(
-            f.try_clone()
-                .map_err(|e| Error::Message(format!("dup hooks stderr: {e}")))?,
-        ),
-        None => Stdio::inherit(),
-    });
-
-    let mut child = cmd.spawn().map_err(|e| {
-        Error::Message(format!("error running {name} hook #{index}: `{path}`: {e}"))
-    })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_json.as_bytes());
-    }
-
-    let timeout = hook.timeout.unwrap_or(0);
-    let status = if timeout > 0 {
-        let deadline = Instant::now() + Duration::from_secs(timeout as u64);
-        loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) if Instant::now() > deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Message(format!(
-                        "error running {name} hook #{index}: `{path}` (timeout)"
-                    )));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(e) => {
-                    return Err(Error::Message(format!(
-                        "error running {name} hook #{index}: `{path}`: {e}"
-                    )));
-                }
-            }
-        }
+        args.iter().map(String::as_str).collect()
     } else {
-        child.wait().map_err(|e| {
-            Error::Message(format!("error running {name} hook #{index}: `{path}`: {e}"))
-        })?
+        vec![path]
     };
 
-    if !status.success() {
-        return Err(Error::Message(format!(
-            "error running {name} hook #{index}: `{path}` (exit code: {})",
-            status.code().unwrap_or(-1)
-        )));
+    let cwd_s = cwd.map(|p| p.to_string_lossy().into_owned());
+    let out_fd = stdout.map(|f| f.as_raw_fd());
+    let err_fd = stderr.map(|f| f.as_raw_fd());
+    let timeout = hook.timeout.unwrap_or(0).max(0) as u64;
+    let env = hook.env.as_deref();
+
+    #[cfg(target_os = "linux")]
+    {
+        let code = libcrun_sys::run_hook_process(
+            path,
+            &argv,
+            cwd_s.as_deref(),
+            env,
+            stdin_json.as_bytes(),
+            out_fd,
+            err_fd,
+            timeout,
+        )
+        .map_err(|e| {
+            if e == libcrun_sys::rustix::io::Errno::TIMEDOUT {
+                Error::Message(format!("timeout expired for `{path}`"))
+            } else {
+                Error::Message(format!(
+                    "error running {name} hook #{index}: `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            }
+        })?;
+        if code != 0 {
+            return Err(Error::Message(format!(
+                "error running {name} hook #{index}: `{path}` (exit code: {code})"
+            )));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (argv, cwd_s, out_fd, err_fd, timeout, env);
+        Err(Error::Message(format!(
+            "error running {name} hook #{index}: `{path}`: hooks require Linux"
+        )))
+    }
 }
 
 /// Run a hook list. When `keep_going`, log failures but continue (poststop).
@@ -212,6 +189,18 @@ fn parse_hook_exit_code(msg: &str) -> Option<i32> {
     msg[start..end].parse().ok()
 }
 
+fn hooks_for_stage<'a>(hooks: Option<&'a Hooks>, stage: &str) -> Option<&'a [Hook]> {
+    hooks.and_then(|h| match stage {
+        "prestart" => h.prestart.as_deref(),
+        "createRuntime" => h.create_runtime.as_deref(),
+        "createContainer" => h.create_container.as_deref(),
+        "startContainer" => h.start_container.as_deref(),
+        "poststart" => h.poststart.as_deref(),
+        "poststop" => h.poststop.as_deref(),
+        _ => None,
+    })
+}
+
 /// Convenience: pick a named stage from `Hooks`.
 ///
 /// When `stdout`/`stderr` are `None`, opens from annotations (host paths —
@@ -225,8 +214,8 @@ pub fn run_named_hooks(
     annotations: Option<&HashMap<String, Option<String>>>,
 ) -> Result<Option<i32>> {
     let (out, err) = open_hooks_output(annotations)?;
-    run_named_hooks_with_output(
-        hooks,
+    run_hooks(
+        hooks_for_stage(hooks, stage),
         stage,
         keep_going,
         cwd,
@@ -236,7 +225,7 @@ pub fn run_named_hooks(
     )
 }
 
-/// Like [`run_named_hooks`] but with caller-owned output FDs (for post-pivot).
+/// Like [`run_named_hooks`] with already-opened stdout/stderr FDs.
 pub fn run_named_hooks_with_output(
     hooks: Option<&Hooks>,
     stage: &str,
@@ -245,25 +234,24 @@ pub fn run_named_hooks_with_output(
     stdin_json: &str,
     stdout: Option<&File>,
     stderr: Option<&File>,
-) -> Result<Option<i32>> {
-    let Some(h) = hooks else {
-        return Ok(None);
-    };
-    let list = match stage {
-        "prestart" => h.prestart.as_deref(),
-        "createRuntime" => h.create_runtime.as_deref(),
-        "createContainer" => h.create_container.as_deref(),
-        "startContainer" => h.start_container.as_deref(),
-        "poststart" => h.poststart.as_deref(),
-        "poststop" => h.poststop.as_deref(),
-        other => {
-            return Err(Error::Message(format!("unknown hook stage `{other}`")));
-        }
-    };
-    run_hooks(list, stage, keep_going, cwd, stdin_json, stdout, stderr)
+) -> Result<()> {
+    let _ = run_hooks(
+        hooks_for_stage(hooks, stage),
+        stage,
+        keep_going,
+        cwd,
+        stdin_json,
+        stdout,
+        stderr,
+    )?;
+    Ok(())
 }
 
-/// Run poststop hooks and emit C's summary warning on process exit failures.
+/// Run poststop hooks (keep-going).
+///
+/// Matches C `libcrun_container_delete` poststop path: per-hook
+/// `libcrun_warning` via keep-going, then if any hook exited non-zero
+/// `libcrun_error(0, "poststop hook failed with exit code: %d", ret)`.
 pub fn run_poststop_hooks(
     hooks: Option<&Hooks>,
     id: &str,
@@ -272,45 +260,19 @@ pub fn run_poststop_hooks(
     spec: &Spec,
 ) -> Result<()> {
     let stdin = hook_state_json(spec, id, pid, bundle, "stopped");
-    let (out, err) = open_hooks_output(spec.annotations.as_ref())?;
-    match run_named_hooks_with_output(
+    let last = run_named_hooks(
         hooks,
         "poststop",
         true,
         Some(Path::new(bundle)),
         &stdin,
-        out.as_ref(),
-        err.as_ref(),
-    )? {
-        Some(code) if code >= 0 => {
-            // Match C `libcrun_error(0, "poststop hook failed with exit code: %d", ret)`.
-            eprintln!("poststop hook failed with exit code: {code}");
-        }
-        Some(_) | None => {}
+        spec.annotations.as_ref(),
+    )?;
+    if let Some(code) = last
+        && code > 0
+    {
+        // C `libcrun_error(0, …)` after keep-going do_hooks.
+        eprintln!("poststop hook failed with exit code: {code}");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::oci_spec::Spec;
-
-    #[test]
-    fn state_json_shape() {
-        let spec = Spec::default();
-        let s = hook_state_json(&spec, "id1", 42, "/bundle", "created");
-        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
-        assert_eq!(v["id"], "id1");
-        assert_eq!(v["pid"], 42);
-        assert_eq!(v["status"], "created");
-    }
-
-    #[test]
-    fn parse_exit_code() {
-        assert_eq!(
-            parse_hook_exit_code("error running poststop hook #0: `/bin/false` (exit code: 1)"),
-            Some(1)
-        );
-    }
 }

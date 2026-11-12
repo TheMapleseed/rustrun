@@ -31,14 +31,42 @@ fn read_unified_cgroup_pid(pid: i32) -> Option<String> {
     None
 }
 
-fn write_pid_to_procs(procs: &Path, pid: i32) -> std::io::Result<()> {
-    let mut f = fs::OpenOptions::new().write(true).open(procs)?;
-    write!(f, "{pid}")?;
-    Ok(())
+enum ProcsErr {
+    Open(std::io::Error),
+    Write(std::io::Error),
 }
 
-fn io_to_cgroup_err(path: &Path, e: std::io::Error) -> CgroupError {
-    CgroupError::Message(format!("write `{}`: {e}", path.display()))
+impl ProcsErr {
+    fn errno(&self) -> Option<i32> {
+        match self {
+            Self::Open(e) | Self::Write(e) => e.raw_os_error(),
+        }
+    }
+
+    fn into_cgroup(self, path: &Path) -> CgroupError {
+        match self {
+            Self::Open(e) => CgroupError::Message(format!(
+                "open `{}` for writing: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            )),
+            Self::Write(e) => CgroupError::Message(format!(
+                "write to `{}`: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            )),
+        }
+    }
+}
+
+fn write_pid_to_procs(procs: &Path, pid: i32) -> Result<(), ProcsErr> {
+    // C `write_cgroup_file` → `write_file_at_with_flags`.
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .open(procs)
+        .map_err(ProcsErr::Open)?;
+    write!(f, "{pid}").map_err(ProcsErr::Write)?;
+    Ok(())
 }
 
 /// Write `pid` into the target cgroup's `cgroup.procs`.
@@ -56,12 +84,12 @@ pub fn move_process_to_cgroup(
     let path = procs_path(cgroup_path, subsystem, mode);
     match write_pid_to_procs(&path, pid) {
         Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(95) /* EOPNOTSUPP */ && mode == CgroupMode::Unified => {
+        Err(e) if e.errno() == Some(95) /* EOPNOTSUPP */ && mode == CgroupMode::Unified => {
             // C `move_process_to_cgroup`: convert to threaded and retry.
             crate::enter::maybe_make_cgroup_threaded(cgroup_path)?;
-            write_pid_to_procs(&path, pid).map_err(|e| io_to_cgroup_err(&path, e))
+            write_pid_to_procs(&path, pid).map_err(|e| e.into_cgroup(&path))
         }
-        Err(e) => Err(io_to_cgroup_err(&path, e)),
+        Err(e) => Err(e.into_cgroup(&path)),
     }
 }
 
@@ -86,8 +114,8 @@ pub fn join_process_to_cgroup(
     let procs = procs_path(cgroup_path, None, mode);
     match write_pid_to_procs(&procs, pid) {
         Ok(()) => return Ok(()),
-        Err(e) if e.raw_os_error() == Some(16) /* EBUSY */ => {}
-        Err(e) => return Err(io_to_cgroup_err(&procs, e)),
+        Err(e) if e.errno() == Some(16) /* EBUSY */ => {}
+        Err(e) => return Err(e.into_cgroup(&procs)),
     }
 
     for _ in 0..20 {
@@ -109,9 +137,13 @@ pub fn join_process_to_cgroup(
         ensure_not_frozen(&dest)?;
         let dest_procs = procs_path(&dest, None, mode);
         match write_pid_to_procs(&dest_procs, pid) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.raw_os_error() == Some(16) /* EBUSY */ && init_pid > 0 => continue,
-            Err(e) => return Err(io_to_cgroup_err(&dest_procs, e)),
+            Ok(()) => {
+                // C `copy_owner(cgroup_path_procs, cgroup_crun_exec_path)`.
+                crate::chown::copy_owner(&procs, &dest)?;
+                return Ok(());
+            }
+            Err(e) if e.errno() == Some(16) /* EBUSY */ && init_pid > 0 => continue,
+            Err(e) => return Err(e.into_cgroup(&dest_procs)),
         }
     }
     Err(CgroupError::Message(format!(

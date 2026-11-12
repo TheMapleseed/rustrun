@@ -13,10 +13,10 @@ main (void)
   unsigned int v;
 
   v = crun_rs_scaffold_version ();
-  /* 0 = C stub only; >=1 = Rust archive (1 = error/logging moved).  */
-  if (v == 0)
+  /* 0 = C stub only; >=3 = pure-Rust libcrun-capi (error+context+load).  */
+  if (v < 3)
     {
-      fprintf (stderr, "crun_rs_scaffold_version is 0 (Rust archive not linked?)\n");
+      fprintf (stderr, "crun_rs_scaffold_version is %u (want >= 3)\n", v);
       return 1;
     }
   return 0;

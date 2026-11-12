@@ -1,12 +1,14 @@
 //! Container delete / kill / pause / resume (pure Rust).
 
 use crun_cgroup::{self, CgroupError};
-use crun_linux::{kill_pid, parse_signal};
+use crun_linux::{kill_linux, parse_signal};
 use libcrun_sys::rustix::process::Signal;
 
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeContext;
-use crate::status::{ContainerState, StatusError, check_pid_valid, resolve_state};
+use crate::status::{
+    ContainerState, StatusError, is_container_running, resolve_state_result,
+};
 
 impl From<crun_linux::SignalError> for Error {
     fn from(value: crun_linux::SignalError) -> Self {
@@ -36,17 +38,16 @@ impl RuntimeContext {
             Err(e) => return Err(e.into()),
         };
 
-        let state = resolve_state(&store, id, &status);
+        // C `container_delete_internal`: propagate `is_container_running` errors;
+        // running without fifo → refuse; created (fifo) → force.
         let mut force = force;
         if !force {
-            match state {
-                ContainerState::Stopped | ContainerState::Created => {
-                    // Created is treated like force (C does the same).
-                    if matches!(state, ContainerState::Created) {
-                        force = true;
-                    }
-                }
-                ContainerState::Running | ContainerState::Paused | ContainerState::Creating => {
+            match resolve_state_result(&store, id, &status)? {
+                ContainerState::Stopped => {}
+                ContainerState::Created => force = true,
+                ContainerState::Running
+                | ContainerState::Paused
+                | ContainerState::Creating => {
                     return Err(Error::Message(format!(
                         "the container `{id}` is not in `created` or `stopped` state"
                     )));
@@ -55,11 +56,29 @@ impl RuntimeContext {
         }
 
         if force {
-            let _ = kill_pid(status.pid, Signal::KILL);
-            if status.cgroup_path.is_empty() {
-                let _ = Self::warn_no_cgroup_no_pidns_at(&store, id);
-            } else {
-                let _ = crun_cgroup::cgroup_killall_path(&status.cgroup_path, Signal::KILL);
+            // C `libcrun_container_delete`: with a new pid ns (or no cgroup),
+            // `libcrun_kill_linux(SIGKILL)` is enough; otherwise cgroup killall.
+            let has_new_pidns = Self::spec_has_new_pidns(&store, id);
+            if has_new_pidns || status.cgroup_path.is_empty() {
+                match kill_linux(&status, Signal::KILL) {
+                    Ok(()) => {
+                        if !has_new_pidns {
+                            let _ = Self::warn_no_cgroup_no_pidns_at(&store, id);
+                        }
+                    }
+                    Err(e) if e.is_gone() => {}
+                    Err(e) => return Err(e.into()),
+                }
+            } else if let Err(e) =
+                crun_cgroup::cgroup_killall_path(&status.cgroup_path, Signal::KILL)
+            {
+                // Best-effort like C when the cgroup is already gone.
+                if !matches!(
+                    &e,
+                    CgroupError::Io(io) if io.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return Err(e.into());
+                }
             }
         }
 
@@ -105,17 +124,12 @@ impl RuntimeContext {
         }
     }
 
-    /// Signal the container init process.
+    /// Signal the container init process (C `libcrun_container_kill`).
     pub fn kill(&self, id: &str, signal: &str) -> Result<()> {
         let sig = parse_signal(signal)?;
         let status = self.store().read_status(id)?;
-        match kill_pid(status.pid, sig) {
-            Ok(()) => Ok(()),
-            Err(crun_linux::SignalError::Kill(e)) if e == libcrun_sys::rustix::io::Errno::SRCH => {
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
+        kill_linux(&status, sig)?;
+        Ok(())
     }
 
     /// Signal all processes in the container cgroup, or init if no cgroup path.
@@ -123,20 +137,29 @@ impl RuntimeContext {
         let sig = parse_signal(signal)?;
         let status = self.store().read_status(id)?;
         if status.cgroup_path.is_empty() {
-            self.kill(id, signal)?;
+            // C: ESRCH is not an error when there is no cgroup.
+            match kill_linux(&status, sig) {
+                Ok(()) => {}
+                Err(e) if e.is_gone() => {}
+                Err(e) => return Err(e.into()),
+            }
             self.warn_no_cgroup_no_pidns(id)?;
             return Ok(());
         }
         match crun_cgroup::cgroup_killall_path(&status.cgroup_path, sig) {
             Ok(()) => Ok(()),
             Err(CgroupError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Fall back to init if the cgroup is already gone.
-                self.kill(id, signal)
+                match kill_linux(&status, sig) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.is_gone() => Ok(()),
+                    Err(e) => Err(e.into()),
+                }
             }
-            Err(CgroupError::Message(_)) => {
-                // Fall back to init if cgroup.procs is unavailable.
-                self.kill(id, signal)
-            }
+            Err(CgroupError::Message(_)) => match kill_linux(&status, sig) {
+                Ok(()) => Ok(()),
+                Err(e) if e.is_gone() => Ok(()),
+                Err(e) => Err(e.into()),
+            },
             Err(e) => Err(e.into()),
         }
     }
@@ -146,20 +169,17 @@ impl RuntimeContext {
         Self::warn_no_cgroup_no_pidns_at(&self.store(), id)
     }
 
-    fn warn_no_cgroup_no_pidns_at(store: &crate::status::StatusStore, id: &str) -> Result<()> {
-        let dir = store.state_dir(id).ok();
-        let Some(dir) = dir else {
-            return Ok(());
+    fn spec_has_new_pidns(store: &crate::status::StatusStore, id: &str) -> bool {
+        let Ok(dir) = store.state_dir(id) else {
+            return false;
         };
-        let config_path = dir.join("config.json");
-        let Ok(json) = std::fs::read_to_string(config_path) else {
-            return Ok(());
+        let Ok(json) = std::fs::read_to_string(dir.join("config.json")) else {
+            return false;
         };
         let Ok(spec) = crate::oci_spec::Spec::from_json(&json) else {
-            return Ok(());
+            return false;
         };
-        let has_new_pidns = spec
-            .linux
+        spec.linux
             .as_ref()
             .and_then(|l| l.namespaces.as_ref())
             .is_some_and(|ns| {
@@ -167,8 +187,11 @@ impl RuntimeContext {
                     n.r#type.as_deref() == Some("pid")
                         && n.path.as_ref().is_none_or(|p| p.is_empty())
                 })
-            });
-        if !has_new_pidns {
+            })
+    }
+
+    fn warn_no_cgroup_no_pidns_at(store: &crate::status::StatusStore, id: &str) -> Result<()> {
+        if !Self::spec_has_new_pidns(store, id) {
             // Match C `libcrun_error(0, …)` — printed to stderr as a warning.
             eprintln!(
                 "the container has no cgroup and no private PID namespace, so only its init process is signaled"
@@ -179,7 +202,7 @@ impl RuntimeContext {
 
     pub(crate) fn require_running(&self, id: &str) -> Result<crate::status::StatusFile> {
         let status = self.store().read_status(id)?;
-        if !check_pid_valid(&status) {
+        if !is_container_running(&status)? {
             return Err(Error::Message(format!(
                 "the container `{id}` is not running"
             )));

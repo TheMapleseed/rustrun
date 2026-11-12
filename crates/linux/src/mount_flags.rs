@@ -56,6 +56,10 @@ pub struct ParsedMountOptions {
     pub flags: u64,
     pub propagation: u64,
     pub extra: ExtraMountFlags,
+    /// Recursive clear bits from `r*` options (C `rec_clear` / `OPTION_RECURSIVE`).
+    pub rec_clear: u64,
+    /// Recursive set bits from `r*` options (C `rec_set` / `OPTION_RECURSIVE`).
+    pub rec_set: u64,
     /// Data/options not consumed as flags (e.g. `size=…` for tmpfs).
     pub data: Vec<String>,
     /// True when any option other than bind/rbind/propagation was parsed
@@ -238,12 +242,50 @@ pub fn get_bind_mount_locked_flags(
     0
 }
 
+/// C `get_default_flags` — used only when OCI mount `options` is omitted (`None`).
+///
+/// Returns `(flags, data)`. Empty `options: []` must **not** call this (C treats
+/// a present empty array as no defaults).
+pub fn get_default_flags(destination: &str, host_uid: u32) -> (u64, Vec<String>) {
+    match destination {
+        "/proc" => (0, Vec::new()),
+        "/dev/cgroup" | "/sys/fs/cgroup" => (
+            ms::NOEXEC | ms::NOSUID | ms::STRICTATIME,
+            vec!["none,name=".into()],
+        ),
+        "/dev" => (ms::NOEXEC | ms::STRICTATIME, vec!["mode=755".into()]),
+        "/dev/shm" => (
+            ms::NOEXEC | ms::NOSUID | ms::NODEV,
+            vec!["mode=1777,size=65536k".into()],
+        ),
+        "/dev/mqueue" => (ms::NOEXEC | ms::NOSUID | ms::NODEV, Vec::new()),
+        "/dev/pts" => {
+            let data = if host_uid == 0 {
+                "newinstance,ptmxmode=0666,mode=620,gid=5"
+            } else {
+                "newinstance,ptmxmode=0666,mode=620"
+            };
+            (ms::NOEXEC | ms::NOSUID, vec![data.into()])
+        }
+        "/sys" => (ms::NOEXEC | ms::NOSUID | ms::NODEV, Vec::new()),
+        _ => (0, Vec::new()),
+    }
+}
+
 /// Parse OCI mount options into kernel flags + leftover data strings.
 pub fn parse_mount_options(options: &[String]) -> ParsedMountOptions {
     let mut out = ParsedMountOptions::default();
     for opt in options {
         if let Some(o) = lookup(opt) {
             out.extra |= o.extra;
+            // C `get_mount_flags`: recursive options also feed `rec_clear`/`rec_set`.
+            if o.extra.contains(ExtraMountFlags::RECURSIVE) {
+                if o.clear {
+                    out.rec_clear |= o.flags;
+                } else {
+                    out.rec_set |= o.flags;
+                }
+            }
             if o.flags != 0 && (o.flags & !PROPAGATION) == 0 {
                 if !o.clear {
                     out.propagation |= o.flags;
@@ -300,6 +342,29 @@ mod tests {
     fn rw_clears_ro() {
         let opts = parse_mount_options(&["ro".into(), "rw".into()]);
         assert_eq!(opts.flags & ms::RDONLY, 0);
+    }
+
+    #[test]
+    fn recursive_options_feed_rec_clear_set() {
+        let opts = parse_mount_options(&["rbind".into(), "rro".into(), "rrw".into()]);
+        assert_eq!(opts.rec_set & ms::RDONLY, 0);
+        assert_eq!(opts.rec_clear & ms::RDONLY, ms::RDONLY);
+        assert_eq!(opts.flags & ms::RDONLY, 0);
+        let set_only = parse_mount_options(&["rro".into(), "rnosuid".into()]);
+        assert_eq!(set_only.rec_set & (ms::RDONLY | ms::NOSUID), ms::RDONLY | ms::NOSUID);
+        assert_eq!(set_only.rec_clear, 0);
+    }
+
+    #[test]
+    fn default_flags_dev_shm_and_pts() {
+        let (flags, data) = get_default_flags("/dev/shm", 0);
+        assert_eq!(flags & (ms::NOEXEC | ms::NOSUID | ms::NODEV), ms::NOEXEC | ms::NOSUID | ms::NODEV);
+        assert_eq!(data, vec!["mode=1777,size=65536k".to_string()]);
+        let (_, pts_root) = get_default_flags("/dev/pts", 0);
+        assert!(pts_root[0].contains("gid=5"));
+        let (_, pts_user) = get_default_flags("/dev/pts", 1000);
+        assert!(!pts_user[0].contains("gid=5"));
+        assert_eq!(get_default_flags("/proc", 0), (0, Vec::new()));
     }
 
     #[test]

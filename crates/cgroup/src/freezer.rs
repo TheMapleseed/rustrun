@@ -54,12 +54,24 @@ pub fn pause_unpause(cgroup_path: &str, pause: bool) -> Result<(), CgroupError> 
     let mode = cgroup_mode()?;
     let path = freeze_control_path(cgroup_path, mode);
     let payload = freeze_payload(mode, pause);
+    // C `write_cgroup_file` → `open `path` for writing` / `write to `path``.
     let mut f = fs::OpenOptions::new()
         .write(true)
         .open(&path)
-        .map_err(|e| CgroupError::Message(format!("open `{}`: {e}", path.display())))?;
-    f.write_all(payload.as_bytes())
-        .map_err(|e| CgroupError::Message(format!("write `{}`: {e}", path.display())))?;
+        .map_err(|e| {
+            CgroupError::Message(format!(
+                "open `{}` for writing: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+    f.write_all(payload.as_bytes()).map_err(|e| {
+        CgroupError::Message(format!(
+            "write to `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
 }
 

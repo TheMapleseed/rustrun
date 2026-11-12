@@ -18,5 +18,6 @@ native = ["dep:libseccomp"]
 
 [dependencies]
 crun-oci-spec = { path = "../oci-spec" }
+crun-utils = { path = "../utils" }
 libcrun-sys = { path = "../libcrun-sys" }
 libseccomp = { version = "0.4", optional = true }

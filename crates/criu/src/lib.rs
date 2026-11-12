@@ -208,7 +208,13 @@ pub fn parse_page_server(arg: &str) -> Result<(String, u16)> {
 /// Default image directory: `$cwd/checkpoint` (C CLI behaviour).
 pub fn default_image_path() -> Result<PathBuf> {
     let cwd =
-        std::env::current_dir().map_err(|e| CriuError::Message(format!("getcwd failed: {e}")))?;
+        std::env::current_dir().map_err(|e| {
+            // C CLI `libcrun_fail_with_error (errno, "getcwd failed")`.
+            CriuError::Message(format!(
+                "getcwd failed: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     Ok(cwd.join("checkpoint"))
 }
 
@@ -271,8 +277,9 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     let image_path = resolve_image_path(&req.opts)?;
     fs::create_dir_all(&image_path).map_err(|e| {
         CriuError::Message(format!(
-            "error creating checkpoint directory `{}`: {e}",
-            image_path.display()
+            "error creating checkpoint directory `{}`: {}",
+            image_path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))
     })?;
     let _ = fs::set_permissions(&image_path, fs::Permissions::from_mode(0o700));
@@ -282,30 +289,33 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
         .open(&image_path)
         .map_err(|e| {
             CriuError::Message(format!(
-                "error opening checkpoint directory `{}`: {e}",
-                image_path.display()
-            ))
+            "error opening checkpoint directory `{}`: {}",
+            image_path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
         })?;
 
     if let Some(ref descriptors) = req.external_descriptors {
         let path = image_path.join("descriptors.json");
         fs::write(&path, descriptors)
-            .map_err(|e| CriuError::Message(format!("error saving CRIU descriptors file: {e}")))?;
+            .map_err(|e| CriuError::Message(format!("error saving CRIU descriptors file: {}", crun_utils::errno_message(e.raw_os_error().unwrap_or(0)))))?;
     }
 
     let work_dir = match &req.opts.work_path {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
                 CriuError::Message(format!(
-                    "error creating work directory `{}`: {e}",
-                    p.display()
-                ))
+            "error creating CRIU work directory `{}`: {}",
+            p.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
             })?;
             Some(OpenOptions::new().read(true).open(p).map_err(|e| {
                 CriuError::Message(format!(
-                    "error opening work directory `{}`: {e}",
-                    p.display()
-                ))
+            "error opening CRIU work directory `{}`: {}",
+            p.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
             })?)
         }
         None => None,
@@ -440,24 +450,27 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         .open(&image_path)
         .map_err(|e| {
             CriuError::Message(format!(
-                "error opening checkpoint directory `{}`: {e}",
-                image_path.display()
-            ))
+            "error opening checkpoint directory `{}`: {}",
+            image_path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
         })?;
 
     let work_dir = match &req.opts.work_path {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
                 CriuError::Message(format!(
-                    "error creating work directory `{}`: {e}",
-                    p.display()
-                ))
+            "error creating CRIU work directory `{}`: {}",
+            p.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
             })?;
             Some(OpenOptions::new().read(true).open(p).map_err(|e| {
                 CriuError::Message(format!(
-                    "error opening work directory `{}`: {e}",
-                    p.display()
-                ))
+            "error opening CRIU work directory `{}`: {}",
+            p.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
             })?)
         }
         None => None,
@@ -473,14 +486,16 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
     let criu_root = req.bundle.join("criu-root");
     fs::create_dir_all(&criu_root).map_err(|e| {
         CriuError::Message(format!(
-            "error creating restore directory `{}`: {e}",
-            criu_root.display()
+            "error creating restore directory `{}`: {}",
+            criu_root.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))
     })?;
     libcrun_sys::rustix::mount::mount_bind_recursive(&rootfs_abs, &criu_root).map_err(|e| {
         CriuError::Message(format!(
-            "error mounting restore directory `{}`: {e}",
-            criu_root.display()
+            "error mounting restore directory `{}`: {}",
+            criu_root.display(),
+            crun_utils::errno_message(e.raw_os_error())
         ))
     })?;
 
@@ -549,7 +564,10 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         }
         for (fd, key) in &req.inherit_fds {
             criu.add_inherit_fd(*fd, key.clone())
-                .map_err(|e| CriuError::Message(format!("CRIU: failed adding inherit fd: {e}")))?;
+                .map_err(|e| {
+                    // C `CRIU: failed adding fd` with libcriu `-ret` errno.
+                    CriuError::Message(format!("CRIU: failed adding fd: {e}"))
+                })?;
         }
         for (ns, ns_file) in &req.join_ns {
             criu.join_ns_add(ns.clone(), ns_file.clone(), None);
@@ -614,24 +632,27 @@ fn prepare_restore_mounts(root: &Path, mounts: &[RestoreMount]) -> Result<()> {
             if is_dir {
                 fs::create_dir_all(&target).map_err(|e| {
                     CriuError::Message(format!(
-                        "error creating mountpoint `{}`: {e}",
-                        target.display()
+                        "create directory `{}`: {}",
+                        target.display(),
+                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
                     ))
                 })?;
             } else {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|e| {
                         CriuError::Message(format!(
-                            "error creating parent for `{}`: {e}",
-                            target.display()
+                            "create directory `{}`: {}",
+                            parent.display(),
+                            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
                         ))
                     })?;
                 }
                 if !target.exists() {
                     fs::File::create(&target).map_err(|e| {
                         CriuError::Message(format!(
-                            "error creating mountpoint file `{}`: {e}",
-                            target.display()
+                            "create file `{}`: {}",
+                            target.display(),
+                            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
                         ))
                     })?;
                 }
@@ -641,8 +662,13 @@ fn prepare_restore_mounts(root: &Path, mounts: &[RestoreMount]) -> Result<()> {
                     continue;
                 };
                 // Non-recursive: matches C (nested points created into the source).
+                // C `bind mount `%s` to `%s``.
                 mount_bind(source, &target).map_err(|e| {
-                    CriuError::Message(format!("bind mount `{source}` to `{}`: {e}", m.destination))
+                    CriuError::Message(format!(
+                        "bind mount `{source}` to `{}`: {}",
+                        m.destination,
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
                 })?;
                 mounted.push(target);
             }
@@ -722,7 +748,10 @@ fn apply_descriptors_inherit(image_path: &Path, criu: &mut rust_criu::Criu) -> R
             continue;
         }
         criu.add_inherit_fd(fd, target.clone())
-            .map_err(|e| CriuError::Message(format!("CRIU: failed adding inherit fd: {e}")))?;
+            .map_err(|e| {
+                    // C `CRIU: failed adding fd` with libcriu `-ret` errno.
+                    CriuError::Message(format!("CRIU: failed adding fd: {e}"))
+                })?;
     }
     Ok(())
 }

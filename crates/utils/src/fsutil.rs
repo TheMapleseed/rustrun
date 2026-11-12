@@ -14,8 +14,9 @@ pub fn path_exists(path: impl AsRef<Path>) -> Result<bool, PathError> {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(PathError::Message(format!(
-            "access `{}`: {e}",
-            path.as_ref().display()
+            "access `{}`: {}",
+            path.as_ref().display(),
+            crate::errno_message(e.raw_os_error().unwrap_or(0))
         ))),
     }
 }
@@ -30,7 +31,13 @@ pub fn dir_p(path: impl AsRef<Path>, nofollow: bool) -> Result<bool, PathError> 
     } else {
         std::fs::metadata(path.as_ref())
     }
-    .map_err(|e| PathError::Message(format!("stat `{}`: {e}", path.as_ref().display())))?;
+    .map_err(|e| {
+        PathError::Message(format!(
+            "stat `{}`: {}",
+            path.as_ref().display(),
+            crate::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(meta.is_dir())
 }
 
@@ -46,7 +53,7 @@ pub fn get_file_type_at(
         AtFlags::empty()
     };
     let st = statat(dirfd.as_fd(), path, flags)
-        .map_err(|e| PathError::Message(format!("stat `{path}`: {e}")))?;
+        .map_err(|e| PathError::Message(format!("stat `{path}`: {}", crate::errno_message(e.raw_os_error()))))?;
     Ok(st.st_mode)
 }
 
@@ -59,7 +66,12 @@ pub fn get_file_type(nofollow: bool, path: &str) -> Result<RawMode, PathError> {
 /// C `get_file_type_fd` — `fstat` mode bits.
 pub fn get_file_type_fd(fd: impl AsFd) -> Result<RawMode, PathError> {
     use libcrun_sys::rustix::fs::fstat;
-    let st = fstat(fd.as_fd()).map_err(|e| PathError::Message(format!("fstat: {e}")))?;
+    let st = fstat(fd.as_fd()).map_err(|e| {
+        PathError::Message(format!(
+            "fstat: {}",
+            crate::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(st.st_mode)
 }
 
@@ -83,7 +95,7 @@ pub fn create_file_if_missing_at(
                 Ok(mode_bits) if FileType::from_raw_mode(mode_bits) == FileType::RegularFile => {
                     Ok(())
                 }
-                _ => Err(PathError::Message(format!("create file `{file}`: {e}"))),
+                _ => Err(PathError::Message(format!("create file `{file}`: {}", crate::errno_message(e.raw_os_error())))),
             }
         }
     }
@@ -118,7 +130,7 @@ fn ensure_directory_internal_at(
                 Ok(true) => return Ok(()),
                 _ => {
                     return Err(PathError::Message(format!(
-                        "create directory `{path}`: {e}"
+                        "create directory `{path}`: {}", crate::errno_message(e.raw_os_error())
                     )));
                 }
             }
@@ -139,7 +151,7 @@ fn ensure_directory_internal_at(
         Err(e) => match dir_p_at(dirfd, path, false) {
             Ok(true) => Ok(()),
             _ => Err(PathError::Message(format!(
-                "create directory `{path}`: {e}"
+                "create directory `{path}`: {}", crate::errno_message(e.raw_os_error())
             ))),
         },
     }
@@ -172,9 +184,9 @@ pub fn ensure_directory(path: &str, mode: Mode, nofollow: bool) -> Result<(), Pa
 pub fn read_dir_entries(path: &str) -> Result<Vec<String>, PathError> {
     let mut entries = Vec::new();
     let rd = std::fs::read_dir(path)
-        .map_err(|e| PathError::Message(format!("opendir `{path}`: {e}")))?;
+        .map_err(|e| PathError::Message(format!("opendir `{path}`: {}", crate::errno_message(e.raw_os_error().unwrap_or(0)))))?;
     for ent in rd {
-        let ent = ent.map_err(|e| PathError::Message(format!("readdir `{path}`: {e}")))?;
+        let ent = ent.map_err(|e| PathError::Message(format!("readdir `{path}`: {}", crate::errno_message(e.raw_os_error().unwrap_or(0)))))?;
         let name = ent.file_name();
         let name = name.to_string_lossy();
         if name == "." || name == ".." {
@@ -197,12 +209,12 @@ pub fn get_realpath_to_file(dirfd: impl AsFd, path_name: &str) -> Result<String,
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| PathError::Message(format!("open `{path_name}`: {e}")))?;
+    .map_err(|e| PathError::Message(format!("open `{path_name}`: {}", crate::errno_message(e.raw_os_error()))))?;
     let proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
     std::fs::read_link(&proc)
         .map_err(|e| {
             PathError::Message(format!(
-                "error unable to provide absolute path to file `{path_name}`: {e}"
+                "error unable to provide absolute path to file `{path_name}`: {}", crate::errno_message(e.raw_os_error().unwrap_or(0))
             ))
         })
         .map(|p| p.to_string_lossy().into_owned())

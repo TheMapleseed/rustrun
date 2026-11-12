@@ -41,8 +41,12 @@ fn can_setgroups(
     }
     match std::fs::read_to_string("/proc/self/setgroups") {
         Ok(content) => Ok(!content.starts_with("deny")),
+        // C `can_setgroups`: ENOENT → setgroups always allowed.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(GroupsError::Message(format!("read setgroups: {e}"))),
+        Err(e) => Err(GroupsError::Message(format!(
+            "openat `/proc/self/setgroups`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))),
     }
 }
 
@@ -81,7 +85,12 @@ pub fn set_container_groups(
         return Ok(());
     }
     let list: Vec<Gid> = additional.iter().map(|g| Gid::from_raw(*g)).collect();
-    set_thread_groups(&list).map_err(|e| GroupsError::Message(format!("setgroups: {e}")))?;
+    set_thread_groups(&list).map_err(|e| {
+        GroupsError::Message(format!(
+            "setgroups: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(())
 }
 

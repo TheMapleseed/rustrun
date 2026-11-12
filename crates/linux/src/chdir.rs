@@ -26,8 +26,12 @@ pub fn safe_chdir(path: &str) -> Result<(), ChdirError> {
         ))
     })?;
 
-    let cwd = libcrun_sys::rustix::process::getcwd(Vec::new())
-        .map_err(|e| ChdirError::Message(format!("getcwd: {e}")))?;
+    let cwd = libcrun_sys::rustix::process::getcwd(Vec::new()).map_err(|e| {
+        ChdirError::Message(format!(
+            "getcwd: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     let bytes = cwd.as_bytes();
     if bytes.is_empty() || bytes[0] != b'/' {
         let _ = libcrun_sys::rustix::process::chdir("/");
@@ -46,6 +50,10 @@ pub fn safe_chdir(path: &str) -> Result<(), ChdirError> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn safe_chdir(path: &str) -> Result<(), ChdirError> {
-    std::env::set_current_dir(path)
-        .map_err(|e| ChdirError::Message(format!("chdir to `{path}`: {e}")))
+    std::env::set_current_dir(path).map_err(|e| {
+        ChdirError::Message(format!(
+            "chdir to `{path}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })
 }

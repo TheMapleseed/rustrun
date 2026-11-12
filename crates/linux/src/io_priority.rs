@@ -40,8 +40,12 @@ pub fn set_io_priority(pid: i32, process: &Process) -> Result<(), IoPriorityErro
         }
     };
     let value = ioprio_prio_value(class, prio.priority.unwrap_or(0));
-    ioprio_set(IOPRIO_WHO_PROCESS, pid, value)
-        .map_err(|e| IoPriorityError::Message(format!("failed to set io priority: {e}")))
+    ioprio_set(IOPRIO_WHO_PROCESS, pid, value).map_err(|e| {
+        IoPriorityError::Message(format!(
+            "failed to set io priority: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]

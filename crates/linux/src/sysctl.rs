@@ -128,6 +128,19 @@ fn validate_sysctl(
     )))
 }
 
+/// C `sysctl_error_reason` — extra hint for common write failures.
+fn sysctl_error_reason(key: &str, namespaces_created: u64, errno: i32) -> Option<&'static str> {
+    use libcrun_sys::rustix::io::Errno;
+    if key == "net.ipv4.ping_group_range"
+        && errno == Errno::INVAL.raw_os_error()
+        && namespaces_created & clone_flags::NEWUSER != 0
+    {
+        Some("are all the IDs mapped in the user namespace?")
+    } else {
+        None
+    }
+}
+
 /// Write OCI sysctl key/value pairs under `/proc/sys`.
 ///
 /// `namespaces_created` is the set of namespaces this container unshares
@@ -139,11 +152,25 @@ pub fn set_sysctl(
     domainname: Option<&str>,
 ) -> Result<(), SysctlError> {
     for (key, value) in sysctl {
+        // C: null key/value in the document → EINVAL.
+        if key.is_empty() {
+            return Err(SysctlError::Message(
+                "sysctl value is not specified".into(),
+            ));
+        }
         let rel = sysctl_to_rel_path(key)?;
         validate_sysctl(key, value, &rel, namespaces_created, hostname, domainname)?;
         let path = format!("/proc/sys/{rel}");
-        fs::write(&path, value)
-            .map_err(|e| SysctlError::Message(format!("write sysctl `{key}` (`{path}`): {e}")))?;
+        fs::write(&path, value).map_err(|e| {
+            let errno = e.raw_os_error().unwrap_or(0);
+            let msg = crun_utils::errno_message(errno);
+            if let Some(reason) = sysctl_error_reason(key, namespaces_created, errno) {
+                // C: `write to `/proc/sys/%s` (%s)`.
+                SysctlError::Message(format!("write to `/proc/sys/{rel}` ({reason}): {msg}"))
+            } else {
+                SysctlError::Message(format!("write to `/proc/sys/{rel}`: {msg}"))
+            }
+        })?;
     }
     Ok(())
 }
@@ -151,8 +178,12 @@ pub fn set_sysctl(
 /// Write `process.oomScoreAdj` to `/proc/self/oom_score_adj`.
 pub fn set_oom_score_adj(score: i32) -> Result<(), SysctlError> {
     let path = Path::new("/proc/self/oom_score_adj");
-    fs::write(path, score.to_string())
-        .map_err(|e| SysctlError::Message(format!("write to `/proc/self/oom_score_adj`: {e}")))?;
+    fs::write(path, score.to_string()).map_err(|e| {
+        SysctlError::Message(format!(
+            "write to `/proc/self/oom_score_adj`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(())
 }
 

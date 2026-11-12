@@ -126,8 +126,12 @@ pub fn set_mempolicy(policy: Option<&LinuxMemoryPolicy>) -> Result<(), Mempolicy
         (None, 0)
     };
 
-    libcrun_sys::set_mempolicy(mode, nodemask.as_deref(), maxnode)
-        .map_err(|e| MempolicyError::Message(format!("set_mempolicy: {e}")))
+    libcrun_sys::set_mempolicy(mode, nodemask.as_deref(), maxnode).map_err(|e| {
+        MempolicyError::Message(format!(
+            "set_mempolicy: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -36,6 +36,18 @@ fn ns_ioctl(fd: BorrowedFd<'_>, req: libc::c_ulong) -> Result<OwnedFd, Errno> {
     Ok(unsafe { OwnedFd::from_raw_fd(ret as RawFd) })
 }
 
+/// `setns(2)` with an explicit `nstype` bit mask (C `setns(pidfd, all_flags)`).
+pub fn setns_flags(ns_fd: impl AsFd, nstype: u64) -> Result<(), Errno> {
+    // SAFETY: setns on a valid namespace/pidfd with CLONE_NEW* bits.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::setns(ns_fd.as_fd().as_raw_fd(), nstype as libc::c_int) };
+    if ret < 0 {
+        Err(errno_last())
+    } else {
+        Ok(())
+    }
+}
+
 /// Owning user namespace of `ns_fd` (`ioctl(NS_GET_USERNS)`).
 pub fn ns_get_userns(ns_fd: impl AsFd) -> Result<OwnedFd, Errno> {
     ns_ioctl(ns_fd.as_fd(), NS_GET_USERNS)

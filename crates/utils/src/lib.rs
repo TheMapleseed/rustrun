@@ -12,6 +12,7 @@ mod executable;
 mod fileio;
 mod fsutil;
 mod log;
+mod overflow;
 mod passwd;
 mod path;
 mod paths;
@@ -24,9 +25,10 @@ mod time;
 pub use base64::{base64_decode, decode_b64};
 pub use chroot_realpath::chroot_realpath;
 pub use copy_recursive::copy_recursive_fd_to_fd;
-pub use errno_str::errno_message;
+pub use errno_str::{errno_message, errno_message_matches};
 pub use executable::{ExecutableError, find_executable, find_executable_in_dirs};
 pub use log::{LogFormat, init_logging, log_error};
+pub use overflow::{get_overflow_gid, get_overflow_uid};
 pub use fileio::{
     FileIoError, copy_from_fd_to_fd, read_all_fd_with_max_size, read_all_file, read_all_file_at,
     safe_write, set_blocking_fd, write_file, write_file_at_with_flags,

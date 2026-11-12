@@ -81,13 +81,19 @@ fn bind_dir_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> 
             return Ok(());
         }
         let dest: PathBuf = Path::new(rootfs).join(rel_dest);
-        std::fs::create_dir_all(&dest)
-            .map_err(|e| HandlerError::Message(format!("mkdir `{}`: {e}", dest.display())))?;
+        std::fs::create_dir_all(&dest).map_err(|e| {
+            HandlerError::Message(format!(
+                "mkdir `{}`: {}",
+                dest.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         mount::mount_bind_recursive(src, &dest).map_err(|e| {
             HandlerError::Message(format!(
-                "bind-mount `{}` → `{}`: {e}",
+                "mount `{}` to `{}`: {}",
                 src.display(),
-                dest.display()
+                dest.display(),
+                crun_utils::errno_message(e.raw_os_error())
             ))
         })?;
         let _ = mount::mount_remount(

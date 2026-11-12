@@ -123,7 +123,11 @@ fn write_attr(path: &Path, value: &str, apparmor_profile: Option<&str>) -> Resul
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(LsmError::Message(format!("open `{}`: {e}", path.display())));
+            return Err(LsmError::Message(format!(
+                "open `{}`: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            )));
         }
     };
     match f.write_all(value.as_bytes()) {
@@ -136,14 +140,16 @@ fn write_attr(path: &Path, value: &str, apparmor_profile: Option<&str>) -> Resul
                 )))
             } else {
                 Err(LsmError::Message(format!(
-                    "write to file `{}`: {e}",
-                    path.display()
+                    "write to file `{}`: {}",
+                    path.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
                 )))
             }
         }
         Err(e) => Err(LsmError::Message(format!(
-            "write to file `{}`: {e}",
-            path.display()
+            "write to file `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))),
     }
 }

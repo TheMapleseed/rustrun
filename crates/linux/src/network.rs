@@ -25,8 +25,12 @@ pub fn configure_network(created_netns: bool) -> Result<(), NetworkError> {
     if !created_netns {
         return Ok(());
     }
-    libcrun_sys::set_loopback_up()
-        .map_err(|e| NetworkError::Message(format!("set loopback up: {e}")))?;
+    libcrun_sys::set_loopback_up().map_err(|(e, op)| {
+        NetworkError::Message(format!(
+            "{op}: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     Ok(())
 }
 
@@ -58,12 +62,20 @@ pub fn move_network_devices(
             "network namespace not found for pid {pid}"
         )));
     }
-    let netns = std::fs::File::open(&ns_path)
-        .map_err(|e| NetworkError::Message(format!("open `{ns_path}`: {e}")))?;
+    let netns = std::fs::File::open(&ns_path).map_err(|e| {
+        NetworkError::Message(format!(
+            "open `{ns_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let netns_fd = netns.as_raw_fd();
 
-    let sock = libcrun_sys::open_netlink_route()
-        .map_err(|e| NetworkError::Message(format!("open netlink: {e}")))?;
+    let sock = libcrun_sys::open_netlink_route().map_err(|e| {
+        NetworkError::Message(format!(
+            "open netlink: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     for (host_name, entry) in net_devices {
         let new_name = entry
@@ -72,14 +84,27 @@ pub fn move_network_devices(
             .filter(|n| !n.is_empty())
             .unwrap_or(host_name.as_str());
 
-        let ifindex = libcrun_sys::if_nametoindex(host_name)
-            .map_err(|e| NetworkError::Message(format!("if_nametoindex `{host_name}`: {e}")))?;
+        let ifindex = libcrun_sys::if_nametoindex(host_name).map_err(|e| {
+            NetworkError::Message(format!(
+                "if_nametoindex `{host_name}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
 
-        let addrs = libcrun_sys::get_permanent_global_addrs(sock.as_fd(), ifindex)
-            .map_err(|e| NetworkError::Message(format!("get addresses `{host_name}`: {e}")))?;
+        let addrs = libcrun_sys::get_permanent_global_addrs(sock.as_fd(), ifindex).map_err(|e| {
+            NetworkError::Message(format!(
+                "get addresses `{host_name}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
 
         libcrun_sys::move_link_to_netns(sock.as_fd(), ifindex, netns_fd, new_name).map_err(
-            |e| NetworkError::Message(format!("move `{host_name}` → netns as `{new_name}`: {e}")),
+            |e| {
+                NetworkError::Message(format!(
+                    "move `{host_name}` → netns as `{new_name}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            },
         )?;
 
         setup_device_in_netns(&ns_path, new_name, &addrs)?;
@@ -112,7 +137,12 @@ fn setup_device_in_netns(
     let ns_path = ns_path.to_string();
     let addrs = addrs.to_vec();
 
-    match fork().map_err(|e| NetworkError::Message(format!("fork: {e}")))? {
+    match fork().map_err(|e| {
+        NetworkError::Message(format!(
+            "fork: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })? {
         ForkResult::Parent(child) => loop {
             match waitpid(Some(child), WaitOptions::empty()) {
                 Ok(Some((_pid, status))) => {
@@ -134,7 +164,10 @@ fn setup_device_in_netns(
                 Ok(None) => continue,
                 Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
                 Err(e) => {
-                    return Err(NetworkError::Message(format!("waitpid: {e}")));
+                    return Err(NetworkError::Message(format!(
+                        "waitpid: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    )));
                 }
             }
         },
@@ -148,18 +181,34 @@ fn setup_device_in_netns(
                     path: Some(ns_path),
                 }];
                 enter_namespace_paths(&specs).map_err(|e| NetworkError::Message(e.to_string()))?;
-                let sock = libcrun_sys::open_netlink_route()
-                    .map_err(|e| NetworkError::Message(format!("open netlink in ns: {e}")))?;
+                let sock = libcrun_sys::open_netlink_route().map_err(|e| {
+                    NetworkError::Message(format!(
+                        "open netlink in ns: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
                 let new_index = libcrun_sys::if_nametoindex(&ifname).map_err(|e| {
-                    NetworkError::Message(format!("if_nametoindex `{ifname}`: {e}"))
+                    NetworkError::Message(format!(
+                        "if_nametoindex `{ifname}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
                 })?;
                 if !addrs.is_empty() {
                     libcrun_sys::configure_saved_addrs(sock.as_fd(), new_index, &addrs).map_err(
-                        |e| NetworkError::Message(format!("restore addresses `{ifname}`: {e}")),
+                        |e| {
+                            NetworkError::Message(format!(
+                                "restore addresses `{ifname}`: {}",
+                                crun_utils::errno_message(e.raw_os_error())
+                            ))
+                        },
                     )?;
                 }
-                libcrun_sys::set_named_interface_up(&ifname)
-                    .map_err(|e| NetworkError::Message(format!("bring up `{ifname}`: {e}")))?;
+                libcrun_sys::set_named_interface_up(&ifname).map_err(|e| {
+                    NetworkError::Message(format!(
+                        "bring up `{ifname}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
                 Ok(())
             })();
             match result {

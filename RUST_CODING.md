@@ -13,31 +13,33 @@ Companion to [RUST_CONVERSION.md](RUST_CONVERSION.md) and
 - **`crates/crun`** is the OCI runtime binary. It depends on Rust library
   crates (`crun-oci-spec`, `crun-status`, `libcrun` as a *Rust* API, etc.).
 - **Do not write new C** for the conversion. Do not add bridges or call into
-  `src/libcrun` from Rust.
+  historic C under `tests/libcrun/` from Rust.
 - Replace behavior in Rust; when an area is done, **delete** the corresponding
   C rather than wrapping it.
 
-## No `unsafe` in our crates
+## No `unsafe` in business crates
 
-- Every first-party crate under `crates/` uses `#![forbid(unsafe_code)]`.
-- Do not add `unsafe` blocks, `unsafe fn`, `extern "C"`, or raw pointers for
+- Every first-party crate under `crates/` uses `#![forbid(unsafe_code)]`
+  **except**:
+  - `libcrun-sys` — syscall / Linux facade (`#![deny(unsafe_code)]` +
+    per-item `#[allow(unsafe_code)]` for thin wrappers).
+  - `libcrun-capi` — **sole** `extern "C"` / `cdylib` edge for
+    `libcrun.h` consumers (Python/Lua bindings). No product logic here.
+- Do not add `unsafe` in `libcrun`, `crun`, `linux`, `cgroup`, etc. for
   “performance” or FFI into crun C.
 - Structure the stack so OS work goes through **safe** APIs (`rustix`,
-  `std::fs`, etc.). Dependencies may contain `unsafe` internally; we do not
-  write it.
-- If a needed operation has no safe facade yet, add a small **safe wrapper
-  crate** (or extend `libcrun-sys` with a safe API) — still no `unsafe` in
-  call sites. Prefer upstream/`rustix` over hand-rolled syscalls.
+  `std::fs`, `libcrun-sys` facades). Dependencies may contain `unsafe`
+  internally; we do not write it in business crates.
 - Third-party native libs (libseccomp, systemd, CRIU, …): only via crates that
-  expose a **safe** Rust API. If none exists, treat that as a blocker to
-  design a safe layer — do not sprinkle `unsafe` in business logic.
+  expose a **safe** Rust API.
 
 ## Crate layout
 
 Dependency DAG flows downward. No cycles.
 
-`libcrun` is an `rlib` with a normal Rust API for `crun`. No `staticlib` /
-C ABI twin for the product path.
+`libcrun` (`crun_rs`) is an `rlib` with a normal Rust API for `crates/crun`.
+`libcrun-capi` ships `cdylib`/`staticlib` named `libcrun` matching
+`tests/libcrun/libcrun.h` for bindings (M5.2).
 
 ## Errors
 

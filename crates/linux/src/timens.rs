@@ -30,8 +30,12 @@ pub fn open_timens_offsets() -> Result<OwnedFd, TimensError> {
     use libcrun_sys::open_proc_file;
     use libcrun_sys::rustix::fs::OFlags;
 
+    // C `libcrun_open_proc_file` → `openat `/proc/%s``.
     open_proc_file("self/timens_offsets", OFlags::WRONLY).map_err(|e| {
-        TimensError::Message(format!("open `/proc/self/timens_offsets`: {e}"))
+        TimensError::Message(format!(
+            "openat `/proc/self/timens_offsets`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
     })
 }
 
@@ -56,7 +60,10 @@ pub fn write_time_offsets(fd: impl AsFd, offsets: &LinuxTimeOffsets) -> Result<(
             boot.nanosecs.unwrap_or(0)
         );
         write(fd.as_fd(), line.as_bytes()).map_err(|e| {
-            TimensError::Message(format!("write `/proc/self/timens_offsets`: {e}"))
+            TimensError::Message(format!(
+                "write `/proc/self/timens_offsets`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
         })?;
     }
     if let Some(ref mono) = offsets.monotonic {
@@ -66,7 +73,10 @@ pub fn write_time_offsets(fd: impl AsFd, offsets: &LinuxTimeOffsets) -> Result<(
             mono.nanosecs.unwrap_or(0)
         );
         write(fd.as_fd(), line.as_bytes()).map_err(|e| {
-            TimensError::Message(format!("write `/proc/self/timens_offsets`: {e}"))
+            TimensError::Message(format!(
+                "write `/proc/self/timens_offsets`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
         })?;
     }
     Ok(())

@@ -134,9 +134,20 @@ pub trait Handler: Send + Sync {
         )))
     }
 
+    /// True when this handler implements C `exec_func` (default false —
+    /// handlers only wire `run_func`).
+    fn supports_exec(&self) -> bool {
+        false
+    }
+
     /// Replace process exec for `crun exec` (C `exec_func`).
-    fn exec(&self, cookie: Option<&Cookie>, pathname: &str, args: &[String]) -> Result<()> {
-        self.run(cookie, pathname, args)
+    ///
+    /// Default matches C `exec_func == NULL`: reject rather than falling
+    /// back to [`Handler::run`].
+    fn exec(&self, _cookie: Option<&Cookie>, _pathname: &str, _args: &[String]) -> Result<()> {
+        Err(HandlerError::Message(
+            "the handler does not support exec".into(),
+        ))
     }
 
     /// Close leftover fds before handler run (C `close_fds`). `None` = default path.
@@ -178,7 +189,16 @@ impl HandlerInstance {
         self.handler.run(self.cookie.as_ref(), pathname, args)
     }
 
+    pub fn supports_exec(&self) -> bool {
+        self.handler.supports_exec()
+    }
+
     pub fn exec(&self, pathname: &str, args: &[String]) -> Result<()> {
+        if !self.handler.supports_exec() {
+            return Err(HandlerError::Message(
+                "the handler does not support exec".into(),
+            ));
+        }
         self.handler.exec(self.cookie.as_ref(), pathname, args)
     }
 
@@ -273,11 +293,19 @@ impl HandlerManager {
             return Ok(());
         }
         let entries = std::fs::read_dir(path).map_err(|e| {
-            HandlerError::Message(format!("cannot opendir `{}`: {e}", path.display()))
+            HandlerError::Message(format!(
+                "cannot opendir `{}`: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
         })?;
         for entry in entries {
             let entry = entry.map_err(|e| {
-                HandlerError::Message(format!("cannot readdir `{}`: {e}", path.display()))
+                HandlerError::Message(format!(
+                    "cannot readdir `{}`: {}",
+                    path.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?;
             let name = entry.file_name();
             let name = name.to_string_lossy();

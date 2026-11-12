@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeContext;
-use crate::status::{ContainerState, exec_fifo_path, resolve_state};
+use crate::status::{ContainerState, exec_fifo_path, resolve_state_result};
 
 impl RuntimeContext {
     /// OCI `start`: wake the created container by writing to `exec.fifo`.
@@ -24,7 +24,14 @@ impl RuntimeContext {
     pub(crate) fn start_with_notify_wait(&self, id: &str, wait_notify: bool) -> Result<()> {
         let store = self.store();
         let status = store.read_status(id)?;
-        let state = resolve_state(&store, id, &status);
+        let state = resolve_state_result(&store, id, &status)?;
+        // C `libcrun_container_start`: `is_container_running` then write fifo.
+        // Created = init alive waiting on fifo; Stopped → `not running`.
+        if matches!(state, ContainerState::Stopped) {
+            return Err(Error::Message(format!(
+                "container `{id}` is not running"
+            )));
+        }
         if !matches!(state, ContainerState::Created) {
             return Err(Error::Message(format!(
                 "cannot start a container that is not in `created` state: `{id}` is `{}`",
@@ -44,14 +51,28 @@ impl RuntimeContext {
         let fifo = exec_fifo_path(&dir);
         // C `libcrun_status_write_exec_fifo`: open WRONLY, unlink, then write.
         // Presence of exec.fifo is what `resolve_state` uses for `created`.
+        let path = fifo.display().to_string();
         let mut f = OpenOptions::new()
             .write(true)
             .open(&fifo)
-            .map_err(|e| Error::Message(format!("open exec.fifo: {e}")))?;
-        std::fs::remove_file(&fifo)
-            .map_err(|e| Error::Message(format!("unlink exec.fifo: {e}")))?;
-        f.write_all(&[0])
-            .map_err(|e| Error::Message(format!("write exec.fifo: {e}")))?;
+            .map_err(|e| {
+                Error::Message(format!(
+                    "cannot open `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+        std::fs::remove_file(&fifo).map_err(|e| {
+            Error::Message(format!(
+                "unlink `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        f.write_all(&[0]).map_err(|e| {
+            Error::Message(format!(
+                "write to exec.fifo: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
 
         // C: wait for READY=1 before poststart when a notify socket is set.
         if let Some(sock) = notify_sock.as_ref() {
@@ -94,8 +115,13 @@ fn bind_notify_socket_for_start(
         )
         .map_err(|e| Error::Message(e.to_string()))?;
     }
-    let sock = std::os::unix::net::UnixDatagram::bind(path)
-        .map_err(|e| Error::Message(format!("bind notify socket `{}`: {e}", path.display())))?;
+    let sock = std::os::unix::net::UnixDatagram::bind(path).map_err(|e| {
+        Error::Message(format!(
+            "bind notify socket `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -111,8 +137,12 @@ fn wait_notify_ready_or_exit(
 ) -> Result<()> {
     use crun_linux::recv_ready;
 
-    sock.set_nonblocking(true)
-        .map_err(|e| Error::Message(format!("set nonblocking: {e}")))?;
+    sock.set_nonblocking(true).map_err(|e| {
+        Error::Message(format!(
+            "fcntl: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         match recv_ready(sock) {
@@ -126,9 +156,16 @@ fn wait_notify_ready_or_exit(
                 return Err(Error::Message(e.to_string()));
             }
         }
-        if !crate::status::check_pid_valid(status) {
-            let _ = sock.set_nonblocking(false);
-            return Ok(());
+        match crate::status::is_container_running(status) {
+            Ok(false) => {
+                let _ = sock.set_nonblocking(false);
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = sock.set_nonblocking(false);
+                return Err(Error::Message(e.to_string()));
+            }
+            Ok(true) => {}
         }
         if std::time::Instant::now() >= deadline {
             let _ = sock.set_nonblocking(false);
