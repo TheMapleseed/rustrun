@@ -67,7 +67,6 @@ pub fn wait_with_terminal_proxy_full(
         self, CreateFlags, EventData, EventFlags, wait as epoll_wait,
     };
     use libcrun_sys::rustix::io::{Errno, dup};
-    use libcrun_sys::rustix::process::{Signal, kill_process};
     use libcrun_sys::rustix::stdio::{stdin, stdout};
     use libcrun_sys::rustix::termios::{tcgetwinsize, tcsetwinsize};
 
@@ -84,6 +83,7 @@ pub fn wait_with_terminal_proxy_full(
     let _ = libcrun_sys::block_all_signals();
     let sfd = libcrun_sys::create_signalfd()
         .map_err(|e| ProxyError::Message(format!("signalfd: {e}")))?;
+    let _ = libcrun_sys::install_signal_forwarder(child.as_raw_nonzero().get());
 
     // C dups the terminal so it can be registered twice with different masks.
     let terminal_from = dup(&master).map_err(|e| ProxyError::Message(format!("dup pty: {e}")))?;
@@ -215,26 +215,24 @@ pub fn wait_with_terminal_proxy_full(
             if id == EV_SIGNAL {
                 match libcrun_sys::read_signalfd_signo(&sfd) {
                     Ok(signo) => {
-                        if let Some(sig) = Signal::from_named_raw(signo as i32) {
-                            if sig == Signal::CHILD {
-                                match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
-                                    Ok(true) => {
-                                        let _ = from_terminal.flush();
-                                        return Ok(exit_code);
-                                    }
-                                    Ok(false) => {}
-                                    Err(e) if e == Errno::INTR => {}
-                                    Err(e) => {
-                                        return Err(ProxyError::Message(format!("waitpid: {e}")));
-                                    }
+                        if signo == libcrun_sys::signal_number::CHLD {
+                            match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
+                                Ok(true) => {
+                                    let _ = from_terminal.flush();
+                                    return Ok(exit_code);
                                 }
-                            } else if sig == Signal::WINCH {
-                                if let Ok(ws) = tcgetwinsize(stdin()) {
-                                    let _ = tcsetwinsize(master.as_fd(), ws);
+                                Ok(false) => {}
+                                Err(e) if e == Errno::INTR => {}
+                                Err(e) => {
+                                    return Err(ProxyError::Message(format!("waitpid: {e}")));
                                 }
-                            } else if let Some(target) = main {
-                                let _ = kill_process(target, sig);
                             }
+                        } else if signo == libcrun_sys::signal_number::WINCH {
+                            if let Ok(ws) = tcgetwinsize(stdin()) {
+                                let _ = tcsetwinsize(master.as_fd(), ws);
+                            }
+                        } else if let Some(target) = main {
+                            let _ = libcrun_sys::kill_raw(target, signo as i32);
                         }
                     }
                     Err(e) if e == Errno::AGAIN || e == Errno::INTR => {}

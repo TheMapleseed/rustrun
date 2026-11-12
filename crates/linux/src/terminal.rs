@@ -55,21 +55,44 @@ pub fn setup_size(_rows: u16, _cols: u16) -> Result<(), TerminalError> {
     Ok(())
 }
 
+/// Send the pty master on an already-open console client socket (`SCM_RIGHTS`).
+///
+/// C `setup_console_socket` opens the `--console-socket` path in the parent
+/// before clone; the child must use that FD after pivot (host path is gone).
+#[cfg(target_os = "linux")]
+pub fn send_master_on_console_fd(
+    master: &OwnedFd,
+    console_fd: &OwnedFd,
+) -> Result<(), TerminalError> {
+    use std::os::fd::AsRawFd;
+
+    libcrun_sys::send_fd_as(console_fd, master.as_raw_fd(), &[])
+        .map_err(|e| TerminalError::Message(format!("send console fd: {e}")))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn send_master_on_console_fd(
+    _master: &OwnedFd,
+    _console_fd: &OwnedFd,
+) -> Result<(), TerminalError> {
+    Err(TerminalError::Message("terminal requires Linux".into()))
+}
+
 /// Connect to `console_socket` and send the pty master via `SCM_RIGHTS`.
+///
+/// Prefer `send_master_on_console_fd` for create (parent-opened FD). This
+/// path-based helper remains for exec and other host-side callers.
 #[cfg(target_os = "linux")]
 pub fn send_master_to_console_socket(
     master: &OwnedFd,
     console_socket: &str,
 ) -> Result<(), TerminalError> {
-    use std::os::fd::AsRawFd;
-
     // C `open_unix_domain_client_socket` (long paths via `/proc/self/fd`).
     let stream = libcrun_sys::connect_unix_stream(console_socket).map_err(|e| {
         TerminalError::Message(format!("connect console socket `{console_socket}`: {e}"))
     })?;
-    libcrun_sys::send_fd_as(&stream, master.as_raw_fd(), &[])
-        .map_err(|e| TerminalError::Message(format!("send console fd: {e}")))?;
-    Ok(())
+    send_master_on_console_fd(master, &stream)
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -12,8 +12,8 @@ pub fn detach_process() -> Result<(), PathError> {
         .map_err(|e| PathError::Message(format!("setsid: {e}")))?;
     match fork().map_err(|e| PathError::Message(format!("fork: {e}")))? {
         ForkResult::Parent(_) => {
-            // C `_safe_exit(EXIT_SUCCESS)` — do not run Drop/atexit of the caller.
-            std::process::exit(0);
+            // C `_safe_exit(EXIT_SUCCESS)` — no Drop/atexit after fork.
+            libcrun_sys::exit_immediately(0);
         }
         ForkResult::Child => Ok(()),
     }

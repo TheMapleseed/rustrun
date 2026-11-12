@@ -18,6 +18,11 @@ impl std::fmt::Display for ExecutableError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExecutableError::Message(m) => write!(f, "{m}"),
+            // C `write_log` / `libcrun_fail_with_error`: `msg: strerror(errno)`.
+            // Podman regexes expect C strerror text (no `(os error N)`).
+            ExecutableError::Io { message, errno } if *errno != 0 => {
+                write!(f, "{message}: {}", crate::errno_message(*errno))
+            }
             ExecutableError::Io { message, .. } => write!(f, "{message}"),
         }
     }

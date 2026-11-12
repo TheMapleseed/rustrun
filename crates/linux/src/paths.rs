@@ -105,8 +105,9 @@ pub fn mask_path_with_state(
     };
     let dest = target.to_string_lossy();
     if !meta.is_dir() {
+        // C open_tree(/dev/null)+move_mount inherits nosuid from the source mount.
         let opts = ParsedMountOptions {
-            flags: ms::BIND | ms::RDONLY | ms::PRIVATE,
+            flags: ms::BIND | ms::RDONLY | ms::PRIVATE | ms::NOSUID,
             ..ParsedMountOptions::default()
         };
         mount_bind("/dev/null", &dest, &opts)?;

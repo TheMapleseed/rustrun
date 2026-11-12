@@ -75,6 +75,37 @@ fn errno_last() -> Errno {
     )
 }
 
+/// Well-known signal numbers for wait loops (avoid rustix `Signal` naming gaps).
+pub mod signal_number {
+    pub const CHLD: u32 = libc::SIGCHLD as u32;
+    pub const WINCH: u32 = libc::SIGWINCH as u32;
+}
+
+/// `kill(pid, sig)` with a raw signal number (C `kill(pid, ssi_signo)`).
+pub fn kill_raw(pid: rustix::process::Pid, sig: i32) -> Result<(), Errno> {
+    let raw = pid.as_raw_nonzero().get();
+    // SAFETY: positive pid from `Pid`; sig is a kernel signal number.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::kill(raw, sig) };
+    if ret < 0 {
+        Err(errno_last())
+    } else {
+        Ok(())
+    }
+}
+
+/// `_exit(2)` — terminate immediately without running atexit/`Drop` (C `_safe_exit`).
+///
+/// Must be used after `fork`/`clone` in the child: `std::process::exit` runs
+/// libc `exit` handlers that are unsafe in a forked process.
+pub fn exit_immediately(code: i32) -> ! {
+    // SAFETY: `_exit` never returns; no libc atexit / Rust destructors run.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::_exit(code)
+    }
+}
+
 /// `prctl(PR_SET_CHILD_SUBREAPER, 1)` — become subreaper for orphaned children.
 ///
 /// Required so a pid-namespace intermediate can exit and the container init is
@@ -199,6 +230,9 @@ extern "C" fn forward_signal_handler(sig: libc::c_int) {
 
 /// Install handlers that forward `SIGINT`/`SIGTERM`/`SIGUSR1`/`SIGUSR2`/
 /// `SIGHUP`/`SIGQUIT` to `pid` (C run-time signal forwarding).
+///
+/// Also unblocks those signals so the handlers can run. `SIGCHLD` / `SIGWINCH`
+/// stay blocked for the signalfd wait loop.
 pub fn install_signal_forwarder(pid: i32) -> Result<(), Errno> {
     use std::sync::atomic::Ordering;
     FORWARD_TO_PID.store(pid, Ordering::SeqCst);
@@ -221,6 +255,22 @@ pub fn install_signal_forwarder(pid: i32) -> Result<(), Errno> {
             libc::sigaction(sig, &sa, std::ptr::null_mut())
         };
         if ret < 0 {
+            return Err(errno_last());
+        }
+    }
+    // SAFETY: unblock only the forwardable set; leave CHLD/WINCH blocked.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(mask.as_mut_ptr()) < 0 {
+            return Err(errno_last());
+        }
+        for sig in signals {
+            if libc::sigaddset(mask.as_mut_ptr(), sig) < 0 {
+                return Err(errno_last());
+            }
+        }
+        if libc::sigprocmask(libc::SIG_UNBLOCK, mask.as_ptr(), std::ptr::null_mut()) < 0 {
             return Err(errno_last());
         }
     }
@@ -254,6 +304,12 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> Result<(), Errno> {
 /// Close (or mark CLOEXEC) all fds ≥ `n` (C `mark_or_close_fds_ge_than`).
 ///
 /// Prefers `close_range`; falls back to scanning `/proc/self/fd`.
+///
+/// Under a seccomp filter that rejects `close_range` (common with the OCI
+/// default profile), the fallback must not close the directory fd while a
+/// `DIR*` / `ReadDir` still owns it — Rust's `closedir` then sees `EBADF` and
+/// panics. C skips `dirfd(dir)`; we snapshot names, drop the handle, then
+/// only act on fds that `F_GETFD` still reports as open.
 pub fn mark_or_close_fds_ge(n: i32, close_now: bool) -> Result<(), Errno> {
     let flags = if close_now { 0 } else { CLOSE_RANGE_CLOEXEC };
     match close_range(n as u32, u32::MAX, flags) {
@@ -262,21 +318,36 @@ pub fn mark_or_close_fds_ge(n: i32, close_now: bool) -> Result<(), Errno> {
         Err(e) => return Err(e),
     }
 
-    let dir = std::fs::read_dir("/proc/self/fd").map_err(|_| errno_last())?;
-    for entry in dir.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else {
-            continue;
-        };
-        if s.starts_with('.') {
-            continue;
+    let mut fds = Vec::new();
+    {
+        let dir = std::fs::read_dir("/proc/self/fd").map_err(|_| errno_last())?;
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else {
+                continue;
+            };
+            if s.starts_with('.') {
+                continue;
+            }
+            let Ok(fd) = s.parse::<i32>() else {
+                continue;
+            };
+            if fd >= n {
+                fds.push(fd);
+            }
         }
-        let Ok(fd) = s.parse::<i32>() else {
-            continue;
-        };
-        if fd < n {
-            continue;
+    }
+    // Directory handle dropped — its former fd number is gone; skip it (C
+    // `val == fd`) and any other fd that disappeared in the meantime.
+    fds.retain(|fd| {
+        // SAFETY: F_GETFD probes whether `fd` is still open in this process.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::fcntl(*fd, libc::F_GETFD) >= 0
         }
+    });
+
+    for fd in fds {
         if close_now {
             // SAFETY: close an fd we found in /proc/self/fd (best-effort).
             #[allow(unsafe_code)]

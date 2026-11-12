@@ -165,9 +165,12 @@ pub fn apply_propagation_flags(
         return Ok(());
     }
     let recursive = mountflags & ms::REC != 0;
+    // C `ALL_PROPAGATIONS` — `MS_REC` is conveyed via `AT_RECURSIVE`, not
+    // `attr.propagation` (which rejects it with EINVAL).
+    let prop_bits = mountflags & (ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE);
     if let Some(fd) = target_fd {
         let mut attr = MountAttr::default();
-        attr.propagation = mountflags;
+        attr.propagation = prop_bits;
         if mount_setattr(fd.as_fd(), recursive, &attr).is_ok() {
             return Ok(());
         }
@@ -365,7 +368,8 @@ pub fn get_bind_mount(
     if rdonly {
         attr.attr_set = MOUNT_ATTR_RDONLY;
     }
-    attr.propagation = propagation;
+    // Propagation for mount_setattr excludes MS_REC (see apply_propagation_flags).
+    attr.propagation = propagation & (ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE);
     mount_setattr(fd.as_fd(), recursive, &attr)
         .map_err(|e| MountError::Message(format!("mount_setattr `{source}`: {e}")))?;
     Ok(fd)
@@ -402,6 +406,10 @@ pub fn get_old_root_fd() -> Result<OwnedFd, MountError> {
 
 /// C `get_path_in_rootfs` — relative path under `rootfs`, or `None` when the
 /// source is outside the container root (including when rootfs is `/`).
+///
+/// String-prefix match only (no canonicalization). Prefer
+/// [`path_relative_to_rootfs`] when the rootfs path may be relative while
+/// `path` is absolute (or the reverse).
 pub fn get_path_in_rootfs<'a>(rootfs: &std::path::Path, path: &'a str) -> Option<&'a str> {
     if path.is_empty() {
         return None;
@@ -426,13 +434,60 @@ pub fn get_path_in_rootfs<'a>(rootfs: &std::path::Path, path: &'a str) -> Option
     Some(if rel.is_empty() { "." } else { rel })
 }
 
+/// Like [`get_path_in_rootfs`], but canonicalizes both sides when the string
+/// forms differ (C uses `realpath` on the rootfs before comparing).
+pub fn path_relative_to_rootfs(rootfs: &std::path::Path, path: &str) -> Option<String> {
+    if let Some(rel) = get_path_in_rootfs(rootfs, path) {
+        return Some(rel.to_string());
+    }
+    if path.is_empty() {
+        return None;
+    }
+    let root = rootfs
+        .canonicalize()
+        .unwrap_or_else(|_| rootfs.to_path_buf());
+    let root_s = root.to_string_lossy();
+    let root_s = root_s.trim_end_matches('/');
+    if root_s.is_empty() {
+        return None;
+    }
+    let path_buf = std::path::Path::new(path);
+    let path_c = path_buf
+        .canonicalize()
+        .unwrap_or_else(|_| path_buf.to_path_buf());
+    let path_s = path_c.to_string_lossy();
+    if path_s.as_ref() == root_s {
+        return Some(".".into());
+    }
+    let rest = path_s.strip_prefix(root_s)?;
+    if rest.is_empty() {
+        return Some(".".into());
+    }
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let rel = rest.trim_start_matches('/');
+    Some(if rel.is_empty() {
+        ".".into()
+    } else {
+        rel.to_string()
+    })
+}
+
 /// True when `path` is under `rootfs` (C `get_path_in_rootfs` non-NULL).
 pub fn path_under_rootfs(rootfs: &std::path::Path, path: &str) -> bool {
-    get_path_in_rootfs(rootfs, path).is_some()
+    path_relative_to_rootfs(rootfs, path).is_some()
 }
 
 /// C `prepare_and_send_mount_mounts` bind subset: `open_tree` host bind sources
 /// (and idmapped clones) while still privileged / outside the container mntns.
+///
+/// Plain (non-idmap) host binds are prepared only when the container creates a
+/// user namespace or the runtime is already in one — same gate as C. Otherwise
+/// `open_tree` runs later in `do_mounts` so mountinfo IDs follow config order
+/// (OCI `mounts.t`). Prepare always stamps `rootfs_propagation` / `MS_PRIVATE`;
+/// the shared/slave/unbindable `propagation=0` peer-group rule (C #2122) applies
+/// at apply time, not here.
 #[cfg(target_os = "linux")]
 pub fn prepare_userns_bind_mount_fds(
     rootfs: &std::path::Path,
@@ -440,6 +495,8 @@ pub fn prepare_userns_bind_mount_fds(
     rootfs_propagation: Option<&str>,
     container_uid_maps: Option<&[crun_oci_spec::IdMapping]>,
     container_gid_maps: Option<&[crun_oci_spec::IdMapping]>,
+    container_pid: Option<i32>,
+    container_has_userns: bool,
 ) -> Vec<Option<OwnedFd>> {
     use crate::idmap::{IdmapMountMaps, find_idmap_option, prepare_idmapped_mount_fd};
     use crate::mount_flags::{ExtraMountFlags, is_bind_mount, ms, parse_mount_options};
@@ -453,13 +510,26 @@ pub fn prepare_userns_bind_mount_fds(
         }
     }
 
+    // C: `has_userns = NEWUSER || check_running_in_user_namespace()`.
+    let has_userns = container_has_userns
+        || crate::userns::check_running_in_user_namespace().unwrap_or(false);
+
     let mut out = Vec::with_capacity(mounts.len());
     for m in mounts {
         let (is_bind, recursive, nofollow) = is_bind_mount(m.options.as_deref());
         let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
         let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
         let copy_symlink = opts.extra.contains(ExtraMountFlags::COPY_SYMLINK);
-        let source = m.source.as_deref().unwrap_or("");
+        let source_raw = m.source.as_deref().unwrap_or("");
+        // Relative sources are resolved against the process cwd (bundle).
+        let source_owned = if !source_raw.is_empty() && !source_raw.starts_with('/') {
+            std::fs::canonicalize(source_raw)
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let source = source_owned.as_deref().unwrap_or(source_raw);
         let idmap = find_idmap_option(m.options.as_deref());
         let has_mount_maps = m.uid_mappings.as_ref().is_some_and(|v| !v.is_empty())
             || m.gid_mappings.as_ref().is_some_and(|v| !v.is_empty());
@@ -479,12 +549,21 @@ pub fn prepare_userns_bind_mount_fds(
                     };
                     // setattr recursion follows ridmap; open_tree recursion follows rbind.
                     let setattr_rec = idmap.as_ref().map(|id| id.recursive).unwrap_or(false);
-                    prepare_idmapped_mount_fd(source, recursive, setattr_rec, nofollow, &maps).ok()
-                } else {
-                    // C: stamp rootfs_propagation (or PRIVATE) onto the open_tree
-                    // clone. Do not clear it when the mount also requests
-                    // slave/shared — that is applied after move.
+                    prepare_idmapped_mount_fd(
+                        source,
+                        recursive,
+                        setattr_rec,
+                        nofollow,
+                        &maps,
+                        container_pid,
+                    )
+                    .ok()
+                } else if has_userns {
+                    // C prepare path: always PRIVATE / rootfs_propagation.
                     get_bind_mount(None, source, recursive, false, nofollow, prop).ok()
+                } else {
+                    // No userns: open later in apply_mount (config-order mount IDs).
+                    None
                 }
             } else {
                 None
@@ -501,6 +580,8 @@ pub fn prepare_userns_bind_mount_fds(
     _rootfs_propagation: Option<&str>,
     _container_uid_maps: Option<&[crun_oci_spec::IdMapping]>,
     _container_gid_maps: Option<&[crun_oci_spec::IdMapping]>,
+    _container_pid: Option<i32>,
+    _container_has_userns: bool,
 ) -> Vec<Option<OwnedFd>> {
     mounts.iter().map(|_| None).collect()
 }

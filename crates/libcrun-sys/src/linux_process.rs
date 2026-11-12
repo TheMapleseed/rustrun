@@ -165,7 +165,7 @@ pub fn waitpid_ignore_stopped(
     use rustix::process::waitpid;
     loop {
         match waitpid(pid, options)? {
-            Some((p, status)) if status.stopped() || status.continued() => continue,
+            Some((_p, status)) if status.stopped() || status.continued() => continue,
             other => return Ok(other),
         }
     }

@@ -18,8 +18,13 @@ impl std::error::Error for ChdirError {}
 /// `chdir(path)` then verify `getcwd` returns an absolute, reachable path.
 #[cfg(target_os = "linux")]
 pub fn safe_chdir(path: &str) -> Result<(), ChdirError> {
-    libcrun_sys::rustix::process::chdir(path)
-        .map_err(|e| ChdirError::Message(format!("chdir to `{path}`: {e}")))?;
+    libcrun_sys::rustix::process::chdir(path).map_err(|e| {
+        // C strerror text (no Rust `(os error N)`) for podman ExitWithErrorRegex.
+        ChdirError::Message(format!(
+            "chdir to `{path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     let cwd = libcrun_sys::rustix::process::getcwd(Vec::new())
         .map_err(|e| ChdirError::Message(format!("getcwd: {e}")))?;

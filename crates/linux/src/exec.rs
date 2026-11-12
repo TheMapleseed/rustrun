@@ -42,6 +42,14 @@ fn env_map(process: &Process) -> HashMap<String, String> {
     map
 }
 
+/// Options for [`exec_process_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecProcessOptions {
+    /// Groups/uid/caps/`noNewPrivileges` already applied (C create path does
+    /// this before the exec fifo wait so a paused init shows the final caps).
+    pub security_already_applied: bool,
+}
+
 /// `execve` the OCI process. Only returns if exec fails.
 pub fn exec_process(process: &Process) -> Result<(), ExecError> {
     exec_process_with_annotations(process, None)
@@ -52,6 +60,15 @@ pub fn exec_process(process: &Process) -> Result<(), ExecError> {
 pub fn exec_process_with_annotations(
     process: &Process,
     annotations: Option<&HashMap<String, Option<String>>>,
+) -> Result<(), ExecError> {
+    exec_process_with_options(process, annotations, ExecProcessOptions::default())
+}
+
+/// Like [`exec_process_with_annotations`] with explicit create/exec options.
+pub fn exec_process_with_options(
+    process: &Process,
+    annotations: Option<&HashMap<String, Option<String>>>,
+    opts: ExecProcessOptions,
 ) -> Result<(), ExecError> {
     let args = process
         .args
@@ -78,27 +95,34 @@ pub fn exec_process_with_annotations(
     // Try chdir before uid/gid switch (C); ignore failure and retry after.
     let mut chdir_done = crate::chdir::safe_chdir(cwd).is_ok();
 
-    // Scheduler / ioprio need privileges (e.g. IOPRIO_CLASS_RT → CAP_SYS_ADMIN).
-    // Apply before set_caps drops them. C also sets these while still privileged
-    // (parent `set_scheduler` / child before `libcrun_set_caps`).
-    crate::scheduler::set_scheduler(0, process).map_err(|e| ExecError::Message(e.to_string()))?;
-    crate::io_priority::set_io_priority(0, process)
-        .map_err(|e| ExecError::Message(e.to_string()))?;
-    crate::scheduler::apply_exec_cpu_affinity_final(process)
-        .map_err(|e| ExecError::Message(e.to_string()))?;
+    if !opts.security_already_applied {
+        // Scheduler / ioprio need privileges (e.g. IOPRIO_CLASS_RT → CAP_SYS_ADMIN).
+        // Apply before set_caps drops them. C also sets these while still privileged
+        // (parent `set_scheduler` / child before `libcrun_set_caps`).
+        crate::scheduler::set_scheduler(0, process)
+            .map_err(|e| ExecError::Message(e.to_string()))?;
+        crate::io_priority::set_io_priority(0, process)
+            .map_err(|e| ExecError::Message(e.to_string()))?;
+        crate::scheduler::apply_exec_cpu_affinity_final(process)
+            .map_err(|e| ExecError::Message(e.to_string()))?;
 
-    // C: setgroups → maybe_chown_std_streams → libcrun_set_caps.
-    crate::groups::set_container_groups(process, annotations)
-        .map_err(|e| ExecError::Message(e.to_string()))?;
-    let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
-    let gid = process.user.as_ref().and_then(|u| u.gid).unwrap_or(0);
-    // C: (uid_t/gid_t)-1 means "leave unchanged" for setresuid/setresgid.
-    if uid == u32::MAX || gid == u32::MAX {
-        return Err(ExecError::Message(format!("invalid user `{uid}:{gid}`")));
+        // C: setgroups → maybe_chown_std_streams → libcrun_set_caps.
+        crate::groups::set_container_groups(process, annotations)
+            .map_err(|e| ExecError::Message(e.to_string()))?;
+        let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
+        let gid = process.user.as_ref().and_then(|u| u.gid).unwrap_or(0);
+        // C: (uid_t/gid_t)-1 means "leave unchanged" for setresuid/setresgid.
+        if uid == u32::MAX || gid == u32::MAX {
+            return Err(ExecError::Message(format!("invalid user `{uid}:{gid}`")));
+        }
+        crate::descriptors::maybe_chown_std_streams(uid, gid)
+            .map_err(|e| ExecError::Message(e.to_string()))?;
+        crate::caps::apply_process_security(process)
+            .map_err(|e| ExecError::Message(e.to_string()))?;
+    } else {
+        crate::scheduler::apply_exec_cpu_affinity_final(process)
+            .map_err(|e| ExecError::Message(e.to_string()))?;
     }
-    crate::descriptors::maybe_chown_std_streams(uid, gid)
-        .map_err(|e| ExecError::Message(e.to_string()))?;
-    crate::caps::apply_process_security(process).map_err(|e| ExecError::Message(e.to_string()))?;
 
     if !chdir_done {
         crate::chdir::safe_chdir(cwd).map_err(|e| ExecError::Message(e.to_string()))?;

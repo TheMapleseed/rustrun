@@ -75,9 +75,9 @@ pub use linux_mempolicy::set_mempolicy;
 #[cfg(target_os = "linux")]
 pub use linux_misc::{
     CLOSE_RANGE_CLOEXEC, PER_LINUX, PER_LINUX32, block_all_signals, clear_signal_forwarder,
-    close_range, create_signalfd, install_signal_forwarder, keyctl_join_session_keyring,
-    mark_or_close_fds_ge, personality, read_signalfd_signo, set_child_subreaper, set_dumpable,
-    set_loopback_up, unblock_all_signals,
+    close_range, create_signalfd, exit_immediately, install_signal_forwarder, kill_raw,
+    keyctl_join_session_keyring, mark_or_close_fds_ge, personality, read_signalfd_signo,
+    set_child_subreaper, set_dumpable, set_loopback_up, signal_number, unblock_all_signals,
 };
 #[cfg(target_os = "linux")]
 pub use linux_mount::{

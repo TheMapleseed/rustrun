@@ -382,8 +382,30 @@ fn build_filter_context(
 
 #[cfg(feature = "native")]
 fn export_ctx_bpf(ctx: &libseccomp::ScmpFilterContext) -> Result<Vec<u8>, SeccompError> {
-    // Prefer `export_bpf` to a tempfile: `export_bpf_mem` needs libseccomp
-    // 2.6+, which Fedora's package may not provide yet.
+    // Prefer an anonymous pipe: `seccomp_export_bpf` does a single write (C
+    // `export_bpf`), so it works after pivot into a read-only root or an
+    // unprivileged userns where `/tmp` / `TMPDIR` are missing or not
+    // writable. libseccomp ≥ 2.6 has `seccomp_export_bpf_mem`; Fedora is
+    // still on 2.5.x. Fall back to a tempfile under a live directory.
+    match std::io::pipe() {
+        Ok((mut reader, writer)) => {
+            use std::io::Read;
+            ctx.export_bpf(&writer)
+                .map_err(|e| SeccompError::Message(format!("seccomp_export_bpf: {e}")))?;
+            drop(writer);
+            let mut bpf = Vec::new();
+            reader.read_to_end(&mut bpf).map_err(|e| {
+                SeccompError::Message(format!("read seccomp bpf pipe: {e}"))
+            })?;
+            if bpf.is_empty() {
+                return Err(SeccompError::Message(
+                    "seccomp_export_bpf produced empty filter".into(),
+                ));
+            }
+            return Ok(bpf);
+        }
+        Err(_) => {}
+    }
     let tmp = tempfile_bpf_path()?;
     {
         let file = std::fs::File::create(&tmp)
@@ -466,13 +488,27 @@ fn json_string(s: &str) -> String {
 
 #[cfg(feature = "native")]
 fn tempfile_bpf_path() -> Result<std::path::PathBuf, SeccompError> {
+    use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!("crun-seccomp-{nanos}.bpf"));
-    Ok(path)
+    let name = format!("crun-seccomp-{nanos}.bpf");
+    // Prefer dirs that exist in the current mount namespace (post-pivot).
+    for dir in ["/tmp", "/var/tmp"] {
+        if Path::new(dir).is_dir() {
+            return Ok(PathBuf::from(dir).join(&name));
+        }
+    }
+    let fallback = std::env::temp_dir();
+    if fallback.is_dir() {
+        return Ok(fallback.join(name));
+    }
+    Err(SeccompError::Message(format!(
+        "no writable temp dir for seccomp bpf (`{}` missing)",
+        fallback.display()
+    )))
 }
 
 /// Send the seccomp notify fd over an already-connected receiver socket.

@@ -308,7 +308,29 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     ));
                 }
                 Ok(_) if status[0] == b'0' => {}
-                Ok(_) => return Err(Error::Message("fail startup".into())),
+                Ok(_) => {
+                    let mut msg = Vec::new();
+                    let mut buf = [0_u8; 256];
+                    loop {
+                        match parent_sock.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if let Some(nul) = buf[..n].iter().position(|&b| b == 0) {
+                                    msg.extend_from_slice(&buf[..nul]);
+                                    break;
+                                }
+                                msg.extend_from_slice(&buf[..n]);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&msg).trim().to_string();
+                    return Err(Error::Message(if text.is_empty() {
+                        "fail startup".into()
+                    } else {
+                        text
+                    }));
+                }
                 Err(e) => return Err(Error::Message(format!("read exec sync: {e}"))),
             }
             let mut pid_buf = [0_u8; 4];
@@ -323,10 +345,10 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
             let gpid = libcrun_sys::rustix::process::Pid::from_raw(gpid_i32)
                 .ok_or_else(|| Error::Message(format!("invalid exec grandchild pid {gpid_i32}")))?;
 
-            if let Some(ref path) = pid_file {
-                std::fs::write(path, format!("{gpid_i32}\n"))
-                    .map_err(|e| Error::Message(format!("write pid-file `{path}`: {e}")))?;
-            }
+            // C writes `--pid-file` only in `wait_for_process` after the exec
+            // child signals ready (chdir/find_executable succeeded). Writing
+            // earlier makes conmon report success and podman keeps exit 255
+            // instead of remapping via getOCIRuntimeError to 126/127.
 
             let kill_gpid = |msg: String| -> Error {
                 let _ = libcrun_sys::rustix::process::kill_process(
@@ -378,7 +400,30 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                 .write_all(&0_i32.to_ne_bytes())
                 .map_err(|e| kill_gpid(format!("unblock exec child: {e}")))?;
 
+            // C `join_process_parent_helper`: receive pty master after unblock,
+            // then forward to `--console-socket` on the host (child already
+            // chrooted and cannot reach the host path).
+            if process.terminal == Some(true) {
+                let master = libcrun_sys::recv_fd_as(&parent_sock).map_err(|e| {
+                    kill_gpid(format!("receive exec terminal fd: {e}"))
+                })?;
+                if let Some(ref path) = ctx.console_socket {
+                    crun_linux::send_master_to_console_socket(&master, path)
+                        .map_err(|e| kill_gpid(e.to_string()))?;
+                } else if !detach {
+                    // Interactive exec without console-socket: keep master open
+                    // for the wait path (C clears ONLCR / sets raw + proxy).
+                    use libcrun_sys::rustix::io::{FdFlags, fcntl_setfd};
+                    fcntl_setfd(&master, FdFlags::empty())
+                        .map_err(|e| kill_gpid(format!("fcntl exec terminal: {e}")))?;
+                    std::mem::forget(master);
+                }
+            }
+
             // Phase 3: grandchild signals ready-to-exec (or failure).
+            // C `write_error_to_pipe` / parent `read` of errno+msg — setup
+            // failures (chdir / find_executable) must surface as Err so the
+            // CLI exits 255 with the message; podman remaps to 126/127.
             let mut ready = [0_u8; 1];
             match parent_sock.read(&mut ready) {
                 Ok(0) => {
@@ -387,8 +432,36 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     ));
                 }
                 Ok(_) if ready[0] == 0 => {}
-                Ok(_) => return Err(Error::Message("exec failed".into())),
+                Ok(_) => {
+                    let mut msg = Vec::new();
+                    let mut buf = [0_u8; 256];
+                    loop {
+                        match parent_sock.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if let Some(nul) = buf[..n].iter().position(|&b| b == 0) {
+                                    msg.extend_from_slice(&buf[..nul]);
+                                    break;
+                                }
+                                msg.extend_from_slice(&buf[..n]);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&msg).trim().to_string();
+                    return Err(Error::Message(if text.is_empty() {
+                        "exec failed".into()
+                    } else {
+                        text
+                    }));
+                }
                 Err(e) => return Err(Error::Message(format!("read exec sync: {e}"))),
+            }
+
+            // C `write_pid_file`: `"%d"` only, after ready (no trailing `\n`).
+            if let Some(ref path) = pid_file {
+                std::fs::write(path, format!("{gpid_i32}"))
+                    .map_err(|e| Error::Message(format!("write pid-file `{path}`: {e}")))?;
             }
 
             if detach {
@@ -456,102 +529,156 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                     }
                     ForkResult::Child => {
                         drop(child_sock.take());
-                        let mut sock = sync_for_grandchild
-                            .ok_or_else(|| Error::Message("missing exec sync socket".into()))?;
-                        // Wait for parent affinity + cgroup join (C grandchild read).
-                        let mut unblock = [0_u8; 4];
-                        sock.read_exact(&mut unblock).map_err(|e| {
-                            Error::Message(format!("wait for exec parent setup: {e}"))
-                        })?;
-                        if i32::from_ne_bytes(unblock) < 0 {
-                            return Err(Error::Message("exec parent setup failed".into()));
-                        }
-
-                        // C `unblock_signals` in the exec grandchild after parent setup.
-                        libcrun_sys::unblock_all_signals()
-                            .map_err(|e| Error::Message(format!("unblock signals: {e}")))?;
-
-                        libcrun_sys::rustix::process::setsid()
-                            .map_err(|e| Error::Message(format!("setsid: {e}")))?;
-                        if process.terminal == Some(true) && ctx.console_socket.is_none() && detach
-                        {
-                            return Err(Error::Message(
-                                "use --console-socket with --detach when a terminal is used".into(),
-                            ));
-                        }
-                        if let Some(master) = crun_linux::set_terminal(&process)
-                            .map_err(|e| Error::Message(e.to_string()))?
-                        {
-                            if let Some(ref path) = ctx.console_socket {
-                                crun_linux::send_master_to_console_socket(&master, path)
-                                    .map_err(|e| Error::Message(e.to_string()))?;
-                            } else {
-                                use libcrun_sys::rustix::io::{FdFlags, fcntl_setfd};
-                                fcntl_setfd(&master, FdFlags::empty())
-                                    .map_err(|e| Error::Message(format!("fcntl master: {e}")))?;
-                                std::mem::forget(master);
+                        let mut sock = Some(
+                            sync_for_grandchild
+                                .ok_or_else(|| Error::Message("missing exec sync socket".into()))?,
+                        );
+                        // Isolate so setup failures can still write the error
+                        // payload on `sock` (C `write_error_to_pipe`).
+                        let grandchild_result = (|| -> Result<()> {
+                            // Wait for parent affinity + cgroup join (C grandchild read).
+                            {
+                                let s = sock.as_mut().ok_or_else(|| {
+                                    Error::Message("missing exec sync socket".into())
+                                })?;
+                                let mut unblock = [0_u8; 4];
+                                s.read_exact(&mut unblock).map_err(|e| {
+                                    Error::Message(format!("wait for exec parent setup: {e}"))
+                                })?;
+                                if i32::from_ne_bytes(unblock) < 0 {
+                                    return Err(Error::Message("exec parent setup failed".into()));
+                                }
                             }
-                        }
-                        crun_linux::apply_process_lsm(&process, false)
-                            .map_err(|e| Error::Message(e.to_string()))?;
-                        // C `libcrun_set_personality` from container linux.personality.
-                        if let Some(ref persona) = personality {
-                            crun_linux::set_personality(persona)
+
+                            // C `unblock_signals` in the exec grandchild after parent setup.
+                            libcrun_sys::unblock_all_signals()
+                                .map_err(|e| Error::Message(format!("unblock signals: {e}")))?;
+
+                            libcrun_sys::rustix::process::setsid()
+                                .map_err(|e| Error::Message(format!("setsid: {e}")))?;
+                            if process.terminal == Some(true)
+                                && ctx.console_socket.is_none()
+                                && detach
+                            {
+                                return Err(Error::Message(
+                                    "use --console-socket with --detach when a terminal is used"
+                                        .into(),
+                                ));
+                            }
+                            if let Some(master) = crun_linux::set_terminal(&process)
+                                .map_err(|e| Error::Message(e.to_string()))?
+                            {
+                                // C sends the pty master to the parent over the sync
+                                // socket; the parent forwards to `--console-socket`
+                                // (host path is unreachable after chroot).
+                                use std::os::fd::{AsFd, AsRawFd};
+                                let s = sock.as_mut().ok_or_else(|| {
+                                    Error::Message("missing exec sync socket".into())
+                                })?;
+                                libcrun_sys::send_fd(s.as_fd(), master.as_raw_fd(), &[])
+                                    .map_err(|e| {
+                                        Error::Message(format!("send exec terminal fd: {e}"))
+                                    })?;
+                            }
+                            crun_linux::apply_process_lsm(&process, false)
                                 .map_err(|e| Error::Message(e.to_string()))?;
-                        }
-                        // Affinity already applied by the parent helper.
-                        if let Some((ref bpf, ref flags)) = seccomp_bpf {
-                            crun_seccomp::load_seccomp_bpf(bpf, flags.as_deref(), None)
-                                .map_err(|e| Error::Message(e.to_string()))?;
-                        }
-                        let args = process
-                            .args
-                            .as_ref()
-                            .filter(|a| !a.is_empty())
-                            .ok_or_else(|| Error::Message("process.args is empty".into()))?;
-                        let custom_handler =
-                            ctx.configure_handler(annotations.as_ref(), Some(args.as_slice()))?;
-                        if custom_handler.is_none() && !std::path::Path::new(&args[0]).exists() {
-                            return Err(Error::Message(format!(
-                                "executable file `{}` not found",
-                                args[0]
-                            )));
-                        }
-                        // Close sync before close_preserved_fds so rustix does
-                        // not see a double-close of this OwnedFd-backed socket.
-                        let _ = sock.write_all(&[0]);
-                        drop(sock);
-                        if let Some(ref handler) = custom_handler {
-                            let closed = handler
-                                .close_fds(preserve_fds)
-                                .map_err(|e| Error::Message(e.to_string()))?;
-                            if !closed {
+                            // C `libcrun_set_personality` from container linux.personality.
+                            if let Some(ref persona) = personality {
+                                crun_linux::set_personality(persona)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                            }
+                            // Affinity already applied by the parent helper.
+                            if let Some((ref bpf, ref flags)) = seccomp_bpf {
+                                crun_seccomp::load_seccomp_bpf(bpf, flags.as_deref(), None)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                            }
+                            let args = process
+                                .args
+                                .as_ref()
+                                .filter(|a| !a.is_empty())
+                                .ok_or_else(|| Error::Message("process.args is empty".into()))?;
+                            let custom_handler = ctx.configure_handler(
+                                annotations.as_ref(),
+                                Some(args.as_slice()),
+                            )?;
+                            // C `exec_process_entrypoint`: chdir (best-effort) →
+                            // find_executable → chdir (required) before the ready
+                            // sync so failures become OCI runtime errors (podman
+                            // 126/127), not a waited process exit 255.
+                            let cwd = process.cwd.as_deref().unwrap_or("/");
+                            let mut chdir_done = crun_linux::safe_chdir(cwd).is_ok();
+                            if custom_handler.is_none() {
+                                let path_env = process.env.as_ref().and_then(|env| {
+                                    env.iter().find_map(|kv| kv.strip_prefix("PATH="))
+                                });
+                                crun_utils::find_executable(&args[0], Some(cwd), path_env)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                            }
+                            if !chdir_done {
+                                crun_linux::safe_chdir(cwd)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                                chdir_done = true;
+                            }
+                            debug_assert!(chdir_done);
+                            // Close sync before close_preserved_fds so rustix does
+                            // not see a double-close of this OwnedFd-backed socket.
+                            {
+                                let s = sock.as_mut().ok_or_else(|| {
+                                    Error::Message("missing exec sync socket".into())
+                                })?;
+                                s.write_all(&[0]).map_err(|e| {
+                                    Error::Message(format!("exec ready sync: {e}"))
+                                })?;
+                            }
+                            drop(sock.take());
+                            if let Some(ref handler) = custom_handler {
+                                let closed = handler
+                                    .close_fds(preserve_fds)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
+                                if !closed {
+                                    crun_linux::close_preserved_fds(preserve_fds, false)
+                                        .map_err(|e| Error::Message(e.to_string()))?;
+                                    crun_linux::close_preserved_fds(preserve_fds, true)
+                                        .map_err(|e| Error::Message(e.to_string()))?;
+                                }
+                                handler.exec(&args[0], args).map_err(|e| {
+                                    Error::Message(format!(
+                                        "exec container process failed with handler as `{}`: {e}",
+                                        handler.name()
+                                    ))
+                                })
+                            } else {
                                 crun_linux::close_preserved_fds(preserve_fds, false)
                                     .map_err(|e| Error::Message(e.to_string()))?;
                                 crun_linux::close_preserved_fds(preserve_fds, true)
                                     .map_err(|e| Error::Message(e.to_string()))?;
+                                exec_process_with_annotations(&process, annotations.as_ref())
+                                    .map_err(|e| Error::Message(e.to_string()))
                             }
-                            handler.exec(&args[0], args).map_err(|e| {
-                                Error::Message(format!(
-                                    "exec container process failed with handler as `{}`: {e}",
-                                    handler.name()
-                                ))
-                            })
-                        } else {
-                            crun_linux::close_preserved_fds(preserve_fds, false)
-                                .map_err(|e| Error::Message(e.to_string()))?;
-                            crun_linux::close_preserved_fds(preserve_fds, true)
-                                .map_err(|e| Error::Message(e.to_string()))?;
-                            exec_process_with_annotations(&process, annotations.as_ref())
-                                .map_err(|e| Error::Message(e.to_string()))
+                        })();
+                        if let Err(e) = grandchild_result {
+                            // C `write_error_to_pipe`: parent prints + exits 255.
+                            let msg = e.to_string();
+                            if let Some(mut w) = sock.take() {
+                                let _ = w.write_all(&[1]);
+                                let _ = w.write_all(msg.as_bytes());
+                                let _ = w.write_all(&[0]);
+                            }
+                            std::process::exit(255);
                         }
+                        std::process::exit(0);
                     }
                 }
             })();
             if let Err(e) = child_result {
-                eprintln!("crun-rs exec child: {e}");
+                // Intermediate (pre-pidns) failure: report on sync if still open.
+                let msg = e.to_string();
                 if let Some(mut w) = child_sock.take() {
                     let _ = w.write_all(&[b'1']);
+                    let _ = w.write_all(msg.as_bytes());
+                    let _ = w.write_all(&[0]);
+                } else {
+                    eprintln!("{msg}");
                 }
                 std::process::exit(255);
             }

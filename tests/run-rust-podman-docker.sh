@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Run Podman e2e against crun-rs inside a privileged Linux container
+# (OrbStack / Docker). Host can be macOS.
+#
+# Builds the tests/podman image (Fedora + podman from source), then runs an
+# inner script that cargo-builds crun-rs and points OCI_RUNTIME at it.
+#
+# Usage:
+#   ./tests/run-rust-podman-docker.sh                # full ginkgo suite (long)
+#   ./tests/run-rust-podman-docker.sh --smoke        # a few core run Its
+#   ./tests/run-rust-podman-docker.sh --run-suite    # Describe "Podman run" (run_test.go)
+#
+# Env:
+#   CRUN_RS_FEATURES    cargo features (default: seccomp,systemd)
+#   CRUN_PODMAN_IMAGE   image tag (default: crun-rs-podman:local)
+#   CRUN_PODMAN_VOLUME  docker volume for /var/tmp (default: crun-podman-vartmp)
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+IMAGE="${CRUN_PODMAN_IMAGE:-crun-rs-podman:local}"
+FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "error: docker not found (install OrbStack or Docker Desktop)" >&2
+  exit 1
+fi
+
+chmod +x "$ROOT/tests/run-rust-podman-docker-inner.sh"
+
+echo "==> building podman test image ($IMAGE)"
+docker build -t "$IMAGE" "$ROOT/tests/podman"
+
+# Nested podman needs a non-overlay backing store for --storage-driver=overlay
+# (Docker's container root is overlay). A named volume is typically btrfs/ext4.
+VOLUME="${CRUN_PODMAN_VOLUME:-crun-podman-vartmp}"
+docker volume create "$VOLUME" >/dev/null
+
+docker run --rm --privileged \
+  --cgroupns=host \
+  --entrypoint bash \
+  -v "$ROOT:/crun:rw" \
+  -v "$VOLUME:/var/tmp" \
+  -w /podman \
+  -e "CRUN_RS_FEATURES=$FEATURES" \
+  -e "CARGO_HOME=/crun/.cargo-docker" \
+  -e "CARGO_TARGET_DIR=/crun/target-linux" \
+  -e "GINKGO_FOCUS=${GINKGO_FOCUS-}" \
+  "$IMAGE" \
+  /crun/tests/run-rust-podman-docker-inner.sh "$@"

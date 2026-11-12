@@ -716,6 +716,10 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
                 resources_owned = Some(v.to_string());
                 i += 2;
             }
+            s if s.starts_with("--resources=") => {
+                resources_owned = Some(s["--resources=".len()..].to_string());
+                i += 1;
+            }
             "--blkio-weight" => {
                 let Some(v) = need(i) else {
                     eprintln!("crun update: --blkio-weight needs a value");
@@ -1170,7 +1174,8 @@ fn cmd_run(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
     apply_create_run(ctx, &opts);
     let bundle_path = RuntimeContext::resolve_bundle(opts.bundle.as_deref());
     match ctx.run(id, &bundle_path.to_string_lossy()) {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) if code < 0 => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code.min(255) as u8),
         Err(e) => {
             eprintln!("crun run: {e}");
             ExitCode::from(1)
@@ -1353,7 +1358,9 @@ fn cmd_exec(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
     match ctx.exec(&id, &opts) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("crun exec: {e}");
+            // C COMMAND_EXEC: `libcrun_error` + `exit(EXIT_EXEC_FAILURE)`.
+            // JSON `--log` lets podman remap chdir/find_executable to 126/127.
+            crun_utils::log_error(&e.to_string());
             ExitCode::from(255)
         }
     }
@@ -1775,6 +1782,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // C `libcrun_init_logging`: conmon passes `--log-format=json --log oci-log`
+    // so podman can `getOCIRuntimeError` on exec/create setup failures.
+    crun_utils::init_logging(globals.log.clone(), globals.log_format.as_deref());
     if globals.handler.is_none() {
         globals.handler = handler_from_argv0(&argv0);
     }

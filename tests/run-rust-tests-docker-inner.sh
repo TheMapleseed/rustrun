@@ -99,6 +99,16 @@ export OCI_RUNTIME="$BIN"
 echo "OCI_RUNTIME=$OCI_RUNTIME"
 "$OCI_RUNTIME" --version || true
 
+# Propagation tests (`mount-propagation-slave` / `mount-propagation-shared`)
+# need a shared peer group on the host. Docker's overlay root is typically
+# private; make it recursively shared so rslave can record `master:` and
+# rshared can keep `shared:N` (same class of host setup as bare-metal CI).
+if mount --make-rshared / 2>/dev/null; then
+  echo "==> mount --make-rshared /"
+else
+  echo "==> warning: could not make / rshared (propagation tests may fail)" >&2
+fi
+
 run_one() {
   local name="$1"
   local path="$name"

@@ -31,5 +31,6 @@ mono = ["libcrun/mono"]
 krun = ["libcrun/krun"]
 
 [dependencies]
+crun-utils = { path = "../utils" }
 libcrun = { path = "../libcrun" }
 regex = "1"

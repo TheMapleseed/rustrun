@@ -429,7 +429,12 @@ dist-hook:
 	$(AM_V_GEN)echo $(VERSION) > $(distdir)/.tarball-version
 	$(AM__GEN)cp git-version.h $(distdir)/.tarball-git-version.h
 
-EXTRA_DIST += $(PYTHON_TESTS) tests/run_rootless_systemd.sh tests/tests_utils.py tests/tap.h build-aux/git-version-gen src/libcrun/signals.perf src/libcrun/mount_flags.perf
+EXTRA_DIST += $(PYTHON_TESTS) tests/run_rootless_systemd.sh tests/tests_utils.py tests/tap.h build-aux/git-version-gen src/libcrun/signals.perf src/libcrun/mount_flags.perf \
+	tests/run-rust-tests-docker.sh tests/run-rust-tests-docker-inner.sh \
+	tests/run-rust-oci-validation-docker.sh tests/run-rust-oci-validation-docker-inner.sh \
+	tests/run-rust-parity-compare-docker.sh tests/run-rust-parity-compare-docker-inner.sh \
+	tests/run-rust-podman-docker.sh tests/run-rust-podman-docker-inner.sh \
+	tests/run-rust-containerd-docker.sh tests/run-rust-containerd-docker-inner.sh
 BUILT_SOURCES = .version git-version.h
 
 CLEANFILES = crun.spec .version git-version.h $(LUACRUN_ROCKSPEC)

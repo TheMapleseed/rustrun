@@ -48,7 +48,10 @@ pub use devices::{
     DeviceError, create_default_devices, create_oci_devices, path_is_slash_dev,
     precreate_oci_devices_to_dir, setup_devices,
 };
-pub use exec::{ExecError, close_preserved_fds, exec_process, exec_process_with_annotations};
+pub use exec::{
+    ExecError, ExecProcessOptions, close_preserved_fds, exec_process, exec_process_with_annotations,
+    exec_process_with_options,
+};
 pub use groups::{GroupsError, set_container_groups};
 #[cfg(target_os = "linux")]
 pub use idmap::move_mount_fd_to_path;
@@ -73,7 +76,7 @@ pub use mempolicy::{MempolicyError, set_mempolicy};
 pub use mount::{
     MountError, apply_propagation_flags, do_bind_mount, get_bind_mount, get_old_root_fd,
     get_path_in_rootfs, make_parent_mount_private, mount_bind, mount_bind_with_remounts, mount_fs,
-    mount_id_of, mount_remount, mount_set_propagation, path_under_rootfs,
+    mount_id_of, mount_remount, mount_set_propagation, path_relative_to_rootfs, path_under_rootfs,
     prepare_userns_bind_mount_fds, remount_path_readonly, unmount_host_mntns_rootfs,
 };
 pub use mount_flags::{
@@ -102,7 +105,7 @@ pub use rootfs::{
     ApplyMountsOpts, DeferredMounts, RootfsError, apply_deferred_cgroup_mounts,
     apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts, apply_mounts,
     apply_mounts_with_opts, is_cgroup_mount, is_proc_mount, partition_deferred_mounts,
-    partition_proc_mounts,
+    partition_proc_mounts, premount_fill_fds, premount_proc_fds,
 };
 pub use runtime_mounts::{
     RuntimeMountError, RuntimeUsernsInfo, destroy_runtime_mounts, make_runtime_mounts,
@@ -115,7 +118,8 @@ pub use scheduler::{
 pub use signal::{SignalError, kill_cgroup_procs, kill_pid, parse_signal, parse_signal_number};
 pub use sysctl::{SysctlError, set_oom_score_adj, set_sysctl, sysctl_key_to_proc_path};
 pub use terminal::{
-    TerminalError, new_terminal, send_master_to_console_socket, set_terminal, setup_size,
+    TerminalError, new_terminal, send_master_on_console_fd, send_master_to_console_socket,
+    set_terminal, setup_size,
 };
 pub use terminal_proxy::{
     ProxyError, wait_with_terminal_proxy, wait_with_terminal_proxy_full,

@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 
 #include <config.h>
+#include <git-version.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
