@@ -106,6 +106,34 @@ pub fn exit_immediately(code: i32) -> ! {
     }
 }
 
+/// `clearenv(3)` — drop the process environment (C `setup_environment`).
+///
+/// Only safe in a single-threaded child after fork/clone.
+pub fn clearenv() -> Result<(), Errno> {
+    // SAFETY: libc clearenv; child is single-threaded on the create path.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::clearenv() };
+    if ret < 0 {
+        Err(errno_last())
+    } else {
+        Ok(())
+    }
+}
+
+/// `setenv(3)` — set `name=value`, overwriting any previous value.
+pub fn setenv(name: &str, value: &str) -> Result<(), Errno> {
+    let c_name = CString::new(name).map_err(|_| Errno::INVAL)?;
+    let c_value = CString::new(value).map_err(|_| Errno::INVAL)?;
+    // SAFETY: setenv copies name/value; pointers need only be valid for the call.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::setenv(c_name.as_ptr(), c_value.as_ptr(), 1) };
+    if ret < 0 {
+        Err(errno_last())
+    } else {
+        Ok(())
+    }
+}
+
 /// `prctl(PR_SET_CHILD_SUBREAPER, 1)` — become subreaper for orphaned children.
 ///
 /// Required so a pid-namespace intermediate can exit and the container init is

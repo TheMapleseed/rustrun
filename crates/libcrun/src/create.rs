@@ -366,9 +366,9 @@ fn create_linux(
         ApplyMountsOpts, DeferredMounts, PivotMode, apply_deferred_cgroup_mounts,
         apply_deferred_proc_mounts, apply_masked_and_readonly_paths, apply_mounts_with_opts,
         clone_flags, do_pivot_root_with_mode, enter_namespace_fds, enter_namespace_paths,
-        exec_process_with_annotations, format_default_id_mapping, needs_pidns_fork,
-        plan_namespaces, precreate_oci_devices_to_dir, setup_devices, should_delay_pidns,
-        unshare_namespaces, write_id_mappings_with_ids,
+        ExecProcessOptions, exec_process_with_options, format_default_id_mapping,
+        needs_pidns_fork, plan_namespaces, precreate_oci_devices_to_dir, setup_devices,
+        should_delay_pidns, unshare_namespaces, write_id_mappings_with_ids,
     };
     use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use libcrun_sys::{ForkResult, clone3_or_fork, fork};
@@ -395,10 +395,11 @@ fn create_linux(
         .find(|s| s.type_name == "pid" && s.path.is_some())
         .and_then(|s| s.path.clone());
     // C joins an existing pidns before mounts; only the *fork* may be delayed
-    // (with `open_proc_mounts_in_pidns`). Never delay setns itself — that left
-    // a host `/proc` after a late join (`pid-join-namespace`). When creating
-    // NEWUSER, join pid before unshare (C `idx_pidns_to_join_immediately`).
-    // `delay_pidns_join` stays false until the open_proc delayed-fork path lands.
+    // (with `open_proc_mounts_in_pidns` + `delayed_pidns_fork`). Never delay
+    // setns itself — that left a host `/proc` after a late join
+    // (`pid-join-namespace`). When creating NEWUSER, join pid before unshare
+    // (C `idx_pidns_to_join_immediately`). Keep `delay_pidns_join` false: the
+    // delayed *fork* is gated by `delayed_pidns_fork` after open_proc.
     let delay_pidns_join = false;
     let do_pidns_fork = needs_pidns_fork(&specs, unshare_flags) || delay_pidns;
 
@@ -653,9 +654,51 @@ fn create_linux(
         seccomp_cfg.and_then(|s| s.listener_path.as_deref()),
     )?;
 
+    // C `setup_container_keyring` before block_signals/clone — init inherits
+    // the session keyring (exec already creates it in the parent).
+    if !no_new_keyring {
+        let label = prepared
+            .container
+            .spec
+            .process
+            .as_ref()
+            .and_then(|p| p.selinux_label.as_deref());
+        crun_linux::create_keyring(Some(prepared.id.as_str()), label)
+            .map_err(|e| Error::Message(e.to_string()))?;
+    }
+    // C `libcrun_set_rlimits` before clone/userns so the child inherits limits
+    // that cannot be raised after entering a user namespace.
+    if let Some(ref rl) = prepared.container.spec.process.as_ref().and_then(|p| p.rlimits.as_ref())
+    {
+        crun_linux::set_rlimits(rl).map_err(|e| Error::Message(e.to_string()))?;
+    }
+    // C `libcrun_set_oom` on the parent before clone so the child inherits
+    // `oomScoreAdj` under host privileges (negative scores need CAP_SYS_RESOURCE).
+    if let Some(score) = prepared
+        .container
+        .spec
+        .process
+        .as_ref()
+        .and_then(|p| p.oom_score_adj)
+    {
+        crun_linux::set_oom_score_adj(score).map_err(|e| Error::Message(e.to_string()))?;
+    }
+
     // C `block_signals` before clone/fork so the child inherits a blocked mask
     // until the init entrypoint unblocks.
     libcrun_sys::block_all_signals().map_err(|e| Error::Message(format!("block signals: {e}")))?;
+    // C `umask(0)` then `libcrun_set_mempolicy` before clone (child inherits;
+    // device/mkdir modes use the full mode bits during setup).
+    libcrun_sys::rustix::process::umask(libcrun_sys::rustix::fs::Mode::empty());
+    crun_linux::set_mempolicy(
+        prepared
+            .container
+            .spec
+            .linux
+            .as_ref()
+            .and_then(|l| l.memory_policy.as_ref()),
+    )
+    .map_err(|e| Error::Message(e.to_string()))?;
 
     let (fork_result, joined_cgroup) =
         clone3_or_fork(cgroup_fd).map_err(|e| Error::Message(format!("clone3/fork: {e}")))?;
@@ -895,6 +938,21 @@ fn create_linux(
                     Error::Message(format!("write cgroup-done: {e}"))
                 })?;
                 let _ = fs::remove_file(&sync_cgroup_ready);
+
+                // C `set_scheduler` after cgroup enter / before prestart: by this
+                // point `pid` is always the real init (parent waited on
+                // `init-pid` when a pidns intermediate forked). Matches C's
+                // non-delayed path; delayed C path sets scheduler after the
+                // late fork — same pid here.
+                if let Some(ref process) = prepared.container.spec.process {
+                    crun_linux::set_scheduler(pid as i32, process)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                    crun_linux::reset_cpu_affinity(Some(sync_wait_pid))
+                        .map_err(|e| Error::Message(format!("reset cpu affinity: {e}")))?;
+                    crun_linux::set_io_priority(pid as i32, process)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                }
+
                 wait_for_file(&sync_ok, sync_wait_pid, 60)?;
 
                 if let Some(delegated) = crun_cgroup::apply_delegate_cgroup(
@@ -1179,9 +1237,12 @@ fn create_linux(
                 // C `open_proc_mounts_in_pidns`: chroot into rootfs, short-lived
                 // child in the joined pidns fsopens proc mounts (indexed SCM).
                 // Fds merge into `preopened_mounts` and apply under rootfs before
-                // pivot (C `mount_fds`).
+                // pivot (C `mount_fds`). Call whenever we joined an existing
+                // pidns and may delay the fork (`can_delay_pidns_fork`), not
+                // only when also creating a userns.
                 let mut pidns_proc_fds: Vec<(usize, std::os::fd::OwnedFd)> = Vec::new();
-                if need_userns && pidns_path.is_some() && !delay_pidns_join {
+                let mut pidns_proc_all_opened = false;
+                if pidns_path.is_some() && (need_userns || delay_pidns) && !delay_pidns_join {
                     let mounts = prepared.container.spec.mounts.as_deref().unwrap_or(&[]);
                     let linux = prepared.container.spec.linux.as_ref();
                     let opened = crun_linux::open_proc_mounts_in_pidns(
@@ -1195,8 +1256,12 @@ fn create_linux(
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
                     pidns_proc_fds = opened.fds;
-                    let _ = opened.all_opened; // delayed-fork gate lands with b38+
+                    pidns_proc_all_opened = opened.all_opened;
                 }
+                // Track for the delayed-fork gate (C `delayed_pidns_fork`); full
+                // parent pid=0 sync still deferred, but skip early fork when
+                // proc was fully pre-opened and `should_delay_pidns`.
+                let delayed_pidns_fork = delay_pidns && pidns_proc_all_opened;
 
                 let mut flags = unshare_flags;
                 // Delay cgroup ns until after mounts/pivot (C enter_cgroup_ns).
@@ -1210,6 +1275,19 @@ fn create_linux(
                 flags &= !clone_flags::NEWNS;
                 // NEWPID only takes effect for children — unshare now, fork later.
                 let unshared_pidns = flags & clone_flags::NEWPID != 0;
+                // C child `libcrun_set_oom` before joining remaining namespaces /
+                // creating userns (parent already set it before clone; re-apply
+                // matches C and covers join-userns paths).
+                if let Some(score) = prepared
+                    .container
+                    .spec
+                    .process
+                    .as_ref()
+                    .and_then(|p| p.oom_score_adj)
+                {
+                    crun_linux::set_oom_score_adj(score)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                }
                 notify_handler(crate::ConfigurePhase::BeforeUserns, &rootfs_path)?;
                 if need_userns {
                     unshare_namespaces(clone_flags::NEWUSER)
@@ -1235,16 +1313,8 @@ fn create_linux(
                         prepared.container.spec.process.as_ref(),
                     )
                     .map_err(|e| Error::Message(e.to_string()))?;
-                }
-                // C `libcrun_set_oom` during init (before remaining mounts).
-                if let Some(score) = prepared
-                    .container
-                    .spec
-                    .process
-                    .as_ref()
-                    .and_then(|p| p.oom_score_adj)
-                {
-                    crun_linux::set_oom_score_adj(score)
+                    // C: setresuid resets dumpable to fs.suid_dumpable — set again.
+                    crun_linux::set_init_non_dumpable()
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
                 // Receive parent-prepared bind mount fds (C `receive_mounts`).
@@ -1305,27 +1375,18 @@ fn create_linux(
                         .map_err(|e| Error::Message(e.to_string()))?;
                 }
 
-                if !no_new_keyring {
-                    let label = prepared
-                        .container
-                        .spec
-                        .process
-                        .as_ref()
-                        .and_then(|p| p.selinux_label.as_deref());
-                    crun_linux::create_keyring(Some(prepared.id.as_str()), label)
-                        .map_err(|e| Error::Message(e.to_string()))?;
-                }
-
                 crun_linux::configure_network(created_netns)
                     .map_err(|e| Error::Message(e.to_string()))?;
 
                 // Early pidns fork (C `must_fork` when the join/create cannot be
                 // delayed): unshare/setns(NEWPID) only affects children, so fork
                 // before `do_mounts` and mount proc as pid 1. When
-                // `delay_pidns_join`, skip here and defer proc mounts until after
-                // the late join+fork (C `open_proc_mounts_in_pidns` / move_mount).
+                // `delay_pidns_join` or C `delayed_pidns_fork` (proc fully
+                // pre-opened), skip here — late fork after pivot writes
+                // `init-pid` (parent already waits for that before cgroup).
                 let mut did_early_pidns_fork = false;
-                let want_early_pidns_fork = do_pidns_fork && !delay_pidns_join;
+                let want_early_pidns_fork =
+                    do_pidns_fork && !delay_pidns_join && !delayed_pidns_fork;
                 if want_early_pidns_fork {
                     match fork().map_err(|e| Error::Message(format!("pidns fork: {e}")))? {
                         ForkResult::Parent(init) => {
@@ -1903,43 +1964,51 @@ fn create_linux(
                     }
                 }
 
-                // Ready for start (paths must go through state_dir_fd post-pivot).
-                // Caps/uid stay in exec_process after the fifo for now — moving
-                // them earlier (C apply_security_settings) still breaks run/start
-                // and needs a dedicated follow-up.
-                write_state("create-sync", b"ok")?;
-                let fifo_rd = openat(
-                    &state_dir_fd,
-                    "exec.fifo",
-                    OFlags::RDONLY | OFlags::CLOEXEC,
-                    Mode::empty(),
+                // C `apply_security_settings` before the exec fifo so a paused
+                // init already shows the final uid/caps (M3.10.1). Scheduler /
+                // io_priority were set by the parent after cgroup enter (b38).
+                // C: LSM → chown stdio → (seccomp if !NNP) → set_caps; setgroups
+                // earlier in init — apply here immediately before set_caps.
+                crun_linux::apply_process_lsm(&process, false)
+                    .map_err(|e| Error::Message(e.to_string()))?;
+                crun_linux::set_container_groups(
+                    &process,
+                    prepared.container.spec.annotations.as_ref(),
                 )
-                .map_err(|e| Error::Message(format!("open exec.fifo: {e}")))?;
-                let mut buf = [0_u8; 1];
-                let _ = libcrun_sys::rustix::io::read(&fifo_rd, &mut buf);
+                .map_err(|e| Error::Message(e.to_string()))?;
+                let uid = process.user.as_ref().and_then(|u| u.uid).unwrap_or(0);
+                let gid = process.user.as_ref().and_then(|u| u.gid).unwrap_or(0);
+                if uid == u32::MAX || gid == u32::MAX {
+                    return Err(Error::Message(format!("invalid user `{uid}:{gid}`")));
+                }
+                crun_linux::maybe_chown_std_streams(uid, gid)
+                    .map_err(|e| Error::Message(e.to_string()))?;
 
+                // C `setup_environment` (+ LISTEN_PID / NOTIFY_SOCKET) before
+                // umask/seccomp/caps so a paused init and startContainer hooks
+                // see the container environ via `/proc/self/environ`.
+                crun_linux::setup_environment(
+                    &mut process,
+                    uid,
+                    preserve_fds,
+                    notify_env.as_deref(),
+                )
+                .map_err(|e| Error::Message(e.to_string()))?;
+
+                // C `mark_or_close_fds_ge_than(..., false)` before
+                // `apply_security_settings` — CLOEXEC while syscalls are still
+                // unrestricted (post-fifo close is best-effort under seccomp).
+                let _ = crun_linux::close_preserved_fds(preserve_fds, false);
+                // C umask immediately before `apply_security_settings`.
                 {
-                    // C passes status "created" for startContainer (OCI state
-                    // before the process is considered running).
-                    let self_pid = libcrun_sys::rustix::process::getpid()
-                        .as_raw_nonzero()
-                        .get() as i64;
-                    let hook_stdin = crate::hooks::hook_state_json(
-                        &prepared.container.spec,
-                        &prepared.id,
-                        self_pid,
-                        &prepared.bundle.to_string_lossy(),
-                        "created",
+                    let umask_bits = process
+                        .user
+                        .as_ref()
+                        .and_then(|u| u.umask)
+                        .unwrap_or(0o022);
+                    libcrun_sys::rustix::process::umask(
+                        libcrun_sys::rustix::fs::Mode::from_raw_mode(umask_bits),
                     );
-                    crate::hooks::run_named_hooks_with_output(
-                        prepared.container.spec.hooks.as_ref(),
-                        "startContainer",
-                        false,
-                        None,
-                        &hook_stdin,
-                        hooks_out.as_ref(),
-                        hooks_err.as_ref(),
-                    )?;
                 }
 
                 let seccomp = prepared
@@ -1955,59 +2024,110 @@ fn create_linux(
                     .as_raw_nonzero()
                     .get();
                 let bundle_s = prepared.bundle.to_string_lossy();
-                let listener = match (
-                    seccomp
-                        .and_then(|s| s.listener_path.as_deref())
-                        .filter(|p| !p.is_empty()),
-                    seccomp_receiver.as_ref(),
-                ) {
-                    (Some(_), Some(fd)) => Some(crun_seccomp::SeccompListenerInfo {
-                        container_id: &prepared.id,
-                        bundle: &bundle_s,
-                        pid: self_pid,
-                        receiver_fd: fd.as_raw_fd(),
-                    }),
-                    (Some(path), None) => {
-                        return Err(Error::Message(format!(
-                            "seccomp listenerPath `{path}` set but receiver fd missing"
-                        )));
+                let no_new_privs = process.no_new_privileges.unwrap_or(false);
+                let mut seccomp_receiver = seccomp_receiver;
+                let seccomp_listener =
+                    |receiver: Option<&std::os::fd::OwnedFd>| -> Result<
+                        Option<crun_seccomp::SeccompListenerInfo<'_>>,
+                    > {
+                        match (
+                            seccomp
+                                .and_then(|s| s.listener_path.as_deref())
+                                .filter(|p| !p.is_empty()),
+                            receiver,
+                        ) {
+                            (Some(_), Some(fd)) => Ok(Some(crun_seccomp::SeccompListenerInfo {
+                                container_id: &prepared.id,
+                                bundle: &bundle_s,
+                                pid: self_pid,
+                                receiver_fd: fd.as_raw_fd(),
+                            })),
+                            (Some(path), None) => Err(Error::Message(format!(
+                                "seccomp listenerPath `{path}` set but receiver fd missing"
+                            ))),
+                            _ => Ok(None),
+                        }
+                    };
+                // Pre-open create-sync and exec.fifo while still privileged —
+                // after `apply_process_security` the container uid cannot
+                // create/lookup under the host-owned state dir (C keeps open
+                // sync/fifo fds across setuid). Open the fifo RDWR so the open
+                // does not block on `start`, and so a later read waits for a
+                // writer (Linux returns EOF on an O_RDONLY|O_NONBLOCK fifo
+                // that never had a writer — which skipped the start barrier).
+                let sync_fd = openat(
+                    &state_dir_fd,
+                    "create-sync",
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+                .map_err(|e| Error::Message(format!("open state `create-sync`: {e}")))?;
+                let fifo_rd = openat(
+                    &state_dir_fd,
+                    "exec.fifo",
+                    OFlags::RDWR | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| Error::Message(format!("open exec.fifo: {e}")))?;
+
+                // C `apply_security_settings`: seccomp before fifo wait when
+                // `!noNewPrivileges`, then set_caps. Fifo fd is already open.
+                if !no_new_privs {
+                    let listener = seccomp_listener(seccomp_receiver.as_ref())?;
+                    crun_seccomp::apply_seccomp(seccomp, fail_unknown, listener)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                    if let Some(fd) = seccomp_receiver.take() {
+                        std::mem::forget(fd);
                     }
-                    _ => None,
-                };
-                crun_seccomp::apply_seccomp(seccomp, fail_unknown, listener)
+                }
+
+                crun_linux::apply_process_security(&process)
                     .map_err(|e| Error::Message(e.to_string()))?;
 
-                // C entrypoint: LSM with now=false (next exec) for all paths.
-                crun_linux::apply_process_lsm(&process, false)
-                    .map_err(|e| Error::Message(e.to_string()))?;
+                rwrite(&sync_fd, b"ok")
+                    .map_err(|e| Error::Message(format!("write state `create-sync`: {e}")))?;
+                drop(sync_fd);
+
+                let mut buf = [0_u8; 1];
+                let _ = libcrun_sys::rustix::io::read(&fifo_rd, &mut buf);
+
+                // C after fifo: seccomp when `noNewPrivileges`, then startContainer.
+                if no_new_privs {
+                    let listener = seccomp_listener(seccomp_receiver.as_ref())?;
+                    crun_seccomp::apply_seccomp(seccomp, fail_unknown, listener)
+                        .map_err(|e| Error::Message(e.to_string()))?;
+                    if let Some(fd) = seccomp_receiver.take() {
+                        std::mem::forget(fd);
+                    }
+                }
+
+                {
+                    // C passes status "created" for startContainer (OCI state
+                    // before the process is considered running).
+                    let hook_stdin = crate::hooks::hook_state_json(
+                        &prepared.container.spec,
+                        &prepared.id,
+                        i64::from(self_pid),
+                        &prepared.bundle.to_string_lossy(),
+                        "created",
+                    );
+                    crate::hooks::run_named_hooks_with_output(
+                        prepared.container.spec.hooks.as_ref(),
+                        "startContainer",
+                        false,
+                        None,
+                        &hook_stdin,
+                        hooks_out.as_ref(),
+                        hooks_err.as_ref(),
+                    )?;
+                }
 
                 crun_linux::apply_exec_cpu_affinity_initial(&process)
                     .map_err(|e| Error::Message(e.to_string()))?;
 
-                if let Some(ref notify) = notify_env {
-                    let mut env = process.env.take().unwrap_or_default();
-                    env.retain(|e| !e.starts_with("NOTIFY_SOCKET="));
-                    env.push(format!("NOTIFY_SOCKET={notify}"));
-                    process.env = Some(env);
-                }
-                // C: when socket-activated fds are preserved, set LISTEN_PID=1
-                // unless the OCI env already configured it.
-                if preserve_fds > 0 {
-                    let mut env = process.env.take().unwrap_or_default();
-                    if !env.iter().any(|e| e.starts_with("LISTEN_PID=")) {
-                        env.push("LISTEN_PID=1".into());
-                    }
-                    if !env.iter().any(|e| e.starts_with("LISTEN_FDS=")) {
-                        env.push(format!("LISTEN_FDS={preserve_fds}"));
-                    }
-                    process.env = Some(env);
-                }
-                // Apply rlimits before closing fds so duplicate/invalid errors
-                // still return a clean message (C apply_security_settings order).
-                // Clear the field so exec_process does not re-apply (duplicate).
-                if let Some(rl) = process.rlimits.take() {
-                    crun_linux::set_rlimits(&rl).map_err(|e| Error::Message(e.to_string()))?;
-                }
+                // Rlimits were applied in the parent before clone (C
+                // `libcrun_set_rlimits`); clear so exec_process does not re-apply.
+                let _ = process.rlimits.take();
                 // Mark CLOEXEC then close leftovers just before exec (C order).
                 // Drop Rust ownership first — close_range closes the numbers and
                 // OwnedFd::drop would otherwise abort with an I/O safety panic.
@@ -2052,9 +2172,12 @@ fn create_linux(
                     // best-effort (filter may block close_range /proc walks).
                     let _ = crun_linux::close_preserved_fds(preserve_fds, false);
                     let _ = crun_linux::close_preserved_fds(preserve_fds, true);
-                    exec_process_with_annotations(
+                    exec_process_with_options(
                         &process,
                         prepared.container.spec.annotations.as_ref(),
+                        ExecProcessOptions {
+                            security_already_applied: true,
+                        },
                     )
                     .map_err(|e| Error::Message(e.to_string()))
                 }

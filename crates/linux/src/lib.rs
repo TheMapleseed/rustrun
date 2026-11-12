@@ -53,7 +53,7 @@ pub use devices::{
 };
 pub use exec::{
     ExecError, ExecProcessOptions, close_preserved_fds, exec_process, exec_process_with_annotations,
-    exec_process_with_options,
+    exec_process_with_options, setup_environment,
 };
 pub use groups::{GroupsError, set_container_groups};
 #[cfg(target_os = "linux")]

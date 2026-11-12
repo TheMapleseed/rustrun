@@ -42,6 +42,81 @@ fn env_map(process: &Process) -> HashMap<String, String> {
     map
 }
 
+/// C `setup_environment` (+ LISTEN_PID / NOTIFY_SOCKET): clear the real process
+/// environ, apply OCI `process.env`, default `HOME`, and optional listen/notify
+/// keys. Also updates `process.env` so later `Command::env_clear` + [`env_map`]
+/// match `/proc/self/environ` for a paused create-init and `startContainer`.
+#[cfg(target_os = "linux")]
+pub fn setup_environment(
+    process: &mut Process,
+    container_uid: u32,
+    preserve_fds: u32,
+    notify_socket: Option<&str>,
+) -> Result<(), ExecError> {
+    let mut env = process.env.take().unwrap_or_default();
+    for e in &env {
+        if e.is_empty() || e.starts_with('=') {
+            return Err(ExecError::Message(
+                "environment variable is not specified".into(),
+            ));
+        }
+        if !e.contains('=') {
+            return Err(ExecError::Message(format!("putenv `{e}`")));
+        }
+    }
+
+    let home_missing = !env.iter().any(|e| {
+        e.strip_prefix("HOME=")
+            .is_some_and(|v| !v.is_empty())
+    });
+    if home_missing {
+        env.retain(|e| !e.starts_with("HOME="));
+        let home = crun_utils::home_for_uid(container_uid).unwrap_or_else(|| "/".into());
+        env.push(format!("HOME={home}"));
+    }
+
+    if preserve_fds > 0 {
+        if !env.iter().any(|e| e.starts_with("LISTEN_PID=")) {
+            env.push("LISTEN_PID=1".into());
+        }
+        if !env.iter().any(|e| e.starts_with("LISTEN_FDS=")) {
+            env.push(format!("LISTEN_FDS={preserve_fds}"));
+        }
+    }
+
+    if let Some(path) = notify_socket.filter(|p| !p.is_empty()) {
+        env.retain(|e| !e.starts_with("NOTIFY_SOCKET="));
+        env.push(format!("NOTIFY_SOCKET={path}"));
+    }
+
+    libcrun_sys::clearenv().map_err(|e| ExecError::Message(format!("clearenv: {e}")))?;
+    for e in &env {
+        let (k, v) = e
+            .split_once('=')
+            .ok_or_else(|| ExecError::Message(format!("putenv `{e}`")))?;
+        if k.is_empty() {
+            return Err(ExecError::Message(
+                "environment variable is not specified".into(),
+            ));
+        }
+        libcrun_sys::setenv(k, v)
+            .map_err(|err| ExecError::Message(format!("setenv `{k}`: {err}")))?;
+    }
+
+    process.env = Some(env);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn setup_environment(
+    _process: &mut Process,
+    _container_uid: u32,
+    _preserve_fds: u32,
+    _notify_socket: Option<&str>,
+) -> Result<(), ExecError> {
+    Ok(())
+}
+
 /// Options for [`exec_process_with_options`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExecProcessOptions {
