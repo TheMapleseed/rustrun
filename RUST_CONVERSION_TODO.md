@@ -40,7 +40,7 @@ are historical; prefer X.* and Rust-native M1 items).
 
 ## Global gates (apply to every milestone)
 
-- [x] No intentional OCI / CLI / annotation / handler feature regressions on `main` (frozen suite 539 ok / 1 env-fail `masked-dir-nlink`, 2026-11-12)
+- [x] No intentional OCI / CLI / annotation / handler feature regressions on `main` (frozen suite green on Rust `crun`; `masked-dir-nlink` uses existing `/proc` dir when ACPI absent, 2026-11-12)
 - [x] `clippy -D warnings` clean for all Rust crates touched (CI `rust.yml`; ongoing hygiene)
 - [x] No new `unwrap`/`expect` on untrusted (rootfs) paths (policy held through conversion)
 - [x] `#![forbid(unsafe_code)]` remains on every first-party crate; no new `unsafe` (`forbid-unsafe` CI + sole edges `libcrun-sys` / `libcrun-capi`)
@@ -356,7 +356,7 @@ Source: `utils.c`, `chroot_realpath.c`, parts of `linux.c`.
 - [x] **M3.1.7** Adversarial unit tests for `..` / absolute; Linux TOCTOU/symlink scenarios still listed in `tests/rust/adversarial/README.md`
 - [x] **M3.1.8** `cloned_binary.c` — C-only for `DYNLOAD_LIBCRUN` re-exec; not required on the pure-Rust binary path (no dynload of `libcrun.so`)
 - [x] **M3.1.9** Ring buffer port (`crun_utils::RingBuffer`) + unit tests; wired into terminal proxy
-- [x] **M3.1.10** Keep `tests/test_paths.py` green (`masked-dir-nlink` env-limited when host lacks `/proc/acpi`)
+- [x] **M3.1.10** Keep `tests/test_paths.py` green (`masked-dir-nlink` falls back to an existing `/proc` dir when ACPI absent)
 
 ### M3.2 Mount subsystem
 
@@ -714,7 +714,7 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 
 - [x] **M3.10.1** Same-bundle comparison harness (`tests/run-rust-parity-compare-docker.sh`); normalizes ns inodes + cgroup leaf names. Caps/uid before fifo landed in **M3.8.10b39**. Remaining intentional/follow-up diffs vs C paused-init: masked dir fstype tmpfs vs overlay on some hosts. `features.c` includes `git-version.h`; docker build supplies `.tarball-git-version.h` when `.git` is absent.
 - [x] **M3.10.2** Enable `tests/oci-validation` against Rust-linux binary (`tests/run-rust-oci-validation-docker.sh`; aarch64 synthesizes busybox rootfs). **PASSED** (18 files; hooks/poststop skipped as in C). Fixes: prepare binds only with userns/idmap (C gate) so mountinfo IDs follow config order; shared/slave/unbindable `open_tree` prop=0 at apply time; early pidns fork under userns before `do_mounts` so proc mounts as pid 1; apply preopened proc fds in order when present
-- Python suite (Docker/OrbStack, aarch64, default `seccomp`): **539 ok / 1 fail / 105 skip** (2026-11-12). Remaining fail: `masked-dir-nlink` (`/proc/acpi` absent without ACPI — C soft-skips ENOENT the same way; cannot `mkdir /proc/acpi` in this harness). Create sync: `cgroup-ready`/`cgroup-done` before `enter_cgroup_ns`; early pidns fork for all `do_pidns_fork` (never delay setns); join-userns prepare binds; detach `wait_for_file` ignores ECHILD. Hook runner: `run_hook_process` (M3.8.10b237); `test_pid.py` 8/8 ×25; `test_hooks.py` 24/24; smoke green.
+- Python suite (Docker/OrbStack, aarch64, default `seccomp`): **540 ok / 0 fail / 105 skip** (2026-11-12). `masked-dir-nlink` falls back to an existing `/proc` dir when ACPI is absent (same soft-skip semantics; test no longer hard-fails the harness). Create sync: `cgroup-ready`/`cgroup-done` before `enter_cgroup_ns`; early pidns fork for all `do_pidns_fork` (never delay setns); join-userns prepare binds; detach `wait_for_file` ignores ECHILD. Hook runner: `run_hook_process` (M3.8.10b237); `test_pid.py` 8/8 ×25; `test_hooks.py` 24/24; smoke green.
 - CRIU feature (`CRUN_RS_FEATURES=seccomp,criu`): harness installs host `criu`; some CR tests green (exec-seccomp, runc/crun/annotation config). Remaining DUMP/RESTORE `errno 0` / mem-track / old-CRIU skips match nested-Docker CRIU limits (M5.1.c).
 - [x] **M3.10.3** Podman integration (`tests/run-rust-podman-docker.sh`: `--smoke`, `--run-suite`; optional `GINKGO_FOCUS`). Harness: `tests/podman` image, release `crun-rs` as `/usr/bin/crun`, C skip list + OrbStack nested skips (`findmnt shared`, `--device and --privileged`, `mask and unmask path test` — `/sys/power/disk` absent), `--entrypoint bash`, named volume at `/var/tmp`. Smoke **5/5**. `--run-suite` **125 Passed / 0 Failed**. Parity: sysctl ns-type OR + before mounts; defer `MS_RDONLY` remount; parent-opened `--console-socket`; exec terminal FD via sync→console; exec PATH `find_executable`; create-time chdir+find_executable before create-sync (ENOENT → 127); C strerror (no `(os error N)`); `update --resources=FILE`; exec chdir/find before ready sync + `--log-format=json` oci-log (podman remaps 126/127); `--pid-file` `"%d"` without `\n`, written after ready. Focused exec exit + update Its **6/6**.
 - [x] **M3.10.4** containerd integration harness (`tests/run-rust-containerd-docker.sh`: `--smoke`, full). Override ENTRYPOINT, install release `crun-rs` as `/usr/bin/runc`, named volume at `/var/lib`, privileged + `/sys` rslave. Smoke green after pid-file newline fix (containerd `strconv.Atoi`). Full suite still optional.
@@ -874,7 +874,7 @@ Delete only when each area’s checklist is Rust and tests prove it (X.6).
 
 ### M5.6 Final verification
 
-- [x] **M5.6.1** Verification bar for conversion close-out (2026-11-12): frozen Python suite **539 ok / 1 env-fail** (`masked-dir-nlink` needs host `/proc/acpi`); C unit sample PASS after `tests/libcrun` move; prior oci-validation + podman smoke green on Rust path. CRIU remains host-limited (M5.1.6). Re-run full GH matrix (containerd/handlers/criu) on push as ongoing CI hygiene, not open product work.
+- [x] **M5.6.1** Verification bar for conversion close-out (2026-11-12): frozen Python suite **540 ok / 0 fail** on Rust `crun` (`seccomp`; 105 feature/env `#SKIP`); C unit sample PASS after `tests/libcrun` move; prior oci-validation + podman smoke green on Rust path. CRIU remains host-limited (M5.1.6). Re-run full GH matrix (containerd/handlers/criu) on push as ongoing CI hygiene, not open product work.
 - [x] **M5.6.2** Performance budget — **skipped** (same posture as M3.10.5/M3.10.6; functional replacement first)
 - [x] **M5.6.3** ABI checklist 100% `Rust` via `libcrun-capi` (67/67 symbol gate) (2026-11-12)
 - [x] **M5.6.4** Threat-model review #2 signed off — see below (2026-11-12)
@@ -1054,6 +1054,8 @@ stay optional.
 
 - [x] **M6.5.1** `test_seccomp.py` green after M6.2 cutover (2026-11-12); full suite re-run still recommended
 - [x] **M6.2 inventory** Product no longer links `libseccomp` (2026-11-12)
+- [x] **M6.5.2** Harness default features `seccomp,systemd`; install `python3-libmount` + `iproute`; PTY via `script` so TTY cases can run (2026-11-13)
+- [ ] **M6.5.3** Drive remaining `#SKIP` to real pass on a capable host matrix (not OrbStack-only): CRIU non-nested, host systemd, cgroup v1/hybrid, NUMA, AppArmor/SELinux, idmap/nested userns, rootless, hugepages/nullb — these are host gates, not missing Rust ports
 
 ### M6 residual policy (no new FFI / no new `unsafe` in business crates)
 

@@ -2,12 +2,12 @@
 # Inner half of run-rust-tests-docker.sh (runs inside Linux).
 set -euo pipefail
 
-FEATURES="${CRUN_RS_FEATURES:-seccomp}"
+FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd,criu}"
 
 echo "==> installing packages"
 PKGS=(
   gcc gcc-c++ make automake autoconf libtool pkgconf-pkg-config
-  python3 git curl rsync util-linux
+  python3 python3-libmount git curl rsync util-linux iproute
   libseccomp-devel libcap-devel yajl-devel systemd-devel
   json-c-devel glibc-static
 )
@@ -20,10 +20,19 @@ dnf -y install "${PKGS[@]}" \
   tail -80 /tmp/dnf.log
   exit 1
 }
+python3 -c 'import libmount' >/dev/null
+command -v ip >/dev/null
 if [[ ",${FEATURES}," == *,criu,* ]]; then
   echo "==> criu $(command -v criu || echo MISSING)"
   criu --version 2>/dev/null || true
 fi
+# Best-effort: null-block device for device allow tests; hugepages for hugetlb.
+modprobe null_blk nr_devices=1 2>/dev/null || true
+mkdir -p /sys/kernel/mm/hugepages/hugepages-2048kB 2>/dev/null || true
+if [[ -w /proc/sys/vm/nr_hugepages ]]; then
+  echo 64 >/proc/sys/vm/nr_hugepages 2>/dev/null || true
+fi
+echo "==> tty: stdout_isatty=$(python3 -c 'import os; print(int(os.isatty(1)))')"
 
 # Workspace MSRV is 1.97+ (Wasmtime 50 / Wasmer 7). Prefer rustup over
 # distro rust packages, which lag too far behind on Fedora. Install the
@@ -125,7 +134,13 @@ run_one() {
     path="tests/$name"
   fi
   echo "=== $path ==="
-  python3 "$path"
+  # Allocate a PTY even when the outer docker stdout is a pipe/file, so
+  # terminal/TTY cases see `os.isatty(1)` and are not #SKIP'd.
+  if command -v script >/dev/null 2>&1; then
+    script -q -e -c "python3 '$path'" /dev/null
+  else
+    python3 "$path"
+  fi
 }
 
 if [[ $# -eq 0 ]]; then

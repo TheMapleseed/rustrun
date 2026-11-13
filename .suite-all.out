@@ -1,0 +1,1580 @@
+==> installing packages
+==> installing rustup (stable)
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is aarch64-unknown-linux-gnu
+info: syncing channel updates for stable-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 3 components
+info: default toolchain set to stable-aarch64-unknown-linux-gnu
+
+  stable-aarch64-unknown-linux-gnu installed - rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+
+Rust is installed now. Great!
+
+To get started you may need to restart your current shell.
+This would reload your PATH environment variable to include
+Cargo's bin directory ($HOME/.cargo/bin).
+
+To configure your current shell, you need to source the
+corresponding env file under $HOME/.cargo.
+
+Consider running the right command for your shell (note the leading DOT):
+. "$HOME/.cargo/env" # For sh/ash/dash/pdksh/bash
+cargo:rerun-if-env-changed=CC_aarch64-unknown-linux-gnu
+CC_aarch64-unknown-linux-gnu = None
+cargo:rerun-if-env-changed=CC_aarch64_unknown_linux_gnu
+CC_aarch64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=HOST_CC
+HOST_CC = None
+cargo:rerun-if-env-changed=CC
+CC = None
+cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+cargo:rerun-if-env-changed=CPATH
+cargo:rerun-if-env-changed=C_INCLUDE_PATH
+cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=COMPILER_PATH
+cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+cargo:rerun-if-env-changed=GCC_EXEC_PREFIX
+cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+CRATE_CC_NO_DEFAULTS = None
+cargo:rerun-if-env-changed=CFLAGS
+CFLAGS = None
+cargo:rerun-if-env-changed=HOST_CFLAGS
+HOST_CFLAGS = None
+cargo:rerun-if-env-changed=CFLAGS_aarch64_unknown_linux_gnu
+CFLAGS_aarch64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CFLAGS_aarch64-unknown-linux-gnu
+CFLAGS_aarch64-unknown-linux-gnu = None
+info: syncing channel updates for stable-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 2 components
+==> copying tree to /work (shared FS is unsafe for mount ns)
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+==> building tests/init
+==> building crun (features=seccomp)
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling memchr v2.8.3
+   Compiling serde_core v1.0.229
+   Compiling unicode-ident v1.0.27
+   Compiling libc v0.2.191
+   Compiling zmij v1.0.23
+   Compiling rustix v1.1.6
+   Compiling serde_json v1.0.154
+   Compiling linux-raw-sys v0.12.1
+   Compiling bitflags v2.13.2
+   Compiling serde v1.0.229
+   Compiling itoa v1.0.18
+   Compiling syscalls v0.8.1
+   Compiling aho-corasick v1.1.5
+   Compiling regex-syntax v0.8.11
+   Compiling syn v3.0.9
+   Compiling regex-automata v0.4.18
+   Compiling serde_derive v1.0.229
+   Compiling regex v1.13.1
+   Compiling crun-oci-spec v0.0.0 (/work/crates/oci-spec)
+   Compiling libcrun-sys v0.0.0 (/work/crates/libcrun-sys)
+   Compiling crun-utils v0.0.0 (/work/crates/utils)
+   Compiling crun-status v0.0.0 (/work/crates/status)
+   Compiling crun-seccomp v0.0.0 (/work/crates/seccomp)
+   Compiling crun-criu v0.0.0 (/work/crates/criu)
+   Compiling crun-handlers v0.0.0 (/work/crates/handlers)
+   Compiling crun-linux v0.0.0 (/work/crates/linux)
+   Compiling crun-cgroup v0.0.0 (/work/crates/cgroup)
+warning: constant `SYS_FS_BPF` is never used
+  --> crates/cgroup/src/devices_ebpf.rs:15:11
+   |
+15 | pub const SYS_FS_BPF: &str = "/sys/fs/bpf";
+   |           ^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `has_bpf_fs` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:375:8
+    |
+375 | pub fn has_bpf_fs() -> bool {
+    |        ^^^^^^^^^^
+
+warning: function `verify_ebpf_device_filter_installed` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:381:8
+    |
+381 | pub fn verify_ebpf_device_filter_installed(cgroup_path: &str) -> Result<(), CgroupError> {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `bpfprog_path_from_scope` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:413:8
+    |
+413 | pub fn bpfprog_path_from_scope(scope: &str) -> PathBuf {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `unlink_bpfprog_for_scope` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:422:8
+    |
+422 | pub fn unlink_bpfprog_for_scope(scope: &str) {
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `program_insns_bytes` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:429:4
+    |
+429 | fn program_insns_bytes(insns: &[BpfInsn]) -> Vec<u8> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+warning: function `read_pinned_xlated` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:440:4
+    |
+440 | fn read_pinned_xlated(path: &Path) -> Result<Vec<u8>, CgroupError> {
+    |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `load_and_read_xlated` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:457:4
+    |
+457 | fn load_and_read_xlated(insns: &[BpfInsn], pin: &Path) -> Result<Vec<u8>, CgroupError> {
+    |    ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `systemd_bpf_devices_unchanged` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:484:8
+    |
+484 | pub fn systemd_bpf_devices_unchanged(
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `pin_devices_program_for_systemd` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:510:8
+    |
+510 | pub fn pin_devices_program_for_systemd(
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `device_allow_name` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:550:8
+    |
+550 | pub fn device_allow_name(type_ch: char, major: i32, minor: i32) -> Option<String> {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: function `default_device_allows` is never used
+   --> crates/cgroup/src/devices_ebpf.rs:567:8
+    |
+567 | pub fn default_device_allows() -> Vec<(String, String)> {
+    |        ^^^^^^^^^^^^^^^^^^^^^
+
+   Compiling libcrun v0.0.0 (/work/crates/libcrun)
+warning: `crun-cgroup` (lib) generated 12 warnings
+   Compiling crun v0.0.0 (/work/crates/crun)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.01s
+OCI_RUNTIME=/work/target-linux/debug/crun
+crun version 0.0.0
+commit: unknown
+rundir: /run/crun
+spec: 1.0.0
++SELINUX +APPARMOR +CAP +SECCOMP +JSON_C
+==> mount --make-rshared /
+=== tests/test_annotations.py ===
+/work/tests/init: unknown feature
+1..1
+ok 1 - annotation-pidfd-receiver #SKIP pidfd not supported # 0.000s
+=== tests/test_bpf_devices.py ===
+1..4
+ok 1 - bpf-devices-systemd #SKIP systemd support not compiled in # 0.001s
+ok 2 - bpf-devices-deny-all-allow-null #SKIP systemd support not compiled in # 0.001s
+ok 3 - bpf-devices-wildcard-major #SKIP systemd support not compiled in # 0.001s
+ok 4 - bpf-devices-block-device #SKIP systemd support not compiled in # 0.001s
+=== tests/test_capabilities.py ===
+unknown capability `UNKNOWN`
+crun run: container `test-tmp7zxp7odt` is not running
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-1946/root run test-tmp7zxp7odt
+# Working directory: /work/.testsuite-run-1946/tmp7zxp7odt
+# Container ID: test-tmp7zxp7odt
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-1946/tmp7zxp7odt/config.json
+# Note: temporary directory will be cleaned up
+1..12
+ok 1 - no-caps # 0.257s
+ok 2 - new-privs # 0.072s
+ok 3 - some-caps-bounding # 0.035s
+ok 4 - some-caps-inheritable # 0.038s
+ok 5 - some-caps-ambient # 0.036s
+ok 6 - some-caps-permitted # 0.034s
+ok 7 - some-caps-effective-non-root # 0.039s
+ok 8 - some-caps-bounding-non-root # 0.039s
+ok 9 - some-caps-inheritable-non-root # 0.038s
+ok 10 - some-caps-ambient-non-root # 0.040s
+ok 11 - some-caps-permitted-non-root # 0.043s
+ok 12 - unknown-caps # 0.041s
+=== tests/test_cgroup_resources.py ===
+/init: fopen: No such file or directory
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-1986/root run test-tmpx9ldeaai
+# Working directory: /work/.testsuite-run-1986/tmpx9ldeaai
+# Container ID: test-tmpx9ldeaai
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-1986/tmpx9ldeaai/config.json
+# Note: temporary directory will be cleaned up
+# blkio test skipped: Command '['/work/target-linux/debug/crun', '--cgroup-manager', 'cgroupfs', '--root', '/work/.testsuite-run-1986/root', 'run', 'test-tmpx9ldeaai']' returned non-zero exit status 1.
+1..15
+ok 1 - cgroup-resources-memory-limit # 0.038s
+ok 2 - cgroup-resources-memory-reservation # 0.037s
+ok 3 - cgroup-resources-memory-swap # 0.039s
+ok 4 - cgroup-resources-memory-high # 0.040s
+ok 5 - cgroup-resources-memory-disable-oom #SKIP requires cgroup v1 # 0.002s
+ok 6 - cgroup-resources-cpu-shares # 0.039s
+ok 7 - cgroup-resources-cpu-quota-period # 0.042s
+ok 8 - cgroup-resources-cpu-idle # 0.040s
+ok 9 - cgroup-resources-cpu-burst # 0.041s
+ok 10 - cgroup-resources-cpuset-cpus # 0.041s
+ok 11 - cgroup-resources-cpuset-mems # 0.045s
+ok 12 - cgroup-resources-pids-limit # 0.044s
+ok 13 - cgroup-resources-hugetlb-limits #SKIP huge pages not available # 0.002s
+ok 14 - cgroup-resources-blkio-weight #SKIP blkio controller not available # 0.043s
+ok 15 - cgroup-resources-unified # 0.044s
+=== tests/test_cgroup_setup.py ===
+# cgroup_path_custom: using manager=cgroupfs path=/test-cgroup-custom-2040
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2040/root run test-tmp7lntp4l7
+# Working directory: /work/.testsuite-run-2040/tmp7lntp4l7
+# Container ID: test-tmp7lntp4l7
+# Return code: 1
+# Output: mount `cgroup2` to `/sys/fs/cgroup`: Invalid argument
+crun run: mount `cgroup2` to `/sys/fs/cgroup`: Invalid argument
+
+# Config file saved at: /work/.testsuite-run-2040/tmp7lntp4l7/config.json
+# Note: temporary directory will be cleaned up
+open `/work/.testsuite-run-2040/not-existing-netns`: No such file or directory
+crun run: open `/work/.testsuite-run-2040/not-existing-netns`: No such file or directory
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2040/root run test-tmpz24g64k8
+# Working directory: /work/.testsuite-run-2040/tmpz24g64k8
+# Container ID: test-tmpz24g64k8
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2040/tmpz24g64k8/config.json
+# Note: temporary directory will be cleaned up
+open `/work/.testsuite-run-2040/not-existing-netns`: No such file or directory
+crun run: open `/work/.testsuite-run-2040/not-existing-netns`: No such file or directory
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2040/root run test-tmpdsbmp7g3
+# Working directory: /work/.testsuite-run-2040/tmpdsbmp7g3
+# Container ID: test-tmpdsbmp7g3
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2040/tmpdsbmp7g3/config.json
+# Note: temporary directory will be cleaned up
+1..47
+ok 1 - cgroup-disabled # 0.039s
+ok 2 - cgroup-disabled-detach # 0.038s
+ok 3 - cgroup-creation # 0.036s
+ok 4 - cgroup-cleanup # 0.545s
+ok 5 - cgroup-with-resources # 0.045s
+ok 6 - cgroup-cpuset-initialization # 0.039s
+ok 7 - cgroup-freezer # 0.055s
+ok 8 - cgroup-v2-unified # 0.044s
+ok 9 - cgroup-path-custom # 0.040s
+ok 10 - cgroup-namespace-private # 0.042s
+ok 11 - cgroup-namespace-host # 0.040s
+ok 12 - cgroup-delegation # 0.039s
+ok 13 - cgroup-memory-controllers # 0.047s
+ok 14 - cgroup-pids-controller # 0.050s
+ok 15 - cgroup-cpuset-nested-initialization # 0.039s
+ok 16 - cgroup-cpuset-inherit-parent # 0.040s
+ok 17 - cgroup-memory-initialization # 0.045s
+ok 18 - cgroup-v2-threaded-mode # 0.045s
+ok 19 - cgroup-v2-crun-exec-subdir # 0.053s
+ok 20 - cgroup-multiple-controllers # 0.045s
+ok 21 - cgroup-error-invalid-path # 0.037s
+ok 22 - cgroup-owner-delegation #SKIP requires rootless mode # 0.001s
+ok 23 - cgroup-cpu-quota-period # 0.045s
+ok 24 - cgroup-memory-swap-limit # 0.054s
+ok 25 - cgroup-io-weight # 0.042s
+ok 26 - cgroup-cpu-realtime #SKIP realtime not supported on cgroup v2 # 0.002s
+ok 27 - cgroup-hugetlb # 0.041s
+ok 28 - cgroup-devices-allow # 0.046s
+ok 29 - cgroup-v2-controllers-enable # 0.043s
+ok 30 - cgroup-update-resources # 0.048s
+ok 31 - cgroup-exec-into-running # 0.051s
+ok 32 - cgroup-cpuset-multiple-cpus # 0.040s
+ok 33 - cgroup-enter-subsystem-memory # 0.040s
+ok 34 - cgroup-v1-subsystems #SKIP requires cgroup v1 or hybrid mode # 0.002s
+ok 35 - cgroup-v1-exec-cgroup-subpath #SKIP requires cgroup v1 # 0.001s
+ok 36 - cgroup-deep-nested-path # 0.038s
+ok 37 - cgroup-exec-multiple-times # 0.052s
+ok 38 - cgroup-create-without-resources # 0.039s
+ok 39 - annotation-systemd-subgroup #SKIP requires systemd # 0.001s
+ok 40 - annotation-delegate-cgroup #SKIP requires systemd # 0.001s
+ok 41 - annotation-delegate-cgroup-dotdot #SKIP requires systemd # 0.001s
+ok 42 - annotation-systemd-force-cgroup-v1 #SKIP requires systemd # 0.001s
+ok 43 - cgroup-v2-mount-options # 0.035s
+ok 44 - cgroup-subcgroup-cleanup # 0.567s
+ok 45 - cgroup-deep-subcgroup-cleanup # 0.206s
+ok 46 - cgroup-exec-frozen-subcgroup # 0.056s
+ok 47 - cgroup-cleanup-failed-start # 0.225s
+=== tests/test_checkpoint_restore.py ===
+1..15
+ok 1 - checkpoint-restore #SKIP crun built without CRIU support # 0.001s
+ok 2 - checkpoint-restore-masked-paths #SKIP crun built without CRIU support # 0.001s
+ok 3 - checkpoint-restore-long-stdin-path #SKIP crun built without CRIU support # 0.001s
+ok 4 - checkpoint-restore-exec-seccomp #SKIP crun built without CRIU support # 0.001s
+ok 5 - checkpoint-restore-mount-flags #SKIP crun built without CRIU support # 0.001s
+ok 6 - checkpoint-restore-ext-ns #SKIP crun built without CRIU support # 0.001s
+ok 7 - checkpoint-restore-failed-cgroup-cleanup #SKIP crun built without CRIU support # 0.001s
+ok 8 - checkpoint-restore-named-cgroup-hierarchy #SKIP crun built without CRIU support # 0.001s
+ok 9 - checkpoint-restore-forward-signal #SKIP crun built without CRIU support # 0.001s
+ok 10 - checkpoint-restore-pre-dump #SKIP crun built without CRIU support # 0.000s
+ok 11 - checkpoint-restore-lazy-pages #SKIP crun built without CRIU support # 0.001s
+ok 12 - checkpoint-restore-pre-dump-page-server #SKIP crun built without CRIU support # 0.001s
+ok 13 - checkpoint-restore-with-runc-config #SKIP crun built without CRIU support # 0.001s
+ok 14 - checkpoint-restore-with-crun-config #SKIP crun built without CRIU support # 0.000s
+ok 15 - checkpoint-restore-with-annotation-config #SKIP crun built without CRIU support # 0.000s
+=== tests/test_commands.py ===
+1..26
+ok 1 - pause-unpause # 0.056s
+ok 2 - kill-signal # 0.039s
+ok 3 - kill-signal-number # 0.039s
+ok 4 - kill-sigterm # 0.544s
+ok 5 - kill-zombie-leader # 0.054s
+ok 6 - kill-all # 0.043s
+ok 7 - kill-all-threaded # 0.061s
+ok 8 - kill-all-no-cgroup # 0.042s
+ok 9 - delete-force-no-cgroup # 0.039s
+ok 10 - run-forward-signal # 0.115s
+ok 11 - list-containers # 0.092s
+ok 12 - list-table-format # 0.043s
+ok 13 - list-quiet # 0.041s
+ok 14 - ps-table-format # 0.037s
+ok 15 - ps-json-format # 0.042s
+ok 16 - ps-child-cgroup # 0.059s
+ok 17 - spec-generation # 0.004s
+ok 18 - spec-rootless # 0.002s
+ok 19 - state-command # 0.046s
+ok 20 - state-created # 0.113s
+ok 21 - state-stopped # 0.050s
+ok 22 - features-command # 0.004s
+ok 23 - delete-force # 0.041s
+ok 24 - start-command # 0.234s
+ok 25 - version-command # 0.003s
+ok 26 - help-command # 0.001s
+=== tests/test_create.py ===
+1..3
+ok 1 - create-start # 0.112s
+ok 2 - create-delete-without-start # 0.120s
+ok 3 - create-with-annotations # 0.125s
+=== tests/test_custom_handler.py ===
+1..7
+ok 1 - handler-sandbox-annotation # 0.040s
+ok 2 - handler-nonexistent # 0.035s
+ok 3 - handler-context-option # 0.007s
+ok 4 - handler-conflict # 0.003s
+ok 5 - handler-feature-tags # 0.006s
+ok 6 - handler-empty-annotation # 0.037s
+ok 7 - handler-annotation-types # 0.119s
+=== tests/test_cwd.py ===
+1..5
+ok 1 - cwd # 0.034s
+ok 2 - cwd-relative # 0.038s
+ok 3 - cwd-relative-subdir # 0.042s
+ok 4 - cwd-absolute # 0.037s
+ok 5 - cwd-not-exist # 0.038s
+=== tests/test_delete.py ===
+1..6
+ok 1 - test_simple_delete # 0.039s
+ok 2 - test_multiple_containers_delete # 0.081s
+ok 3 - test_delete_exited_main_thread # 0.033s
+ok 4 - test_delete_exited_init_main_thread # 0.045s
+ok 5 - test_delete_nested_directories # 0.061s
+ok 6 - test_help_delete # 0.001s
+=== tests/test_detach.py ===
+1..1
+ok 1 - test-detach # 0.038s
+=== tests/test_devices.py ===
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2568/root run test-tmpju091dqk
+# Working directory: /work/.testsuite-run-2568/tmpju091dqk
+# Container ID: test-tmpju091dqk
+# Return code: 1
+# Output: existing device `/data/conflict` has incorrect file type 0o100000, expected 0o20000
+crun run: existing device `/data/conflict` has incorrect file type 0o100000, expected 0o20000
+
+# Config file saved at: /work/.testsuite-run-2568/tmpju091dqk/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2568/root run test-tmpaaj29yof
+# Working directory: /work/.testsuite-run-2568/tmpaaj29yof
+# Container ID: test-tmpaaj29yof
+# Return code: 1
+# Output: existing device `/data/conflict` has incorrect major:minor 1:5, expected 1:3
+crun run: existing device `/data/conflict` has incorrect major:minor 1:5, expected 1:3
+
+# Config file saved at: /work/.testsuite-run-2568/tmpaaj29yof/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2568/root run test-tmp5jssso3n
+# Working directory: /work/.testsuite-run-2568/tmp5jssso3n
+# Container ID: test-tmp5jssso3n
+# Return code: 1
+# Output: open `/dev/null`: Too many levels of symbolic links
+crun run: open `/dev/null`: Too many levels of symbolic links
+
+# Config file saved at: /work/.testsuite-run-2568/tmp5jssso3n/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2568/root run test-tmppr2oczxs
+# Working directory: /work/.testsuite-run-2568/tmppr2oczxs
+# Container ID: test-tmppr2oczxs
+# Return code: 1
+# Output: create file `console`: Too many levels of symbolic links
+crun run: create file `console`: Too many levels of symbolic links
+
+# Config file saved at: /work/.testsuite-run-2568/tmppr2oczxs/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2568/root run test-tmpgznw2ebg
+# Working directory: /work/.testsuite-run-2568/tmpgznw2ebg
+# Container ID: test-tmpgznw2ebg
+# Return code: 1
+# Output: /init: could not open /dev/controlledchar: Operation not permitted
+
+# Config file saved at: /work/.testsuite-run-2568/tmpgznw2ebg/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2568/root run test-tmpdrzu0k22
+# Working directory: /work/.testsuite-run-2568/tmpdrzu0k22
+# Container ID: test-tmpdrzu0k22
+# Return code: 1
+# Output: /init: could not open /dev/controlledchar: Operation not permitted
+
+# Config file saved at: /work/.testsuite-run-2568/tmpdrzu0k22/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2568/root run test-tmptwa5ma01
+# Working directory: /work/.testsuite-run-2568/tmptwa5ma01
+# Container ID: test-tmptwa5ma01
+# Return code: 1
+# Output: /init: could not open /dev/fuse: Operation not permitted
+
+# Config file saved at: /work/.testsuite-run-2568/tmptwa5ma01/config.json
+# Note: temporary directory will be cleaned up
+1..19
+ok 1 - mknod-fifo-device # 0.035s
+ok 2 - mknod-char-device # 0.034s
+ok 3 - mknod-existing-device # 0.035s
+ok 4 - mknod-conflicting-device # 0.043s
+ok 5 - dev-null-symlink-not-reopened # 0.026s
+ok 6 - dev-console-symlink-does-not-escape-rootfs # 0.023s
+ok 7 - dev-symlink-does-not-populate-outside-rootfs # 0.024s
+ok 8 - userns-precreated-devices-flags # 0.064s
+ok 9 - allow-device-read-only #SKIP /dev/nullb0 device not available # 0.003s
+ok 10 - deny-device-write # 0.136s
+ok 11 - owner-device # 0.098s
+ok 12 - deny-devices # 0.043s
+ok 13 - allow-device # 0.039s
+ok 14 - allow-access # 0.042s
+ok 15 - mknod-device # 0.039s
+ok 16 - mode-device # 0.100s
+ok 17 - create-or-bind-mount-device # 0.041s
+ok 18 - handle-device-trailing-slash # 0.045s
+ok 19 - net-devices #SKIP ip command not found # 0.002s
+# ip command not found
+=== tests/test_domainname.py ===
+the sysctl `kernel.domainname` conflicts with OCI field `domainname`
+crun run: the sysctl `kernel.domainname` conflicts with OCI field `domainname`
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2637/root run test-tmpabibu61m
+# Working directory: /work/.testsuite-run-2637/tmpabibu61m
+# Container ID: test-tmpabibu61m
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2637/tmpabibu61m/config.json
+# Note: temporary directory will be cleaned up
+1..3
+ok 1 - domainname # 0.074s
+ok 2 - domainname conflict with syctl # 0.023s
+ok 3 - domainname with syctl # 0.042s
+=== tests/test_error_handling.py ===
+executable file `/nonexistent/binary` not found: No such file or directory
+crun run: executable file `/nonexistent/binary` not found: No such file or directory
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run test-tmpzg77w38r
+# Working directory: /work/.testsuite-run-2652/tmpzg77w38r
+# Container ID: test-tmpzg77w38r
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmpzg77w38r/config.json
+# Note: temporary directory will be cleaned up
+crun run: load: `invalid value: integer `-1`, expected u32 at line 1 column 1380`
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run test-tmpl6bfgf5b
+# Working directory: /work/.testsuite-run-2652/tmpl6bfgf5b
+# Container ID: test-tmpl6bfgf5b
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmpl6bfgf5b/config.json
+# Note: temporary directory will be cleaned up
+crun prefork: container `test-tmpt360xc09` already exists
+crun run: container create/run failed
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run --detach test-tmpt360xc09
+# Working directory: /work/.testsuite-run-2652/tmpy4of97zw
+# Container ID: test-tmpt360xc09
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmpy4of97zw/config.json
+# Note: temporary directory will be cleaned up
+executable path not specified
+crun run: executable path not specified
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run test-tmp24xsbq2x
+# Working directory: /work/.testsuite-run-2652/tmp24xsbq2x
+# Container ID: test-tmp24xsbq2x
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmp24xsbq2x/config.json
+# Note: temporary directory will be cleaned up
+crun run: invalid rlimit `INVALID_TYPE`
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run test-tmp6h37ga32
+# Working directory: /work/.testsuite-run-2652/tmp6h37ga32
+# Container ID: test-tmp6h37ga32
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmp6h37ga32/config.json
+# Note: temporary directory will be cleaned up
+crun run: setrlimit `RLIMIT_NOFILE`: Invalid argument
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run test-tmp_g5_9qwo
+# Working directory: /work/.testsuite-run-2652/tmp_g5_9qwo
+# Container ID: test-tmp_g5_9qwo
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmp_g5_9qwo/config.json
+# Note: temporary directory will be cleaned up
+crun run: write to `/proc/self/oom_score_adj`: Invalid argument
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run test-tmpox6_4qbl
+# Working directory: /work/.testsuite-run-2652/tmpox6_4qbl
+# Container ID: test-tmpox6_4qbl
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmpox6_4qbl/config.json
+# Note: temporary directory will be cleaned up
+/init: fopen: No such file or directory
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2652/root run test-tmpcow9qvce
+# Working directory: /work/.testsuite-run-2652/tmpcow9qvce
+# Container ID: test-tmpcow9qvce
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2652/tmpcow9qvce/config.json
+# Note: temporary directory will be cleaned up
+1..27
+ok 1 - error-invalid-config-json # 0.001s
+ok 2 - error-missing-rootfs # 0.001s
+ok 3 - error-nonexistent-binary # 0.034s
+ok 4 - error-invalid-uid-mapping # 0.003s
+ok 5 - error-container-already-exists # 0.038s
+ok 6 - error-state-nonexistent # 0.002s
+ok 7 - error-delete-nonexistent # 0.001s
+ok 8 - error-kill-nonexistent # 0.001s
+ok 9 - error-exec-stopped # 0.035s
+ok 10 - error-invalid-signal # 0.037s
+ok 11 - error-empty-args # 0.035s
+ok 12 - error-readonly-rootfs # 0.038s
+ok 13 - error-working-dir-not-exists # 0.041s
+ok 14 - error-log-format-json # 0.004s
+ok 15 - error-log-format-text # 0.002s
+ok 16 - error-log-format-invalid # 0.001s
+ok 17 - error-log-to-syslog # 0.037s
+ok 18 - error-debug-output # 0.038s
+ok 19 - error-log-invalid-path # 0.001s
+ok 20 - error-invalid-rlimit # 0.004s
+ok 21 - error-rlimit-soft-exceeds-hard # 0.003s
+ok 22 - error-oom-score-out-of-range # 0.003s
+ok 23 - error-masked-paths-coverage # 0.040s
+ok 24 - error-readonly-paths-coverage # 0.045s
+ok 25 - error-device-permissions # 0.042s
+ok 26 - error-userns-without-mappings # 0.058s
+ok 27 - error-keyring-creation # 0.042s
+=== tests/test_exec.py ===
+executable file `/not.here` not found: No such file or directory
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2720/root exec test-tmphi1x_nod /not.here
+# Return code: 255
+executable file `/not.here` not found: No such file or directory
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2720/root exec -d test-tmpjhhyukv8 /not.here
+# Return code: 255
+unknown capability `UNKNOWN`
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2720/root exec --cap CAP_UNKNOWN test-tmp3yz9vcgw /init cat /proc/self/status
+# Return code: 255
+cannot detect HOME environment variable, setting default
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2720/root exec --cwd /invalid/nonexistent/path test-tmpq324cfv9 /init echo test
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2720/root exec test-tmpwqbmicwm /init exit 42
+# Return code: 42
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2720/root exec test-tmpwqbmicwm /not.here
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2720/root exec no-such-container /init true
+# Return code: 255
+1..24
+ok 1 - exec # 0.046s
+ok 2 - exec-not-exists # 0.044s
+ok 3 - exec-detach-not-exists # 0.040s
+ok 4 - exec-detach-additional-gids # 0.047s
+ok 5 - exec-root-netns-with-userns # 0.043s
+ok 6 - exec-add-capability # 0.048s
+ok 7 - exec-add-environment_variable # 0.062s
+ok 8 - exec-set-user-with-uid-gid # 0.048s
+ok 9 - exec_add_no_new_privileges # 0.041s
+ok 10 - exec_write_pid_file # 0.041s
+ok 11 - exec_populate_home_env_from_process_uid # 0.039s
+ok 12 - exec-test-uid-tty #SKIP # 0.001s
+ok 13 - exec-cpu-affinity # 0.050s
+ok 14 - exec-getpgrp # 0.038s
+ok 15 - exec-session-keyring # 0.047s
+ok 16 - exec-help # 0.001s
+ok 17 - exec-error-propagation # 0.043s
+ok 18 - exec-cwd # 0.043s
+ok 19 - exec-process-json # 0.040s
+ok 20 - exec-detach # 0.041s
+ok 21 - exec-multiple # 0.046s
+ok 22 - exec-exit-code # 0.056s
+ok 23 - exec-dev-null-reopened # 0.042s
+ok 24 - exec-oom-score-adj # 0.050s
+=== tests/test_hooks.py ===
+crun run: error running prestart hook #0: `/bin/false` (exit code: 1)
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2990/root run test-tmph0d0hzrt
+# Working directory: /work/.testsuite-run-2990/tmph0d0hzrt
+# Container ID: test-tmph0d0hzrt
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2990/tmph0d0hzrt/config.json
+# Note: temporary directory will be cleaned up
+crun run: error running poststart hook #0: `/bin/false` (exit code: 1)
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2990/root run test-tmpszvpvcxt
+# Working directory: /work/.testsuite-run-2990/tmpszvpvcxt
+# Container ID: test-tmpszvpvcxt
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2990/tmpszvpvcxt/config.json
+# Note: temporary directory will be cleaned up
+# createRuntime hook received correct bundle path: '/work/.testsuite-run-2990/tmpo8vkoel9/.'
+crun run: timeout expired for `/bin/sleep`
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2990/root run test-tmpx4f8htu2
+# Working directory: /work/.testsuite-run-2990/tmpx4f8htu2
+# Container ID: test-tmpx4f8htu2
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2990/tmpx4f8htu2/config.json
+# Note: temporary directory will be cleaned up
+# hook stdout/stderr redirection successful
+crun start: error running poststart hook #0: `/bin/false` (exit code: 1)
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2990/root start test-tmp29qde07f
+# Return code: 1
+crun state: container `test-tmp29qde07f` does not exist
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-2990/root state test-tmp29qde07f
+# Return code: 1
+crun run: error running createRuntime hook #0: `/bin/false` (exit code: 1)
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-2990/root run test-tmpn4daai8z
+# Working directory: /work/.testsuite-run-2990/tmpn4daai8z
+# Container ID: test-tmpn4daai8z
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-2990/tmpn4daai8z/config.json
+# Note: temporary directory will be cleaned up
+crun create: timeout expired for `/bin/sleep`
+1..24
+ok 1 - test-fail-prestart # 0.038s
+ok 2 - test-success-prestart # 0.038s
+ok 3 - test-fail-poststart # 0.039s
+ok 4 - test-success-poststart # 0.039s
+ok 5 - test-hook-env-inherit # 0.045s
+ok 6 - test-hook-env-no-inherit # 0.042s
+ok 7 - test-poststart-hook # 0.049s
+ok 8 - test-poststop-hook # 0.546s
+ok 9 - test-createRuntime-hook # 0.050s
+ok 10 - test-createRuntime-hook-bundle-path # 0.046s
+ok 11 - test-hooks-bundle-path-not-cwd # 0.055s
+ok 12 - test-in-container-hooks-state # 0.080s
+ok 13 - test-createContainer-hook # 0.040s
+ok 14 - test-createContainer-hook-after-mounts # 0.041s
+ok 15 - test-startContainer-hook # 0.045s
+ok 16 - test-hook-with-timeout # 1.052s
+ok 17 - test-hook-receives-state # 0.043s
+ok 18 - test-multiple-hooks # 0.045s
+ok 19 - test-annotation-hook-stdout-stderr # 0.042s
+ok 20 - test-poststop-hook-failure-warning # 0.047s
+ok 21 - test-multiple-poststop-hooks-failure # 0.039s
+ok 22 - test-poststart-fail-deletes-container # 0.048s
+ok 23 - test-poststop-hook-on-createruntime-failure # 0.041s
+ok 24 - test-poststop-hook-on-createruntime-timeout # 1.053s
+=== tests/test_hostname.py ===
+1..1
+ok 1 - hostname # 0.038s
+=== tests/test_io_priority.py ===
+1..5
+ok 1 - io-priority-best-effort # 0.037s
+ok 2 - io-priority-realtime # 0.036s
+ok 3 - io-priority-idle # 0.038s
+ok 4 - io-priority-best-effort-high # 0.039s
+ok 5 - io-priority-best-effort-low # 0.039s
+=== tests/test_limits.py ===
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3131/root run test-tmplagth09n
+# Working directory: /work/.testsuite-run-3131/tmplagth09n
+# Container ID: test-tmplagth09n
+# Return code: 1
+# Output: /init: fork: Resource temporarily unavailable
+
+# Config file saved at: /work/.testsuite-run-3131/tmplagth09n/config.json
+# Note: temporary directory will be cleaned up
+1..3
+ok 1 - limit-pid-minus-1 # 0.038s
+ok 2 - limit-pid-0 # 0.038s
+ok 3 - limit-pid-n # 0.041s
+=== tests/test_linux_features.py ===
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3151/root run test-tmpybbr04lu
+# Working directory: /work/.testsuite-run-3151/tmpybbr04lu
+# Container ID: test-tmpybbr04lu
+# Return code: 1
+# Output: /init: unknown command 'touch' specified
+
+# Config file saved at: /work/.testsuite-run-3151/tmpybbr04lu/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3151/root run test-tmpuikjtzaw
+# Working directory: /work/.testsuite-run-3151/tmpuikjtzaw
+# Container ID: test-tmpuikjtzaw
+# Return code: 1
+# Output: /init: fopen: No such file or directory
+
+# Config file saved at: /work/.testsuite-run-3151/tmpuikjtzaw/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3151/root run test-tmprmlhre8h
+# Working directory: /work/.testsuite-run-3151/tmprmlhre8h
+# Container ID: test-tmprmlhre8h
+# Return code: 1
+# Output: /init: unknown command 'touch' specified
+
+# Config file saved at: /work/.testsuite-run-3151/tmprmlhre8h/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3151/root run test-tmpv3twfqwv
+# Working directory: /work/.testsuite-run-3151/tmpv3twfqwv
+# Container ID: test-tmpv3twfqwv
+# Return code: 1
+# Output: personality to `LINUX32`
+crun run: personality to `LINUX32`
+
+# Config file saved at: /work/.testsuite-run-3151/tmpv3twfqwv/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3151/root run test-tmpc7cjvrsi
+# Working directory: /work/.testsuite-run-3151/tmpc7cjvrsi
+# Container ID: test-tmpc7cjvrsi
+# Return code: 1
+# Output: the sysctl `kernel.hostname` conflicts with OCI field `hostname`
+crun run: the sysctl `kernel.hostname` conflicts with OCI field `hostname`
+
+# Config file saved at: /work/.testsuite-run-3151/tmpc7cjvrsi/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3151/root run test-tmpl2ew_u7a
+# Working directory: /work/.testsuite-run-3151/tmpl2ew_u7a
+# Container ID: test-tmpl2ew_u7a
+# Return code: 1
+# Output: the sysctl `kernel.hostname` conflicts with OCI field `hostname`
+crun run: the sysctl `kernel.hostname` conflicts with OCI field `hostname`
+
+# Config file saved at: /work/.testsuite-run-3151/tmpl2ew_u7a/config.json
+# Note: temporary directory will be cleaned up
+1..58
+ok 1 - sysctl # 0.041s
+ok 2 - rootfs-propagation-private # 0.036s
+ok 3 - rootfs-propagation-slave # 0.038s
+ok 4 - rootfs-readonly # 0.036s
+ok 5 - process-capabilities # 0.036s
+ok 6 - process-no-new-privileges # 0.039s
+ok 7 - process-oom-score-adj # 0.043s
+ok 8 - process-apparmor-profile #SKIP AppArmor not available # 0.001s
+ok 9 - process-apparmor-profile-not-loaded #SKIP AppArmor not available # 0.000s
+ok 10 - process-apparmor-profile-userns #SKIP AppArmor not available # 0.000s
+ok 11 - process-selinux-label #SKIP SELinux not available # 0.000s
+ok 12 - process-umask # 0.042s
+ok 13 - mount-label # 0.046s
+ok 14 - personality # 0.045s
+ok 15 - masked-paths # 0.042s
+ok 16 - readonly-paths # 0.041s
+ok 17 - process-rlimits # 0.039s
+ok 18 - process-rlimits-multiple # 0.041s
+ok 19 - dev-null-reopen # 0.043s
+ok 20 - mount-proc # 0.044s
+ok 21 - mount-tmpfs # 0.039s
+ok 22 - pivot-root # 0.045s
+ok 23 - user-namespace-mapping # 0.069s
+ok 24 - safe-chdir # 0.043s
+ok 25 - personality-linux32 #SKIP personality not supported # 0.028s
+ok 26 - mount-bind # 0.043s
+ok 27 - keyring-creation # 0.040s
+ok 28 - set-hostname # 0.041s
+ok 29 - set-hostname-long # 0.042s
+ok 30 - sysctl-kernel-hostname #SKIP sysctl not available # 0.022s
+ok 31 - sysctl-kernel-domainname # 0.037s
+ok 32 - sysctl-multiple #SKIP sysctl not available # 0.025s
+ok 33 - set-id-init-root # 0.054s
+ok 34 - set-id-init-nonroot # 0.056s
+ok 35 - set-id-additional-gids # 0.058s
+ok 36 - masked-paths-multiple # 0.041s
+ok 37 - readonly-paths-multiple # 0.048s
+ok 38 - masked-readonly-combined # 0.043s
+ok 39 - remount-rootfs-readonly # 0.047s
+ok 40 - remount-with-options # 0.043s
+ok 41 - open-mount-target-tmpfs # 0.051s
+ok 42 - open-mount-target-bind # 0.041s
+ok 43 - idmapped-mount # 0.062s
+ok 44 - idmapped-mount-recursive # 0.062s
+ok 45 - idmapped-mount-mappings # 0.063s
+ok 46 - domainname # 0.045s
+ok 47 - hostname-and-domainname # 0.042s
+ok 48 - sysfs-userns-no-netns-no-cgroup # 0.051s
+ok 49 - sysfs-userns-no-netns-with-cgroup # 0.055s
+ok 50 - masked-path-directory # 0.042s
+ok 51 - readonly-path-existing # 0.049s
+ok 52 - keyring-explicit # 0.050s
+ok 53 - mount-remount-readonly # 0.043s
+ok 54 - mount-propagation-shared # 0.042s
+ok 55 - mount-propagation-unbindable # 0.046s
+ok 56 - bind-mount-recursive # 0.044s
+ok 57 - devpts-mount # 0.044s
+ok 58 - mqueue-mount # 0.043s
+=== tests/test_mempolicy.py ===
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+# numa missing
+1..17
+ok 1 - mempolicy-no-conf #SKIP NUMA hardware not available # 0.000s
+ok 2 - mempolicy-bad-mode #SKIP NUMA hardware not available # 0.000s
+ok 3 - mempolicy-bad-flag #SKIP NUMA hardware not available # 0.000s
+ok 4 - mempolicy-numa-balancing-flag #SKIP NUMA hardware not available # 0.000s
+ok 5 - mempolicy-static-relative-nodes-flags #SKIP NUMA hardware not available # 0.000s
+ok 6 - mempolicy-no-nodes #SKIP NUMA hardware not available # 0.000s
+ok 7 - mempolicy-bad-nodes-string #SKIP NUMA hardware not available # 0.000s
+ok 8 - mempolicy-bad-nodes-number #SKIP NUMA hardware not available # 0.000s
+ok 9 - mempolicy-default-mode #SKIP NUMA hardware not available # 0.000s
+ok 10 - mempolicy-local-mode #SKIP NUMA hardware not available # 0.000s
+ok 11 - mempolicy-bind-mode #SKIP NUMA hardware not available # 0.000s
+ok 12 - mempolicy-bind-mode-balancing #SKIP NUMA hardware not available # 0.000s
+ok 13 - mempolicy-bind-mode-balancing-relative #SKIP NUMA hardware not available # 0.000s
+ok 14 - mempolicy-preferred-mode-static #SKIP NUMA hardware not available # 0.000s
+ok 15 - mempolicy-preferred-many-mode-all-nodes #SKIP NUMA hardware not available # 0.000s
+ok 16 - mempolicy-interleave-mode #SKIP NUMA hardware not available # 0.000s
+ok 17 - mempolicy-weighted-interleave-mode #SKIP NUMA hardware not available # 0.000s
+=== tests/test_mounts.py ===
+cannot detect HOME environment variable, setting default
+executable file `/init` not found: No such file or directory
+crun run: executable file `/init` not found: No such file or directory
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3317/root run test-tmp3843pq69
+# Working directory: /work/.testsuite-run-3317/tmp3843pq69
+# Container ID: test-tmp3843pq69
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-3317/tmp3843pq69/config.json
+# Note: temporary directory will be cleaned up
+/work/tests/init: mount_setattr `/work/.testsuite-run-3317/test-idmapped-mounts`: Invalid argument
+# start
+override of the mount destination `/proc/self` is not allowed
+crun run: override of the mount destination `/proc/self` is not allowed
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3317/root run test-tmpntkj5j0e
+# Working directory: /work/.testsuite-run-3317/tmpntkj5j0e
+# Container ID: test-tmpntkj5j0e
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-3317/tmpntkj5j0e/config.json
+# Note: temporary directory will be cleaned up
+# error Command '['/work/target-linux/debug/crun', '--cgroup-manager', 'cgroupfs', '--root', '/work/.testsuite-run-3317/root', 'run', 'test-tmpntkj5j0e']' returned non-zero exit status 1.
+# got output /work/.testsuite-run-3317/a-file with configuration userns=True, src-nofollow=True
+# got output inside-the-file with configuration userns=True, src-nofollow=False
+# got output /work/.testsuite-run-3317/a-file with configuration userns=False, src-nofollow=True
+# got output inside-the-file with configuration userns=False, src-nofollow=False
+# got output content-of-file with configuration userns=True, src-nofollow=True
+# got output content-of-file with configuration userns=True, src-nofollow=False
+# got output content-of-file with configuration userns=False, src-nofollow=True
+# got output content-of-file with configuration userns=False, src-nofollow=False
+/init: fopen: No such file or directory
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-3317/root exec test-tmplds6fg2m /init cat /foo/bar/test
+# Return code: 1
+/init: fopen: No such file or directory
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-3317/root exec test-tmplds6fg2m /init cat /foo/bar/test
+# Return code: 1
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-3317/root mounts remove test-tmpa0vkjlfi /work/.testsuite-run-3317/mounts-no-symlinks.json
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-3317/root mounts add test-tmpa0vkjlfi /work/.testsuite-run-3317/mounts-no-symlinks.json
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-3317/root mounts remove test-tmpa0vkjlfi /work/.testsuite-run-3317/mounts-no-symlinks.json
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-3317/root mounts add test-tmpa0vkjlfi /work/.testsuite-run-3317/mounts-no-symlinks.json
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-3317/root mounts add test-tmprg14hwzd /work/.testsuite-run-3317/mounts.json
+# Return code: 255
+/work/tests/init: mount_setattr `/work/.testsuite-run-3317/test-mount-leak`: Invalid argument
+# bind mount at /mnt has no shared peer group
+# mountinfo line: 131 194 0:53 /usr /mnt rw,relatime - overlay overlay rw,lowerdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/3142/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/1040/fs,upperdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/3143/fs,workdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/3143/work
+1..57
+ok 1 - mount-ro #SKIP requires the libmount python module # 0.000s
+ok 2 - mount-rro #SKIP requires the libmount python module # 0.000s
+ok 3 - mount-rw #SKIP requires the libmount python module # 0.000s
+ok 4 - mount-relatime #SKIP requires the libmount python module # 0.000s
+ok 5 - mount-strictatime #SKIP requires the libmount python module # 0.000s
+ok 6 - mount-exec #SKIP requires the libmount python module # 0.000s
+ok 7 - mount-noexec #SKIP requires the libmount python module # 0.000s
+ok 8 - mount-suid #SKIP requires the libmount python module # 0.000s
+ok 9 - mount-nosuid #SKIP requires the libmount python module # 0.000s
+ok 10 - mount-sync #SKIP requires the libmount python module # 0.000s
+ok 11 - mount-dirsync #SKIP requires the libmount python module # 0.000s
+ok 12 - mount-symlink # 0.036s
+ok 13 - mount-fifo # 0.111s
+ok 14 - mount-unix-socket # 0.104s
+ok 15 - mount-symlink-not-existing # 0.040s
+ok 16 - mount-dev #SKIP requires the libmount python module # 0.001s
+ok 17 - mount-bind-to-rootfs # 0.043s
+ok 18 - mount-bind-source-in-rootfs # 0.036s
+ok 19 - mount-tmpfs-to-rootfs # 0.039s
+ok 20 - mount-nodev #SKIP requires the libmount python module # 0.001s
+ok 21 - mount-path-with-multiple-slashes # 0.041s
+ok 22 - mount-userns-bind-mount # 0.055s
+ok 23 - mount-idmapped-mounts #SKIP idmapped mounts not supported # 0.002s
+ok 24 - mount-idmapped-mounts-without-userns # 0.088s
+ok 25 - mount-bind-flags # 0.467s
+ok 26 - mount-idmapped-mounts-symlink # 0.061s
+ok 27 - mount-linux-readonly-should-inherit-flags # 0.045s
+ok 28 - proc-linux-readonly-should-inherit-flags # 0.042s
+ok 29 - mount-ro-cgroup # 0.825s
+ok 30 - mount-cgroup-without-netns # 0.106s
+ok 31 - mount-copy-symlink # 0.055s
+ok 32 - mount-bind-mount-symlink-nofollow-procfs # 0.028s
+ok 33 - mount-bind-mount-symlink-nofollow # 0.197s
+ok 34 - mount-bind-mount-file-nofollow # 0.214s
+ok 35 - mount-tmpfs-permissions # 0.048s
+ok 36 - mount-proc-mode # 0.044s
+ok 37 - mount-tmpfs-explicit-mode # 0.044s
+ok 38 - mount-tmpfs-symlink-mode # 0.048s
+ok 39 - mount-add-remove-mounts # 0.079s
+ok 40 - mount-remove-mounts-no-symlinks # 0.056s
+ok 41 - mount-add-mounts-container-namespaces # 0.114s
+ok 42 - mount-add-mounts-nested-userns-mountns #SKIP cannot create a nested user namespace # 0.092s
+ok 43 - mount-add-mounts-nested-userns #SKIP cannot create a nested user namespace # 0.106s
+ok 44 - mount-help # 0.002s
+ok 45 - annotation-mount-context-type #SKIP SELinux not available # 0.000s
+ok 46 - mount-propagation-private # 0.039s
+ok 47 - mount-no-leak-to-host #SKIP idmapped mounts not supported # 0.001s
+ok 48 - mount-propagation-slave # 0.055s
+ok 49 - mount-propagation-slave-recursive # 0.051s
+ok 50 - mount-propagation-shared #SKIP known issue https://github.com/containers/crun/issues/2392 # 0.046s
+ok 51 - mount-tmpfs-size #SKIP requires the libmount python module # 0.002s
+ok 52 - mount-tmpfs-size-userns #SKIP requires the libmount python module # 0.000s
+ok 53 - mount-overlay-fs # 0.045s
+ok 54 - mount-no-proc # 0.049s
+ok 55 - mount-no-proc-sysfs-cgroup # 0.041s
+ok 56 - mount-rbind-with-bind-option # 0.044s
+ok 57 - mount-bind-host-root # 0.042s
+=== tests/test_namespaces.py ===
+open `/proc/99999999/ns/net`: No such file or directory
+crun run: open `/proc/99999999/ns/net`: No such file or directory
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3719/root run test-tmpok7dqu8b
+# Working directory: /work/.testsuite-run-3719/tmpok7dqu8b
+# Container ID: test-tmpok7dqu8b
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-3719/tmpok7dqu8b/config.json
+# Note: temporary directory will be cleaned up
+hostname requires the UTS namespace
+crun run: hostname requires the UTS namespace
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-3719/root run test-tmpd9ql15l4
+# Working directory: /work/.testsuite-run-3719/tmpd9ql15l4
+# Container ID: test-tmpd9ql15l4
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-3719/tmpd9ql15l4/config.json
+# Note: temporary directory will be cleaned up
+1..16
+ok 1 - pid-namespace # 0.037s
+ok 2 - network-namespace # 0.041s
+ok 3 - mount-namespace # 0.037s
+ok 4 - no-mount-namespace # 0.037s
+ok 5 - uts-namespace-hostname # 0.040s
+ok 6 - ipc-namespace # 0.043s
+ok 7 - cgroup-namespace # 0.044s
+ok 8 - user-namespace-mappings # 0.105s
+ok 9 - user-namespace-root # 0.055s
+ok 10 - time-namespace # 0.048s
+ok 11 - setgroups-deny #SKIP setgroups is not denied for root # 0.002s
+ok 12 - multiple-uid-mappings # 0.063s
+ok 13 - namespace-path-sharing # 0.116s
+ok 14 - hostname-without-uts # 0.028s
+ok 15 - domainname-with-uts # 0.042s
+ok 16 - join-namespaces-mount-without-type # 0.104s
+=== tests/test_net_device.py ===
+# Found interfaces: ['.', '..', 'lo']
+1..2
+ok 1 - net-device-loopback # 0.039s
+ok 2 - net-device-namespace-isolation # 0.042s
+=== tests/test_null_config_values.py ===
+# checking a null in each of 87 strings
+1..1
+ok 1 - null-config-values # 2.476s
+=== tests/test_oci_features.py ===
+1..1
+ok 1 - crun-features # 0.005s
+=== tests/test_paths.py ===
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4097/root run test-tmppgj36o93
+# Working directory: /work/.testsuite-run-4097/tmppgj36o93
+# Container ID: test-tmppgj36o93
+# Return code: 1
+# Output: /init: open `/var/file`: Read-only file system
+
+# Config file saved at: /work/.testsuite-run-4097/tmppgj36o93/config.json
+# Note: temporary directory will be cleaned up
+1..4
+ok 1 - readonly-paths # 0.041s
+ok 2 - masked-paths # 0.042s
+ok 3 - masked-paths-no-run-crun # 0.040s
+ok 4 - masked-dir-nlink # 0.036s
+=== tests/test_pid.py ===
+1..8
+ok 1 - pid # 0.034s
+ok 2 - pid-user # 0.038s
+ok 3 - pid-host-namespace # 0.031s
+ok 4 - pid-ppid-is-zero # 0.037s
+ok 5 - pid-join-namespace # 0.155s
+ok 6 - pid-join-namespace-userns # 0.182s
+ok 7 - pid-join-namespace-hooks # 0.133s
+ok 8 - pid-join-namespace-hooks-pid # 0.094s
+=== tests/test_pid_file.py ===
+1..1
+ok 1 - test_pid_file # 0.041s
+=== tests/test_preserve_fds.py ===
+1..2
+ok 1 - preserve-fds-0 # 0.037s
+ok 2 - preserve-fds-some # 0.047s
+=== tests/test_resources.py ===
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4203/root run --detach test-tmpdrpf8_pp
+# Working directory: /work/.testsuite-run-4203/tmpdrpf8_pp
+# Container ID: test-tmpdrpf8_pp
+# Return code: 1
+# Output: crun prefork: controller `foo` is not available under /sys/fs/cgroup/test-tmpdrpf8_pp/cgroup.controllers
+crun run: container create/run failed
+
+# Config file saved at: /work/.testsuite-run-4203/tmpdrpf8_pp/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4203/root run --detach test-tmpxn2xone6
+# Working directory: /work/.testsuite-run-4203/tmpxn2xone6
+# Container ID: test-tmpxn2xone6
+# Return code: 1
+# Output: crun prefork: the specified key has not the form CONTROLLER.VALUE `NOT-A-VALID-KEY`
+crun run: container create/run failed
+
+# Config file saved at: /work/.testsuite-run-4203/tmpxn2xone6/config.json
+# Note: temporary directory will be cleaned up
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4203/root exec --cgroup=../outside test-tmpd3h6ujtm /init true
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4203/root exec --cgroup=./../outside test-tmpd3h6ujtm /init true
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4203/root exec --cgroup=./foo/../foo test-tmpd3h6ujtm /init true
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4203/root exec --cgroup=foo/.. test-tmpd3h6ujtm /init true
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4203/root exec --cgroup=foo/../../outside test-tmpd3h6ujtm /init true
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4203/root exec --cgroup=foo/bar/.. test-tmpd3h6ujtm /init true
+# Return code: 255
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4203/root exec --cgroup=foo/bar/../../../outside test-tmpd3h6ujtm /init true
+# Return code: 255
+1..13
+ok 1 - resources-v2-swap-disabled # 0.037s
+ok 2 - resources-pid-limit # 0.039s
+ok 3 - resources-pid-limit-userns # 0.045s
+ok 4 - resources-unified # 0.040s
+ok 5 - resources-unified-invalid-controller # 0.022s
+ok 6 - resources-unified-invalid-key # 0.025s
+ok 7 - resources-unified-exec-cgroup # 2.074s
+ok 8 - resources-unified-exec-cgroup-with-initial-cpu-affinity # 2.076s
+ok 9 - resources-unified-exec-cgroup-reject-dotdot # 2.108s
+ok 10 - resources-fail-with-enoent # 0.028s
+ok 11 - resources-cpu-weight # 0.042s
+ok 12 - resources-cpu-weight-systemd #SKIP systemd support not compiled in # 0.002s
+ok 13 - resources-cpu-quota-minus-one #SKIP requires cgroup v1 and root privileges # 0.001s
+=== tests/test_rlimits.py ===
+1..2
+ok 1 - rlimits # 0.040s
+ok 2 - rlimits-duplicate # 0.004s
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4298/root run test-tmps0apsuic
+# Working directory: /work/.testsuite-run-4298/tmps0apsuic
+# Container ID: test-tmps0apsuic
+# Return code: 1
+# Output: crun run: duplicate rlimit `RLIMIT_NOFILE`
+
+# Config file saved at: /work/.testsuite-run-4298/tmps0apsuic/config.json
+# Note: temporary directory will be cleaned up
+=== tests/test_scheduler.py ===
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4303/root run test-tmpcrzh__yh
+# Working directory: /work/.testsuite-run-4303/tmpcrzh__yh
+# Container ID: test-tmpcrzh__yh
+# Return code: 1
+# Output: crun run: sched_setattr: `SCHED_DEADLINE` requires `runtime`
+
+# Config file saved at: /work/.testsuite-run-4303/tmpcrzh__yh/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4303/root run test-tmpfwmg7apw
+# Working directory: /work/.testsuite-run-4303/tmpfwmg7apw
+# Container ID: test-tmpfwmg7apw
+# Return code: 1
+# Output: crun run: sched_setattr: `SCHED_DEADLINE` requires `deadline`
+
+# Config file saved at: /work/.testsuite-run-4303/tmpfwmg7apw/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4303/root run test-tmpz4ffwvl3
+# Working directory: /work/.testsuite-run-4303/tmpz4ffwvl3
+# Container ID: test-tmpz4ffwvl3
+# Return code: 1
+# Output: crun run: sched_setattr: `SCHED_DEADLINE` runtime must be greater than 0
+
+# Config file saved at: /work/.testsuite-run-4303/tmpz4ffwvl3/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4303/root run test-tmpzuhi_swe
+# Working directory: /work/.testsuite-run-4303/tmpzuhi_swe
+# Container ID: test-tmpzuhi_swe
+# Return code: 1
+# Output: crun run: sched_setattr: `SCHED_DEADLINE` runtime (30000000) must be <= deadline (20000000)
+
+# Config file saved at: /work/.testsuite-run-4303/tmpzuhi_swe/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4303/root run test-tmpptg_v22c
+# Working directory: /work/.testsuite-run-4303/tmpptg_v22c
+# Container ID: test-tmpptg_v22c
+# Return code: 1
+# Output: crun run: sched_setattr: `SCHED_DEADLINE` deadline (30000000) must be <= period (20000000)
+
+# Config file saved at: /work/.testsuite-run-4303/tmpptg_v22c/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4303/root run test-tmpcwqn5olx
+# Working directory: /work/.testsuite-run-4303/tmpcwqn5olx
+# Container ID: test-tmpcwqn5olx
+# Return code: 1
+# Output: crun run: sched_setattr: `SCHED_DEADLINE` runtime (1023) must be between 1024 and 9223372036854775807
+
+# Config file saved at: /work/.testsuite-run-4303/tmpcwqn5olx/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4303/root run test-tmp91k59ygl
+# Working directory: /work/.testsuite-run-4303/tmp91k59ygl
+# Container ID: test-tmp91k59ygl
+# Return code: 1
+# Output: crun run: sched_setattr: `SCHED_DEADLINE` runtime (9223372036854775808) must be between 1024 and 9223372036854775807
+
+# Config file saved at: /work/.testsuite-run-4303/tmp91k59ygl/config.json
+# Note: temporary directory will be cleaned up
+1..16
+ok 1 - scheduler-fifo # 0.037s
+ok 2 - scheduler-rr # 0.035s
+ok 3 - scheduler-batch # 0.037s
+ok 4 - scheduler-idle # 0.036s
+ok 5 - scheduler-other # 0.038s
+ok 6 - scheduler-nice-value # 0.038s
+ok 7 - scheduler-deadline # 0.039s
+ok 8 - scheduler-deadline-no-period # 0.036s
+ok 9 - scheduler-flags # 0.042s
+ok 10 - scheduler-deadline-missing-runtime # 0.025s
+ok 11 - scheduler-deadline-missing-deadline # 0.023s
+ok 12 - scheduler-deadline-zero-runtime # 0.025s
+ok 13 - scheduler-deadline-invalid-order # 0.026s
+ok 14 - scheduler-deadline-invalid-deadline-period # 0.025s
+ok 15 - scheduler-deadline-too-small-runtime # 0.022s
+ok 16 - scheduler-deadline-too-big-runtime # 0.024s
+=== tests/test_seccomp.py ===
+
+thread 'main' (1) panicked at /src/.cargo-docker/registry/src/index.crates.io-1949cf8c6b5b557f/rustix-1.1.6/src/backend/linux_raw/conv.rs:958:31:
+called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpusk5dhen
+# Working directory: /work/.testsuite-run-4352/tmpusk5dhen
+# Container ID: test-tmpusk5dhen
+# Return code: 133
+# Config file saved at: /work/.testsuite-run-4352/tmpusk5dhen/config.json
+# Note: temporary directory will be cleaned up
+crun: unknown seccomp syscall `arch_prctl` ignored
+crun: unknown seccomp syscall `newfstatat` ignored
+crun: unknown seccomp syscall `access` ignored
+crun: unknown seccomp syscall `readlink` ignored
+crun: unknown seccomp syscall `arch_prctl` ignored
+crun: unknown seccomp syscall `newfstatat` ignored
+crun: unknown seccomp syscall `access` ignored
+crun: unknown seccomp syscall `readlink` ignored
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpqltz4cgp
+# Working directory: /work/.testsuite-run-4352/tmpqltz4cgp
+# Container ID: test-tmpqltz4cgp
+# Return code: 159
+# Config file saved at: /work/.testsuite-run-4352/tmpqltz4cgp/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmp99518ke9
+# Working directory: /work/.testsuite-run-4352/tmp99518ke9
+# Container ID: test-tmp99518ke9
+# Return code: 1
+# Output: /init: socket: Operation not permitted
+
+# Config file saved at: /work/.testsuite-run-4352/tmp99518ke9/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmp4itcb7k6
+# Working directory: /work/.testsuite-run-4352/tmp4itcb7k6
+# Container ID: test-tmp4itcb7k6
+# Return code: 1
+# Output: /init: socket: Operation not permitted
+
+# Config file saved at: /work/.testsuite-run-4352/tmp4itcb7k6/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpuri41e7c
+# Working directory: /work/.testsuite-run-4352/tmpuri41e7c
+# Container ID: test-tmpuri41e7c
+# Return code: 1
+# Output: /init: socket: Operation not permitted
+
+# Config file saved at: /work/.testsuite-run-4352/tmpuri41e7c/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpaqx2uqbn
+# Working directory: /work/.testsuite-run-4352/tmpaqx2uqbn
+# Container ID: test-tmpaqx2uqbn
+# Return code: 1
+# Output: /init: socket: Permission denied
+
+# Config file saved at: /work/.testsuite-run-4352/tmpaqx2uqbn/config.json
+# Note: temporary directory will be cleaned up
+crun: unknown seccomp syscall `arch_prctl` ignored
+crun: unknown seccomp syscall `newfstatat` ignored
+crun: unknown seccomp syscall `access` ignored
+crun: unknown seccomp syscall `readlink` ignored
+crun: unknown seccomp syscall `dup2` ignored
+crun: unknown seccomp syscall `arch_prctl` ignored
+crun: unknown seccomp syscall `newfstatat` ignored
+crun: unknown seccomp syscall `access` ignored
+crun: unknown seccomp syscall `readlink` ignored
+crun: unknown seccomp syscall `dup2` ignored
+sched_setaffinity: Operation not permitted
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpj9col8lk
+# Working directory: /work/.testsuite-run-4352/tmpj9col8lk
+# Container ID: test-tmpj9col8lk
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4352/tmpj9col8lk/config.json
+# Note: temporary directory will be cleaned up
+# seccomp with unknown syscall succeeded as expected (no annotation)
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpbjmeybha
+# Working directory: /work/.testsuite-run-4352/tmpbjmeybha
+# Container ID: test-tmpbjmeybha
+# Return code: 1
+# Output: crun run: invalid seccomp syscall `this_syscall_does_not_exist_12345`
+
+# Config file saved at: /work/.testsuite-run-4352/tmpbjmeybha/config.json
+# Note: temporary directory will be cleaned up
+# seccomp with unknown syscall and annotation failed as expected
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmp0um0sn6y
+# Working directory: /work/.testsuite-run-4352/tmp0um0sn6y
+# Container ID: test-tmp0um0sn6y
+# Return code: 1
+# Output: crun run: seccomp get action `SCMP_ACT_NOT_AN_ACTION`
+
+# Config file saved at: /work/.testsuite-run-4352/tmp0um0sn6y/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmp0a49itdz
+# Working directory: /work/.testsuite-run-4352/tmp0a49itdz
+# Container ID: test-tmp0a49itdz
+# Return code: 1
+# Output: crun run: seccomp get action `SCMP_ACT_NOT_AN_ACTION`
+
+# Config file saved at: /work/.testsuite-run-4352/tmp0a49itdz/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpllyjnc5q
+# Working directory: /work/.testsuite-run-4352/tmpllyjnc5q
+# Container ID: test-tmpllyjnc5q
+# Return code: 1
+# Output: crun run: seccomp get action `ALLOW`
+
+# Config file saved at: /work/.testsuite-run-4352/tmpllyjnc5q/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpt0qklh2p
+# Working directory: /work/.testsuite-run-4352/tmpt0qklh2p
+# Container ID: test-tmpt0qklh2p
+# Return code: 1
+# Output: crun run: seccomp get operator `SCMP_CMP_NOT_AN_OP`
+
+# Config file saved at: /work/.testsuite-run-4352/tmpt0qklh2p/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpb5atkuli
+# Working directory: /work/.testsuite-run-4352/tmpb5atkuli
+# Container ID: test-tmpb5atkuli
+# Return code: 1
+# Output: crun run: seccomp get operator `EQ`
+
+# Config file saved at: /work/.testsuite-run-4352/tmpb5atkuli/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpnbaaayxv
+# Working directory: /work/.testsuite-run-4352/tmpnbaaayxv
+# Container ID: test-tmpnbaaayxv
+# Return code: 1
+# Output: crun run: invalid seccomp index `9`
+
+# Config file saved at: /work/.testsuite-run-4352/tmpnbaaayxv/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpazk8jct7
+# Working directory: /work/.testsuite-run-4352/tmpazk8jct7
+# Container ID: test-tmpazk8jct7
+# Return code: 1
+# Output: crun run: invalid seccomp index `9`
+
+# Config file saved at: /work/.testsuite-run-4352/tmpazk8jct7/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4352/root run test-tmpeqp7p1ra
+# Working directory: /work/.testsuite-run-4352/tmpeqp7p1ra
+# Container ID: test-tmpeqp7p1ra
+# Return code: 1
+# Output: crun run: unknown seccomp option `SECCOMP_FILTER_FLAG_NOT_A_FLAG`
+
+# Config file saved at: /work/.testsuite-run-4352/tmpeqp7p1ra/config.json
+# Note: temporary directory will be cleaned up
+open `seccomp.bpf`: No such file or directory
+# crun command failed: /work/target-linux/debug/crun --root /work/.testsuite-run-4352/root exec test-tmpdo4pukia /init true
+# Return code: 255
+1..24
+ok 1 - seccomp-listener # 0.040s
+ok 2 - seccomp-block-syscall # 0.040s
+ok 3 - seccomp-allow-default # 0.040s
+ok 4 - seccomp-architectures # 0.044s
+ok 5 - seccomp-log-action # 0.040s
+ok 6 - seccomp-kill-action # 0.044s
+ok 7 - seccomp-syscall-args # 0.043s
+ok 8 - seccomp-more-than-six-syscall-args # 0.041s
+ok 9 - seccomp-args-mixed-indices # 0.040s
+ok 10 - seccomp-cache-errno-ret # 0.084s
+ok 11 - seccomp-multiple-syscalls # 0.043s
+ok 12 - seccomp-errno-default # 0.048s
+ok 13 - seccomp-comparison-ops # 0.039s
+ok 14 - seccomp-flags # 0.043s
+ok 15 - annotation-seccomp-fail-unknown-syscall # 0.046s
+ok 16 - seccomp-invalid-default-action # 0.006s
+ok 17 - seccomp-invalid-action # 0.005s
+ok 18 - seccomp-action-missing-prefix # 0.004s
+ok 19 - seccomp-invalid-operator # 0.004s
+ok 20 - seccomp-operator-missing-prefix # 0.003s
+ok 21 - seccomp-invalid-arg-index # 0.003s
+ok 22 - seccomp-invalid-arg-index-unknown-syscall # 0.003s
+ok 23 - seccomp-invalid-flag # 0.003s
+ok 24 - seccomp-exec-missing-bpf # 0.043s
+=== tests/test_start.py ===
+setting LISTEN_PID=1 since no previous configuration was found
+setting LISTEN_PID=1 since no previous configuration was found
+the sysctl `fs.mqueue.queues_max` requires a new IPC namespace
+crun run: the sysctl `fs.mqueue.queues_max` requires a new IPC namespace
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run test-tmpm91uifs3
+# Working directory: /work/.testsuite-run-4424/tmpm91uifs3
+# Container ID: test-tmpm91uifs3
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4424/tmpm91uifs3/config.json
+# Note: temporary directory will be cleaned up
+the sysctl `kernel.msgmax` requires a new IPC namespace
+crun run: the sysctl `kernel.msgmax` requires a new IPC namespace
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run test-tmpzp7r2anl
+# Working directory: /work/.testsuite-run-4424/tmpzp7r2anl
+# Container ID: test-tmpzp7r2anl
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4424/tmpzp7r2anl/config.json
+# Note: temporary directory will be cleaned up
+the sysctl `net.ipv4.ping_group_range` requires a new network namespace
+crun run: the sysctl `net.ipv4.ping_group_range` requires a new network namespace
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run test-tmp9poexo78
+# Working directory: /work/.testsuite-run-4424/tmp9poexo78
+# Container ID: test-tmp9poexo78
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4424/tmp9poexo78/config.json
+# Note: temporary directory will be cleaned up
+the sysctl `kernel.hostname` conflicts with OCI field `hostname`
+crun run: the sysctl `kernel.hostname` conflicts with OCI field `hostname`
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run test-tmp0as042dp
+# Working directory: /work/.testsuite-run-4424/tmp0as042dp
+# Container ID: test-tmp0as042dp
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4424/tmp0as042dp/config.json
+# Note: temporary directory will be cleaned up
+the sysctl `kernel.foo` is not namespaced
+crun run: the sysctl `kernel.foo` is not namespaced
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run test-tmpmof5q0bn
+# Working directory: /work/.testsuite-run-4424/tmpmof5q0bn
+# Container ID: test-tmpmof5q0bn
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4424/tmpmof5q0bn/config.json
+# Note: temporary directory will be cleaned up
+crun run: container `test-tmp2aanqcn_` already exists
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run --keep test-tmp2aanqcn_
+# Working directory: /work/.testsuite-run-4424/tmpet733a_1
+# Container ID: test-tmp2aanqcn_
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4424/tmpet733a_1/config.json
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run this/is/invalid
+# Working directory: /work/.testsuite-run-4424/tmpkon66oms
+# Container ID: this/is/invalid
+# Return code: 1
+# Output: crun run: invalid character `/` in the container ID `this/is/invalid`
+
+# Config file saved at: /work/.testsuite-run-4424/tmpkon66oms/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run .
+# Working directory: /work/.testsuite-run-4424/tmp7g_n7a52
+# Container ID: .
+# Return code: 1
+# Output: crun run: invalid container ID `.`
+
+# Config file saved at: /work/.testsuite-run-4424/tmp7g_n7a52/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run ..
+# Working directory: /work/.testsuite-run-4424/tmphri7ag_p
+# Container ID: ..
+# Return code: 1
+# Output: crun run: invalid container ID `..`
+
+# Config file saved at: /work/.testsuite-run-4424/tmphri7ag_p/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run .foo
+# Working directory: /work/.testsuite-run-4424/tmp3_4opd8b
+# Container ID: .foo
+# Return code: 1
+# Output: crun run: invalid container ID `.foo`
+
+# Config file saved at: /work/.testsuite-run-4424/tmp3_4opd8b/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run foo bar
+# Working directory: /work/.testsuite-run-4424/tmp8czzrgyv
+# Container ID: foo bar
+# Return code: 1
+# Output: crun run: invalid character ` ` in the container ID `foo bar`
+
+# Config file saved at: /work/.testsuite-run-4424/tmp8czzrgyv/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4424/root run foo/bar
+# Working directory: /work/.testsuite-run-4424/tmpj67aygs1
+# Container ID: foo/bar
+# Return code: 1
+# Output: crun run: invalid character `/` in the container ID `foo/bar`
+
+# Config file saved at: /work/.testsuite-run-4424/tmpj67aygs1/config.json
+# Note: temporary directory will be cleaned up
+cannot detect HOME environment variable, setting default
+1..24
+ok 1 - start # 0.117s
+ok 2 - start-override-config # 0.114s
+ok 3 - run-twice # 0.087s
+ok 4 - sd-notify #SKIP systemd support not compiled in # 0.005s
+ok 5 - sd-notify-file #SKIP systemd support not compiled in # 0.002s
+ok 6 - sd-notify-env #SKIP systemd support not compiled in # 0.001s
+ok 7 - sd-notify-proxy #SKIP systemd support not compiled in # 0.001s
+ok 8 - listen_pid_env # 0.041s
+ok 9 - listen-fds # 0.042s
+ok 10 - listen-fds-other-pid # 0.080s
+ok 11 - empty-home # 0.043s
+ok 12 - delete-in-created-state # 0.041s
+ok 13 - run-rootless-netns-with-userns #SKIP requires rootless mode # 0.002s
+ok 14 - not-allowed-ipc-sysctl # 0.096s
+ok 15 - not-allowed-net-sysctl # 0.081s
+ok 16 - uts-sysctl # 0.031s
+ok 17 - unknown-sysctl # 0.029s
+ok 18 - ioprio # 0.044s
+ok 19 - run-keep # 0.091s
+ok 20 - invalid-id # 0.006s
+ok 21 - invalid-id-chars # 0.013s
+ok 22 - home-unknown-id # 0.042s
+ok 23 - help # 0.002s
+ok 24 - systemd-cgroups-path-def-slice #SKIP systemd support not compiled in # 0.001s
+=== tests/test_sysctl.py ===
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4518/root run test-tmpm1uzeqob
+# Working directory: /work/.testsuite-run-4518/tmpm1uzeqob
+# Container ID: test-tmpm1uzeqob
+# Return code: 1
+# Output: the sysctl `net/../kernel/sysrq` contains an invalid path
+crun run: the sysctl `net/../kernel/sysrq` contains an invalid path
+
+# Config file saved at: /work/.testsuite-run-4518/tmpm1uzeqob/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4518/root run test-tmpj4dalbxq
+# Working directory: /work/.testsuite-run-4518/tmpj4dalbxq
+# Container ID: test-tmpj4dalbxq
+# Return code: 1
+# Output: the sysctl `net/..//kernel/sysrq` contains an invalid path
+crun run: the sysctl `net/..//kernel/sysrq` contains an invalid path
+
+# Config file saved at: /work/.testsuite-run-4518/tmpj4dalbxq/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4518/root run test-tmp3m32flb1
+# Working directory: /work/.testsuite-run-4518/tmp3m32flb1
+# Container ID: test-tmp3m32flb1
+# Return code: 1
+# Output: the sysctl `/net/ipv4/ip_forward` contains an invalid path
+crun run: the sysctl `/net/ipv4/ip_forward` contains an invalid path
+
+# Config file saved at: /work/.testsuite-run-4518/tmp3m32flb1/config.json
+# Note: temporary directory will be cleaned up
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4518/root run test-tmp6h69em79
+# Working directory: /work/.testsuite-run-4518/tmp6h69em79
+# Container ID: test-tmp6h69em79
+# Return code: 1
+# Output: the sysctl `.net.ipv4.ip_forward` contains an invalid path
+crun run: the sysctl `.net.ipv4.ip_forward` contains an invalid path
+
+# Config file saved at: /work/.testsuite-run-4518/tmp6h69em79/config.json
+# Note: temporary directory will be cleaned up
+1..2
+ok 1 - sysctl # 0.038s
+ok 2 - sysctl-invalid-path # 0.091s
+=== tests/test_terminal.py ===
+1..13
+ok 1 - terminal-allocation #SKIP requires TTY # 0.000s
+ok 2 - terminal-size #SKIP requires TTY # 0.000s
+ok 3 - terminal-large-size #SKIP requires TTY # 0.000s
+ok 4 - terminal-small-size #SKIP requires TTY # 0.000s
+ok 5 - terminal-default-size #SKIP requires TTY # 0.000s
+ok 6 - terminal-zero-size #SKIP requires TTY # 0.000s
+ok 7 - console-socket #SKIP requires TTY # 0.000s
+ok 8 - no-terminal # 0.038s
+ok 9 - terminal-detach #SKIP requires TTY # 0.001s
+ok 10 - terminal-exec #SKIP requires TTY # 0.000s
+ok 11 - terminal-exec-no-tty #SKIP requires TTY # 0.000s
+ok 12 - terminal-env-term #SKIP requires TTY # 0.000s
+ok 13 - terminal-readonly-rootfs-no-dev-tmpfs #SKIP requires TTY # 0.000s
+=== tests/test_time.py ===
+1..1
+ok 1 - time-namespace # 0.035s
+=== tests/test_tty.py ===
+1..4
+ok 1 - test-stdin-tty #SKIP requires TTY # 0.000s
+ok 2 - test-stdout-tty #SKIP requires TTY # 0.000s
+ok 3 - test-stderr-tty #SKIP requires TTY # 0.000s
+ok 4 - test-detach-tty #SKIP requires TTY # 0.000s
+=== tests/test_uid_gid.py ===
+invalid user `4294967295:4294967295`
+crun run: container `test-tmplz93gbm4` is not running
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4543/root run test-tmplz93gbm4
+# Working directory: /work/.testsuite-run-4543/tmplz93gbm4
+# Container ID: test-tmplz93gbm4
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4543/tmplz93gbm4/config.json
+# Note: temporary directory will be cleaned up
+invalid user `4294967295:1000`
+crun run: container `test-tmp_ntopx9c` is not running
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4543/root run test-tmp_ntopx9c
+# Working directory: /work/.testsuite-run-4543/tmp_ntopx9c
+# Container ID: test-tmp_ntopx9c
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4543/tmp_ntopx9c/config.json
+# Note: temporary directory will be cleaned up
+invalid user `1000:4294967295`
+crun run: container `test-tmp8yf48go9` is not running
+# Command failed: /work/target-linux/debug/crun --cgroup-manager cgroupfs --root /work/.testsuite-run-4543/root run test-tmp8yf48go9
+# Working directory: /work/.testsuite-run-4543/tmp8yf48go9
+# Container ID: test-tmp8yf48go9
+# Return code: 1
+# Config file saved at: /work/.testsuite-run-4543/tmp8yf48go9/config.json
+# Note: temporary directory will be cleaned up
+cannot detect HOME environment variable, setting default
+# Container ran successfully, output: 0:0
+# dev-null-no-chown test passed: /dev/null fd owned by 0:0 (not container user 1:1)
+cannot detect HOME environment variable, setting default
+# regular-files-chowned test passed: regular fd owned by 1:1 (container user)
+1..11
+ok 1 - uid # 0.034s
+ok 2 - gid # 0.034s
+ok 3 - invalid-uid-gid # 0.103s
+ok 4 - userns-full-mapping # 0.105s
+ok 5 - no-groups # 0.044s
+ok 6 - keep-groups # 0.042s
+ok 7 - additional-gids # 0.040s
+ok 8 - additional-gids-setgroups-deny #SKIP setgroups is not denied # 0.001s
+ok 9 - umask # 0.040s
+ok 10 - dev-null-no-chown # 0.040s
+ok 11 - regular-files-chowned # 0.042s
+=== tests/test_update.py ===
+1..15
+ok 1 - update-memory-limit # 0.049s
+ok 2 - update-cpu-shares # 0.036s
+ok 3 - update-cpu-quota # 0.039s
+ok 4 - update-pids-limit # 0.037s
+ok 5 - update-blkio-weight # 0.037s
+ok 6 - update-from-file # 0.039s
+ok 7 - update-memory-swap # 0.037s
+ok 8 - update-cpu-period # 0.036s
+ok 9 - update-memory-reservation # 0.038s
+ok 10 - update-cpuset-cpus # 0.056s
+ok 11 - update-cpuset-mems # 0.046s
+ok 12 - update-multiple-resources # 0.049s
+ok 13 - update-unified-resources # 0.059s
+ok 14 - update-without-cgroup-memory # 0.037s
+ok 15 - update-without-cgroup-device-no-access # 0.040s

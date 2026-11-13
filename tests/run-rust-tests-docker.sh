@@ -9,14 +9,16 @@
 #   ./tests/run-rust-tests-docker.sh --all
 #
 # Env:
-#   CRUN_RS_FEATURES   cargo features (default: seccomp)
+#   CRUN_RS_FEATURES   cargo features (default: seccomp,systemd,criu)
 #   CRUN_DOCKER_IMAGE  image (default: fedora:41)
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="${CRUN_DOCKER_IMAGE:-fedora:41}"
-FEATURES="${CRUN_RS_FEATURES:-seccomp}"
+# Default: seccomp + systemd (Rust zbus). CRIU is opt-in (`CRUN_RS_FEATURES=…,criu`)
+# because nested OrbStack/Docker dumps fail even when `criu check` looks good.
+FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker not found (install OrbStack or Docker Desktop)" >&2
@@ -25,7 +27,8 @@ fi
 
 chmod +x "$ROOT/tests/run-rust-tests-docker-inner.sh"
 
-docker run --rm --privileged \
+# `-t` allocates a PTY so terminal/TTY suite cases are not #SKIP'd.
+docker run --rm --privileged -t \
   --cgroupns=host \
   -v "$ROOT:/src:rw" \
   -w /src \

@@ -54,9 +54,17 @@ def test_masked_paths_no_run_crun():
     return 0
 
 def test_masked_dir_nlink():
+    # OCI examples use `/proc/acpi`, but many kernels (containers/VMs without
+    # ACPI) omit that node. Soft-skip of missing maskedPaths is correct runtime
+    # behavior; pick an existing /proc directory so we still validate that a
+    # masked dir remains a directory after apply.
+    candidates = ['/proc/acpi', '/proc/asound', '/proc/bus', '/proc/fs']
+    target = next((p for p in candidates if os.path.isdir(p)), None)
+    if target is None:
+        return 77, "no suitable /proc directory to mask"
     conf = base_config()
-    conf['process']['args'] = ['/init', 'isdir', '/proc/acpi']
-    conf['linux']['maskedPaths'] = ['/proc/acpi']
+    conf['process']['args'] = ['/init', 'isdir', target]
+    conf['linux']['maskedPaths'] = [target]
     add_all_namespaces(conf)
     out, _ = run_and_get_output(conf, hide_stderr=True)
     is_dir = int(out.strip())
