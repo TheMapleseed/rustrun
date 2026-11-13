@@ -1,5 +1,5 @@
 [package]
-name = "crun"
+name = "rustrun"
 version = "0.0.0"
 edition.workspace = true
 # CLI historically ships under GPL alongside the project; keep aligned with
@@ -8,8 +8,14 @@ license = "GPL-2.0-or-later"
 repository.workspace = true
 rust-version.workspace = true
 publish = false
-description = "crun OCI runtime CLI (pure Rust product binary)"
+description = "rustrun — pure Rust OCI runtime (and future one-binary container stack)"
 
+# Primary product name.
+[[bin]]
+name = "rustrun"
+path = "src/main.rs"
+
+# OCI / Podman drop-in alias (same binary entrypoint).
 [[bin]]
 name = "crun"
 path = "src/main.rs"

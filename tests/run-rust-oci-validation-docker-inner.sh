@@ -62,16 +62,19 @@ fi
 echo "==> arch=$(uname -m) goarch probe"
 uname -m
 
-echo "==> building crun (features=$FEATURES)"
-BUILD_ARGS=(-p crun)
+echo "==> building rustrun (features=$FEATURES)"
+BUILD_ARGS=(-p rustrun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 cargo build "${BUILD_ARGS[@]}"
 
-BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
+BIN="${CARGO_TARGET_DIR:-target}/debug/rustrun"
 if [[ ! -x "$BIN" ]]; then
-  echo "error: missing $BIN" >&2
+  BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
+fi
+if [[ ! -x "$BIN" ]]; then
+  echo "error: missing rustrun/crun under ${CARGO_TARGET_DIR:-target}/debug" >&2
   exit 1
 fi
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"

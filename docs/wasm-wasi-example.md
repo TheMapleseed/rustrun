@@ -60,11 +60,11 @@ The Rust product binary (`crun`) enables Wasm handlers via Cargo features
 
 ```console
 # Wasmtime WASI (default Wasm handler name/alias)
-cargo build -p crun --release --features seccomp,wasm
+cargo build -p rustrun --release --features seccomp,wasm
 
 # Wasmer WASIX
-cargo build -p crun --release --features seccomp,wasmer
+cargo build -p rustrun --release --features seccomp,wasmer
 
 # Selection / feature-tag scaffolds (fail closed at run until native bindings land)
-cargo build -p crun --release --features seccomp,wasmedge,wamr
+cargo build -p rustrun --release --features seccomp,wasmedge,wamr
 ```

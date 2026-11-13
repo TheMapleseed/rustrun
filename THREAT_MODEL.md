@@ -7,7 +7,7 @@ authoritative.
 ## What crun is
 
 crun is a low-level OCI container runtime. The product binary is implemented in
-Rust (`crates/crun`, edition 2024). The public C library ABI (`libcrun.h`) is
+Rust (`crates/rustrun`, edition 2024). The public C library ABI (`libcrun.h`) is
 implemented by `crates/libcrun-capi`. Historical C under `tests/libcrun/`
 is frozen test/fuzzer support only (see `RUST_CONVERSION.md` **M5.4**).
 Given an OCI runtime configuration (`config.json`) and a root file
@@ -140,7 +140,7 @@ the bindings and `tests/`.
 
 ## How to exercise it
 
-- Product binary: `cargo build -p crun --features seccomp` then
+- Product binary: `cargo build -p rustrun --features seccomp` then
   `./target/debug/crun` (Linux). On macOS hosts use
   `./tests/run-rust-tests-docker.sh` / `--smoke` / `--all`.
 - Optional Automake still builds helpers (`tests/init`) and the legacy C tree:

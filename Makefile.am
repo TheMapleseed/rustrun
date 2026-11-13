@@ -73,7 +73,7 @@ libcrun_SOURCES = tests/libcrun/utils.c \
 		tests/libcrun/terminal.c
 
 # Legacy C libcrun sources (unit tests / optional --enable-crun). The product
-# OCI runtime binary is pure Rust (`crates/crun` → $(bindir)/crun).
+# OCI runtime binary is pure Rust (`crates/rustrun` → $(bindir)/crun).
 libcrun_SOURCES += tests/libcrun/error.c \
 		tests/libcrun/context.c \
 		tests/libcrun/spec.c \
@@ -397,25 +397,26 @@ if ENABLE_KRUN
 man1_MANS += krun.1
 endif
 
-# Product binary: pure Rust `crates/crun`. Override features with
-# CRUN_CARGO_FEATURES (default matches typical distro OCI runtime).
+# Product binary: pure Rust `crates/rustrun` (also emits `crun` alias).
+# Override features with CRUN_CARGO_FEATURES (default matches typical distro OCI runtime).
 CARGO ?= cargo
 CRUN_CARGO_FEATURES ?= seccomp,systemd,criu
 CARGO_TARGET_DIR ?= $(abs_top_builddir)/target
 # Shared by Python/Lua bindings (LIBADD above) and rust-libcrun.
 CRUN_RUST_LIBCRUN = $(CARGO_TARGET_DIR)/release/libcrun.a
 
-.PHONY: rust-crun rust-libcrun
+.PHONY: rust-crun rust-libcrun rust-rustrun
 # Frozen Python suite resolves `./crun` via get_crun_path() when
 # OCI_RUNTIME is unset — keep a builddir symlink to the Rust binary.
-rust-crun:
+rust-rustrun rust-crun:
 	@command -v $(CARGO) >/dev/null 2>&1 || { \
-	  echo "error: $(CARGO) not found; install Rust to build the product crun" >&2; \
+	  echo "error: $(CARGO) not found; install Rust to build rustrun" >&2; \
 	  exit 1; \
 	}
-	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(CARGO) build --release -p crun \
+	CARGO_TARGET_DIR="$(CARGO_TARGET_DIR)" $(CARGO) build --release -p rustrun \
 		--manifest-path "$(abs_top_srcdir)/Cargo.toml" \
 		--features "$(CRUN_CARGO_FEATURES)"
+	$(LN_S) -f "$(CARGO_TARGET_DIR)/release/rustrun$(EXEEXT)" "$(abs_top_builddir)/rustrun$(EXEEXT)"
 	$(LN_S) -f "$(CARGO_TARGET_DIR)/release/crun$(EXEEXT)" "$(abs_top_builddir)/crun$(EXEEXT)"
 
 rust-libcrun:
@@ -431,10 +432,12 @@ $(CARGO_TARGET_DIR)/release/libcrun.a: rust-libcrun
 
 all-local: rust-crun
 
-CLEANFILES += crun$(EXEEXT)
+CLEANFILES += crun$(EXEEXT) rustrun$(EXEEXT)
 
-install-exec-local: rust-crun
+install-exec-local: rust-rustrun
 	$(MKDIR_P) "$(DESTDIR)$(bindir)"
+	$(INSTALL_PROGRAM) "$(CARGO_TARGET_DIR)/release/rustrun$(EXEEXT)" \
+		"$(DESTDIR)$(bindir)/rustrun$(EXEEXT)"
 	$(INSTALL_PROGRAM) "$(CARGO_TARGET_DIR)/release/crun$(EXEEXT)" \
 		"$(DESTDIR)$(bindir)/crun$(EXEEXT)"
 if ENABLE_LIBCRUN
@@ -449,13 +452,14 @@ endif
 
 install-exec-hook:
 if ENABLE_KRUN
-	$(LN_S) -f crun$(EXEEXT) $(DESTDIR)$(bindir)/krun$(EXEEXT)
+	$(LN_S) -f rustrun$(EXEEXT) $(DESTDIR)$(bindir)/krun$(EXEEXT)
 endif
 if ENABLE_WASM
-	$(LN_S) -f crun$(EXEEXT) $(DESTDIR)$(bindir)/crun-wasm$(EXEEXT)
+	$(LN_S) -f rustrun$(EXEEXT) $(DESTDIR)$(bindir)/crun-wasm$(EXEEXT)
 endif
 
 uninstall-hook:
+	rm -f $(DESTDIR)$(bindir)/rustrun$(EXEEXT)
 	rm -f $(DESTDIR)$(bindir)/crun$(EXEEXT)
 if ENABLE_LIBCRUN
 	rm -f $(DESTDIR)$(libdir)/libcrun.a $(DESTDIR)$(libdir)/libcrun.so

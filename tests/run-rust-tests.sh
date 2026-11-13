@@ -15,19 +15,25 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 FEATURES="${CRUN_RS_FEATURES:-}"
-BUILD_ARGS=(-p crun)
+BUILD_ARGS=(-p rustrun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 
 cargo build "${BUILD_ARGS[@]}"
 
-BIN="$ROOT/target/debug/crun"
+BIN="$ROOT/target/debug/rustrun"
+if [[ ! -x "$BIN" ]]; then
+  BIN="$ROOT/target/debug/crun"
+fi
+if [[ ! -x "$BIN" ]]; then
+  BIN="$ROOT/target/release/rustrun"
+fi
 if [[ ! -x "$BIN" ]]; then
   BIN="$ROOT/target/release/crun"
 fi
 if [[ ! -x "$BIN" ]]; then
-  echo "error: crun binary not found under target/" >&2
+  echo "error: rustrun/crun binary not found under target/" >&2
   exit 1
 fi
 

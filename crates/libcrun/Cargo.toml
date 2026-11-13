@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
-description = "libcrun Rust library API for the crun binary"
+description = "libcrun Rust library API for the rustrun binary"
 
 [lints]
 workspace = true

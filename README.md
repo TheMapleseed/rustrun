@@ -5,11 +5,14 @@
 [![Coverity Status](https://scan.coverity.com/projects/17787/badge.svg)](https://scan.coverity.com/projects/giuseppe-crun)
 [![CodeQL](https://github.com/containers/crun/workflows/CodeQL/badge.svg)](https://github.com/containers/crun/actions?query=workflow%3ACodeQL)
 
+# rustrun
+
 A fast and low-memory footprint OCI Container Runtime written in
 **Rust** (edition 2024).
 
-crun conforms to the OCI Container Runtime specifications
-(<https://github.com/opencontainers/runtime-spec>).
+**rustrun** conforms to the OCI Container Runtime specifications
+(<https://github.com/opencontainers/runtime-spec>). It also builds a
+`crun` binary alias for drop-in use with Podman/CRI-O/containerd.
 
 **Today:** drop-in OCI runtime (what Podman/CRI-O/containerd exec).  
 **Future:** optional pure-Rust full stack (images + net + UX) in the same
@@ -24,21 +27,22 @@ Agent / layout rules: [AGENTS.md](AGENTS.md).
 
 ## Build
 
-The product OCI runtime is the pure Rust binary in `crates/crun`
-(`#![forbid(unsafe_code)]` in first-party crates; no FFI into crun’s own C).
+The product OCI runtime is the pure Rust binary in `crates/rustrun`
+(`#![forbid(unsafe_code)]` in first-party crates; no FFI into historic crun C).
 
 ### Cargo (primary)
 
 ```console
-$ cargo build --release -p crun --features seccomp,systemd,criu
-$ ./target/release/crun --version
+$ cargo build --release -p rustrun --features seccomp,systemd,criu
+$ ./target/release/rustrun --version
+$ ./target/release/crun --version   # OCI drop-in alias
 ```
 
 Point the frozen C/Python suites at this binary (suite itself unmodified):
 
 ```console
 $ ./tests/run-rust-tests-docker.sh --smoke   # Linux / Docker harness
-$ OCI_RUNTIME=$PWD/target/debug/crun python3 tests/test_commands.py
+$ OCI_RUNTIME=$PWD/target/debug/rustrun python3 tests/test_commands.py
 ```
 
 Conversion tracking: [RUST_CONVERSION.md](RUST_CONVERSION.md),

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/crun",
+    "crates/rustrun",
     "crates/libcrun",
     "crates/libcrun-capi",
     "crates/libcrun-sys",

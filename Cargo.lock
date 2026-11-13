@@ -1125,15 +1125,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
-name = "crun"
-version = "0.0.0"
-dependencies = [
- "crun-utils",
- "libcrun",
- "regex",
-]
-
-[[package]]
 name = "crun-cgroup"
 version = "0.0.0"
 dependencies = [
@@ -3855,6 +3846,15 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
+]
+
+[[package]]
+name = "rustrun"
+version = "0.0.0"
+dependencies = [
+ "crun-utils",
+ "libcrun",
+ "regex",
 ]
 
 [[package]]

@@ -37,14 +37,15 @@ in stdenv.mkDerivation {
       libseccomp
       libsystemd
     ] ++ lib.optionals enableCriu [ criu ];
-  # Product binary is pure Rust (`crates/crun`).
+  # Product binary is pure Rust (`crates/rustrun`).
   buildPhase = ''
     export CARGO_HOME=$NIX_BUILD_TOP/.cargo
     export CARGO_TARGET_DIR=$NIX_BUILD_TOP/target
     mkdir -p "$CARGO_HOME"
-    cargo build --release -p crun --features "${cargoFeatures}"
+    cargo build --release -p rustrun --features "${cargoFeatures}"
   '';
   installPhase = ''
+    install -Dm755 $CARGO_TARGET_DIR/release/rustrun $out/bin/rustrun
     install -Dm755 $CARGO_TARGET_DIR/release/crun $out/bin/crun
   '';
 }

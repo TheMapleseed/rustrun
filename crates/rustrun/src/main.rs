@@ -1,7 +1,7 @@
-//! Product-facing pure Rust `crun` CLI.
+//! Product-facing pure Rust **rustrun** CLI (OCI runtime).
 //!
-//! Point the frozen suite at this binary with:
-//! `OCI_RUNTIME=$(pwd)/target/debug/crun` (see `tests/run-rust-tests.sh`).
+//! Also built as `crun` for drop-in OCI compatibility. Point the frozen suite at:
+//! `OCI_RUNTIME=$(pwd)/target/debug/rustrun` (or `…/crun`; see harness scripts).
 
 #![forbid(unsafe_code)]
 
@@ -32,10 +32,12 @@ fn print_usage() {
     // Frozen suite expects Usage on stdout for `crun --help`.
     println!(
         "\
-Usage: crun [GLOBAL OPTIONS] COMMAND
+Usage: rustrun [GLOBAL OPTIONS] COMMAND
+
+  (also installed as `crun` for OCI runtime drop-in)
 
 Global options:
-  --root DIR              State directory (default: $XDG_RUNTIME_DIR/crun or /run/crun)
+  --root DIR              State directory (default: $XDG_RUNTIME_DIR/crun or /run/crun; OCI-compatible)
   --cgroup-manager MGR    cgroupfs | systemd | disabled
   --systemd-cgroup        Use systemd to manage cgroups
   --no-pivot              Use chroot instead of pivot_root
@@ -109,6 +111,9 @@ fn handler_from_argv0(argv0: &str) -> Option<String> {
 
 fn print_version(root: Option<&str>) {
     let store = crun_rs::status::StatusStore::new(root);
+    // Product name is rustrun; keep a `crun version` line for the frozen suite
+    // and OCI tooling that greps that string.
+    println!("rustrun version {}", env!("CARGO_PKG_VERSION"));
     println!("crun version {}", env!("CARGO_PKG_VERSION"));
     println!(
         "commit: {}",
@@ -1782,7 +1787,7 @@ fn cmd_restore(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let argv0 = env::args().next().unwrap_or_else(|| "crun".into());
+    let argv0 = env::args().next().unwrap_or_else(|| "rustrun".into());
     let args: Vec<String> = env::args().skip(1).collect();
     let (mut globals, rest) = match parse_global(&args) {
         Ok(v) => v,

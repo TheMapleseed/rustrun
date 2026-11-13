@@ -6,8 +6,9 @@ the common path: pull/run/stop/rm images and containers on a minimal Linux OS
 — without a privileged daemon as the default model.
 
 This document is the roadmap annotation. The **shipped product today** remains
-the OCI runtime in `crates/crun` (Podman/CRI-O/containerd compatible). Full-stack
-work must not regress that runtime contract or the frozen suite.
+the OCI runtime in `crates/rustrun` (also built as `crun` for Podman/CRI-O/
+containerd drop-in). Full-stack work must not regress that runtime contract
+or the frozen suite.
 
 ---
 
@@ -17,7 +18,7 @@ Docker (and Podman) are **engines**. crun is the **runtime** they call.
 
 | Layer | Docker / Podman today | This repo today | Closeness |
 |-------|----------------------|-----------------|-----------|
-| OCI runtime (namespaces, cgroups, mounts, seccomp, exec) | runc / crun | **Rust `crates/crun`** | **Done** (~100% of this layer) |
+| OCI runtime (namespaces, cgroups, mounts, seccomp, exec) | runc / crun | **Rust `crates/rustrun`** | **Done** (~100% of this layer) |
 | Image pull / push / store | dockerd / containers/storage + containers/image | — | **0%** |
 | Image build | BuildKit / buildah | — | **0%** |
 | Content trust / registries | distribution client | — | **0%** |
@@ -116,7 +117,7 @@ Measurable gates (document numbers in CI):
 | Cold `run` image→exit 0 (cached image) | Faster than Docker Desktop / dockerd on same host |
 | RSS of one-shot run | Below dockerd+containerd equivalent path |
 | Daemonless rootless run | Works without root and without a user daemon if possible |
-| OCI runtime suite | Still green (`OCI_RUNTIME=…/crun`) |
+| OCI runtime suite | Still green (`OCI_RUNTIME=…/rustrun`) |
 
 ---
 

@@ -10,7 +10,7 @@ Companion to [RUST_CONVERSION.md](RUST_CONVERSION.md) and
 
 ## Architecture (product binary)
 
-- **`crates/crun`** is the OCI runtime binary. It depends on Rust library
+- **`crates/rustrun`** is the OCI runtime binary. It depends on Rust library
   crates (`crun-oci-spec`, `crun-status`, `libcrun` as a *Rust* API, etc.).
 - **Do not write new C** for the conversion. Do not add bridges or call into
   historic C under `tests/libcrun/` from Rust.
@@ -37,7 +37,7 @@ Companion to [RUST_CONVERSION.md](RUST_CONVERSION.md) and
 
 Dependency DAG flows downward. No cycles.
 
-`libcrun` (`crun_rs`) is an `rlib` with a normal Rust API for `crates/crun`.
+`libcrun` (`crun_rs`) is an `rlib` with a normal Rust API for `crates/rustrun`.
 `libcrun-capi` ships `cdylib`/`staticlib` named `libcrun` matching
 `tests/libcrun/libcrun.h` for bindings (M5.2).
 

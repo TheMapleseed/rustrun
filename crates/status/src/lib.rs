@@ -158,6 +158,10 @@ pub fn resolve_run_directory(state_root: Option<&str>) -> PathBuf {
     ))
 }
 
+/// Default OCI runtime state root.
+///
+/// Stays under `…/crun` so `rustrun` remains a drop-in for Podman/CRI-O/containerd
+/// that already expect the historic crun state directory layout.
 pub fn default_run_directory(xdg_runtime_dir: Option<&str>) -> String {
     match xdg_runtime_dir {
         Some(dir) if !dir.is_empty() => format!("{dir}/crun"),

@@ -45,12 +45,15 @@ if [[ -f "$WORKDIR/rust-toolchain.toml" ]]; then
 fi
 
 echo "==> building crun (features=$FEATURES)"
-BUILD_ARGS=(-p crun)
+BUILD_ARGS=(-p rustrun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 (cd "$WORKDIR" && cargo build --release "${BUILD_ARGS[@]}")
-RS_BIN="${CARGO_TARGET_DIR:-$WORKDIR/target}/release/crun"
+RS_BIN="${CARGO_TARGET_DIR:-$WORKDIR/target}/release/rustrun"
+if [[ ! -x "$RS_BIN" ]]; then
+  RS_BIN="${CARGO_TARGET_DIR:-$WORKDIR/target}/release/crun"
+fi
 RS_BIN="$(cd "$(dirname "$RS_BIN")" && pwd)/$(basename "$RS_BIN")"
 if [[ ! -x "$RS_BIN" ]]; then
   echo "error: missing $RS_BIN" >&2

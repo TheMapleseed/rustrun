@@ -89,8 +89,8 @@ jobs:
       - name: build product CLI
         run: |
           if [ -n "${{ matrix.features }}" ]; then
-            cargo build -p crun --release --features "${{ matrix.features }}"
+            cargo build -p rustrun --release --features "${{ matrix.features }}"
           else
-            cargo build -p crun --release
+            cargo build -p rustrun --release
           fi
 

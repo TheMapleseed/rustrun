@@ -6,7 +6,7 @@ characteristics, and the security posture in [THREAT_MODEL.md](THREAT_MODEL.md)
 and [SECURITY.md](SECURITY.md).
 
 Status: **COMPLETE** (2026-11-12) for C→Rust product conversion (M0–M5).
-Product default binary is pure Rust `crates/crun`; public C ABI is
+Product default binary is pure Rust `crates/rustrun`; public C ABI is
 `crates/libcrun-capi`. Product `src/` tree removed; historic C runtime lives
 only under `tests/libcrun/` for frozen unit tests / fuzzer.
 
@@ -37,7 +37,7 @@ frozen tests stay.
 ### Locked architecture (2026-11-07, amended)
 
 - The **product `crun` binary is a complete Rust replacement**: implement
-  behavior in Rust crates, ship `crates/crun` as the binary.
+  behavior in Rust crates, ship `crates/rustrun` as the binary.
 - **No hybrid FFI for the binary path.** Do not write new C shims/bridges
   or link the product binary against C `libcrun` / libocispec for migrated
   functionality.
@@ -319,7 +319,7 @@ krun build flavor.
 | dotnet (Mono) | `mono` | host `mono` CLI + `/etc/mono` + `/usr/lib/mono` mounts | linked when host binary present |
 | krun | `krun` | config dump + kvm/sev/nitro device allow | configure done; `run` awaits `libkrun` Rust API |
 
-Build examples: `cargo build -p crun --features seccomp,wasm` (and likewise
+Build examples: `cargo build -p rustrun --features seccomp,wasm` (and likewise
 `wasmer`, `krun`, …). CI builds these feature sets in `.github/workflows/rust.yml`.
 Workspace MSRV is **1.99**.
 
@@ -465,7 +465,7 @@ mount setup, avoid `libstd` bloat via feature trim, LTO, and selective
 | 2026-11-07 | Features stay in extracted `features.c` until Rust JSON port | **SUPERSEDED** — implement features in Rust; delete C when replaced |
 | 2026-11-07 | **Pure Rust product binary; no crun-C FFI / no new C shims** | User direction: complete replacement of C for the container binary |
 | 2026-11-07 | **`#![forbid(unsafe_code)]` in all first-party crates** | Safe layered design; no hand-written unsafe/FFI in crun Rust |
-| 2026-11-11 | Default install = Rust `crun` | Product flip: `crates/crun` binary named `crun`; Automake installs Rust; C is noinst; benches deferred |
+| 2026-11-11 | Default install = Rust `crun` | Product flip: `crates/rustrun` binary named `crun`; Automake installs Rust; C is noinst; benches deferred |
 
 ---
 

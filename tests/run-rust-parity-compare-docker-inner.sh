@@ -110,13 +110,16 @@ if [[ ! -x "$C_BIN" ]]; then
   exit 1
 fi
 
-echo "==> building crun (features=$FEATURES)"
-BUILD_ARGS=(-p crun)
+echo "==> building rustrun (features=$FEATURES)"
+BUILD_ARGS=(-p rustrun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 cargo build "${BUILD_ARGS[@]}"
-RS_BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
+RS_BIN="${CARGO_TARGET_DIR:-target}/debug/rustrun"
+if [[ ! -x "$RS_BIN" ]]; then
+  RS_BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
+fi
 RS_BIN="$(cd "$(dirname "$RS_BIN")" && pwd)/$(basename "$RS_BIN")"
 if [[ ! -x "$RS_BIN" ]]; then
   echo "error: missing $RS_BIN" >&2

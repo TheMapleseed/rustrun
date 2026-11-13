@@ -2,10 +2,12 @@
 
 ## Product
 
-- The shipped OCI runtime is the pure Rust binary in `crates/crun`
-  (edition **2024**). Install via `cargo build -p crun` / `make install`
-  (`rust-crun` target). There is **no product `src/` C tree** — historic
-  runtime C lives only under `tests/libcrun/` for the frozen suite.
+- The project / product name is **rustrun**. The shipped OCI runtime is the
+  pure Rust binary in `crates/rustrun` (edition **2024**). Build with
+  `cargo build -p rustrun` / `make install` (`rust-rustrun` target). A
+  `crun` binary alias is also built for OCI drop-in. There is **no product
+  `src/` C tree** — historic runtime C lives only under `tests/libcrun/`
+  for the frozen suite.
 - First-party business crates use `#![forbid(unsafe_code)]`. The only
   first-party `unsafe` edges are `crates/libcrun-sys` (syscalls) and
   `crates/libcrun-capi` (C ABI for Python/Lua / public `libcrun.h`).

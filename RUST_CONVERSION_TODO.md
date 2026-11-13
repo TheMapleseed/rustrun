@@ -1059,6 +1059,13 @@ stay optional.
 
 ---
 
+## Product rename (2026-11-13)
+
+- Product / project name is **rustrun** (`crates/rustrun`).
+- Builds both `rustrun` and OCI drop-in alias `crun`.
+- `--version` prints `rustrun version` and `crun version` (frozen suite greps the latter).
+- Default state dir remains `/run/crun` for Podman/CRI drop-in.
+
 ## Milestone 7+ — Full container stack (future work)
 
 **Status:** `PLANNED`  

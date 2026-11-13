@@ -34,7 +34,7 @@ drive the suite through Docker/OrbStack (`./tests/run-rust-tests-docker.sh`).
 ### Building (Cargo — primary)
 
 ```bash
-cargo build --release -p crun --features seccomp,systemd,criu
+cargo build --release -p rustrun --features seccomp,systemd,criu
 ./target/release/crun --version
 ```
 
