@@ -1,14 +1,24 @@
 //! Wasmedge handler (C `handlers/wasmedge.c`).
 //!
-//! Behind feature `wasmedge`. Selection / feature-tag scaffolding plus the
-//! optional `/usr/lib/wasmedge` plugin bind-mount. Wasmedge's C API is reached
-//! via `dlopen` in C; a pure-Rust binding is not wired yet, so `run` fails
-//! closed with a clear message.
+//! Behind feature `wasmedge`. C `dlopen`s `libwasmedge.so.0` and calls the C
+//! API in-process. There is no pure-Rust WasmEdge engine, so the Rust path
+//! runs the host `wasmedge` CLI (spin-style bind-mount + exec) — no FFI,
+//! no `unsafe`.
 
+use std::path::PathBuf;
+
+use crate::host_engine::{bind_host_file_into_rootfs, exec_program, find_host_binary};
 use crate::{
     ConfigureCtx, ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result,
     wasm_can_handle_container,
 };
+
+const HOST_CANDIDATES: &[&str] = &[
+    "/usr/local/bin/wasmedge",
+    "/usr/bin/wasmedge",
+];
+/// Path inside the container after bind-mount.
+const CONTAINER_BIN: &str = "/usr/local/bin/wasmedge";
 
 /// Handler matching C `handler_wasmedge`.
 pub struct WasmedgeHandler;
@@ -31,7 +41,8 @@ impl Handler for WasmedgeHandler {
     }
 
     fn load(&self) -> Result<Option<Cookie>> {
-        Ok(None)
+        let host = find_host_binary(HOST_CANDIDATES)?;
+        Ok(Some(Box::new(host)))
     }
 
     fn can_handle_container(&self, container: &HandlerContainerView<'_>) -> Result<bool> {
@@ -40,10 +51,14 @@ impl Handler for WasmedgeHandler {
 
     fn configure_container(
         &self,
-        _cookie: Option<&Cookie>,
+        cookie: Option<&Cookie>,
         phase: ConfigurePhase,
         ctx: &ConfigureCtx<'_>,
     ) -> Result<()> {
+        if phase == ConfigurePhase::Mounts {
+            let host = cookie_host(cookie)?;
+            bind_host_file_into_rootfs(host, ctx.rootfs, "usr/local/bin/wasmedge")?;
+        }
         // C mounts `/usr/lib/wasmedge` after mounts when WASI-NN plugin env
         // vars are present.
         if phase != ConfigurePhase::AfterMounts {
@@ -55,12 +70,30 @@ impl Handler for WasmedgeHandler {
         bind_dir_into_rootfs("/usr/lib/wasmedge", ctx.rootfs, "usr/lib/wasmedge")
     }
 
-    fn run(&self, _cookie: Option<&Cookie>, pathname: &str, _args: &[String]) -> Result<()> {
-        Err(HandlerError::Message(format!(
-            "handler `wasmedge` cannot exec `{pathname}`: Wasmedge C API not linked \
-             (pure-Rust Wasmedge binding pending)"
-        )))
+    fn run(&self, _cookie: Option<&Cookie>, pathname: &str, args: &[String]) -> Result<()> {
+        // Match C: WASI preopen `/:/`, run `_start` via the CLI.
+        // `wasmedge --dir /:/ <wasm> [arg…]`
+        let mut cli_args: Vec<&str> = vec!["--dir", "/:/", pathname];
+        // Skip argv0 when it duplicates pathname (OCI argv[0] is often the wasm).
+        let rest = match args.first().map(String::as_str) {
+            Some(a0) if a0 == pathname || a0.ends_with(pathname) => &args[1..],
+            _ => args,
+        };
+        for a in rest {
+            cli_args.push(a.as_str());
+        }
+        exec_program(CONTAINER_BIN, &cli_args)
     }
+}
+
+fn cookie_host(cookie: Option<&Cookie>) -> Result<&PathBuf> {
+    cookie
+        .and_then(|c| c.downcast_ref::<PathBuf>())
+        .ok_or_else(|| {
+            HandlerError::Message(
+                "handler `wasmedge`: missing host binary cookie (load failed?)".into(),
+            )
+        })
 }
 
 fn needs_wasmedge_plugin_mount() -> bool {

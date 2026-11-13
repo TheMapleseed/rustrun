@@ -2,8 +2,11 @@
 //!
 //! Behind feature `krun`. Pure-Rust scaffolding for OCI selection, feature
 //! tags, config dump (CVE-2025-24965 unlink+rewrite), and device allow-lists.
-//! Full `libkrun` microVM launch still needs a safe Rust binding to libkrun
-//! (C uses `dlopen`); until then `run` returns a clear error.
+//!
+//! C `dlopen`s `libkrun*.so` and drives the 1.x C API (`krun_create_ctx` …
+//! `krun_start_enter`). libkrun itself is Rust; crates.io `libkrun` is moving
+//! to a native Rust API (2.0). Until that API covers crun's configure/start
+//! surface, `run` fails closed rather than reintroducing FFI/`dlopen`.
 
 use std::path::Path;
 
@@ -47,9 +50,9 @@ impl Handler for KrunHandler {
     }
 
     fn load(&self) -> Result<Option<Cookie>> {
-        // C dlopens libkrun / libkrun-sev / libkrun-awsnitro. No safe Rust
-        // binding yet — keep cookie empty and fail at `run` with a clear
-        // message so feature tags still advertise LIBKRUN correctly.
+        // C dlopens libkrun / libkrun-sev / libkrun-awsnitro. Prefer a Cargo
+        // `libkrun` dep (native Rust API) over FFI; until wired, keep cookie
+        // empty and fail at `run` so feature tags still advertise LIBKRUN.
         Ok(None)
     }
 
@@ -108,8 +111,8 @@ impl Handler for KrunHandler {
 
     fn run(&self, _cookie: Option<&Cookie>, pathname: &str, _args: &[String]) -> Result<()> {
         Err(HandlerError::Message(format!(
-            "handler `krun` cannot exec `{pathname}`: libkrun launch is not linked in this build \
-             (safe Rust bindings pending; C used dlopen of libkrun.so)"
+            "handler `krun` cannot exec `{pathname}`: libkrun microVM launch not wired yet \
+             (awaiting crates.io `libkrun` native Rust API coverage; refusing dlopen/FFI)"
         )))
     }
 }

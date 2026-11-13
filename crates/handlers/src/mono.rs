@@ -1,13 +1,19 @@
 //! Mono handler (C `handlers/mono.c`).
 //!
-//! Behind feature `mono`. Registers the Mono/.NET handler name / feature tag
-//! and mounts host Mono dirs into the rootfs. Full Mono JIT still needs
-//! `libmono-native.so` (C used `dlopen`); until a safe binding exists, `run`
-//! fails closed.
+//! Behind feature `mono`. C `dlopen`s `libmono-native.so` and embeds the JIT.
+//! There is no pure-Rust CLR, so the Rust path runs the host `mono` CLI
+//! (spin-style bind-mount + exec) after mounting Mono dirs — no FFI, no
+//! `unsafe`.
 
+use std::path::PathBuf;
+
+use crate::host_engine::{bind_host_file_into_rootfs, exec_program, find_host_binary};
 use crate::{
     ConfigureCtx, ConfigurePhase, Cookie, Handler, HandlerContainerView, HandlerError, Result,
 };
+
+const HOST_CANDIDATES: &[&str] = &["/usr/bin/mono", "/usr/local/bin/mono"];
+const CONTAINER_BIN: &str = "/usr/bin/mono";
 
 /// Handler matching C `handler_mono` (`name = "dotnet"`).
 pub struct MonoHandler;
@@ -27,9 +33,8 @@ impl Handler for MonoHandler {
     }
 
     fn load(&self) -> Result<Option<Cookie>> {
-        // C dlopens `libmono-native.so`. No safe Rust binding yet — keep the
-        // feature tag and fail at `run` rather than claiming JIT support.
-        Ok(None)
+        let host = find_host_binary(HOST_CANDIDATES)?;
+        Ok(Some(Box::new(host)))
     }
 
     fn can_handle_container(&self, container: &HandlerContainerView<'_>) -> Result<bool> {
@@ -46,7 +51,7 @@ impl Handler for MonoHandler {
 
     fn configure_container(
         &self,
-        _cookie: Option<&Cookie>,
+        cookie: Option<&Cookie>,
         phase: ConfigurePhase,
         ctx: &ConfigureCtx<'_>,
     ) -> Result<()> {
@@ -56,15 +61,33 @@ impl Handler for MonoHandler {
         }
         bind_dir_into_rootfs("/etc/mono", ctx.rootfs, "etc/mono")?;
         bind_dir_into_rootfs("/usr/lib/mono", ctx.rootfs, "usr/lib/mono")?;
+        let host = cookie_host(cookie)?;
+        bind_host_file_into_rootfs(host, ctx.rootfs, "usr/bin/mono")?;
         Ok(())
     }
 
-    fn run(&self, _cookie: Option<&Cookie>, pathname: &str, _args: &[String]) -> Result<()> {
-        Err(HandlerError::Message(format!(
-            "handler `dotnet` cannot exec `{pathname}`: Mono runtime (`libmono-native.so`) \
-             not linked in this build (safe Rust bindings pending; C used dlopen)"
-        )))
+    fn run(&self, _cookie: Option<&Cookie>, pathname: &str, args: &[String]) -> Result<()> {
+        // C `mono_jit_exec(domain, assembly, argc-1, argv+1)` with argv[1]=pathname.
+        let mut cli_args: Vec<&str> = vec![pathname];
+        let rest = match args.first().map(String::as_str) {
+            Some(a0) if a0 == pathname || a0.ends_with(pathname) => &args[1..],
+            _ => args,
+        };
+        for a in rest {
+            cli_args.push(a.as_str());
+        }
+        exec_program(CONTAINER_BIN, &cli_args)
     }
+}
+
+fn cookie_host(cookie: Option<&Cookie>) -> Result<&PathBuf> {
+    cookie
+        .and_then(|c| c.downcast_ref::<PathBuf>())
+        .ok_or_else(|| {
+            HandlerError::Message(
+                "handler `dotnet`: missing host mono binary cookie (load failed?)".into(),
+            )
+        })
 }
 
 fn bind_dir_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> {

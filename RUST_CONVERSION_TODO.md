@@ -1035,15 +1035,34 @@ stay optional.
 
 ### M6.3 Syscall / libc surface
 
-- [ ] **M6.3.1** Audit remaining `libc::` call sites; prefer `rustix` / `libcrun-sys` where equivalent
-- [ ] **M6.3.2** Document unavoidable system `libc.so` link (Rust std) vs eliminated direct C API use
+- [x] **M6.3.1** Audit remaining `libc::` call sites; prefer `rustix` / `libcrun-sys` where equivalent
+  (2026-11-12): business crates have **zero** `libc::`; product binary does not use
+  `libcrun-capi`. Residual `libc::` lives only in `libcrun-sys` (syscall facade) and
+  `libcrun-capi` (C ABI errno/`malloc`). Migrated `set_dumpable` /
+  `set_child_subreaper` / `set_process_name` to rustix.
+- [x] **M6.3.2** Document unavoidable system `libc.so` link (Rust std) vs eliminated direct C API use
+  — see **M6 residual policy** below.
 
 ### M6.4 Handlers already on Rust engines
 
 - [x] **M6.4.1** Wasmtime / Wasmer features link Rust crates (not dlopen of C `.so`) — already true
-- [ ] **M6.4.2** Wasmedge / WAMR / krun / mono / spin — safe Rust bindings or explicit unsupported until available
+- [x] **M6.4.2** Wasmedge / WAMR / mono / spin — host CLI bind-mount + `exec` (no FFI/`unsafe`);
+  krun configure/devices done, microVM `run` awaits crates.io `libkrun` native Rust API
+  (refuse dlopen) (2026-11-12)
 
 ### M6.5 Verification
 
 - [x] **M6.5.1** `test_seccomp.py` green after M6.2 cutover (2026-11-12); full suite re-run still recommended
 - [x] **M6.2 inventory** Product no longer links `libseccomp` (2026-11-12)
+
+### M6 residual policy (no new FFI / no new `unsafe` in business crates)
+
+| Residual | Pure-Rust approach | Status |
+|----------|--------------------|--------|
+| System `libc.so` | Unavoidable via Rust `std` (+ rustix linux-raw or libc backend). Do **not** call `libc::` from `libcrun`/`handlers`/… | Documented; confined to `libcrun-sys` / `libcrun-capi` |
+| CRIU | Keep `rust-criu` protobuf RPC + host `criu swrk` (no `libcriu` FFI). Rewriting CRIU is out of scope | Done |
+| Wasmtime / Wasmer | Cargo crates | Done |
+| Wasmedge / WAMR / Mono | No pure-Rust engine → host CLI (`wasmedge` / `iwasm` / `mono`) bind + exec like spin | Done |
+| Spin | Host `/usr/local/bin/spin` bind + exec | Done |
+| krun | libkrun is Rust; wire crates.io `libkrun` native API when it covers create/configure/start (not C 1.x dlopen) | Configure done; `run` pending |
+| Seccomp notify `.so` plugins | C plugin ABI requires `dlopen` in `libcrun-sys` only | Keep (parity) |

@@ -13,9 +13,10 @@ workspace = true
 
 [features]
 default = []
-# Individual handlers (M4.4). Wasmtime/Wasmer link pure-Rust engines;
-# wasmedge/wamr/spin/mono/krun register feature tags + selection; full
-# native runtimes land behind safe bindings as they become available.
+# Individual handlers (M4.4 / M6.4):
+# - wasm / wasmer: Cargo-linked pure-Rust engines (no dlopen)
+# - wasmedge / wamr / mono / spin: host CLI bind-mount + exec (no FFI)
+# - krun: configure/device scaffolding; microVM launch awaits libkrun Rust API
 wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
 wasmer = ["dep:wasmer", "dep:wasmer-wasix", "dep:tokio"]
 wasmedge = []
@@ -28,7 +29,7 @@ krun = []
 crun-oci-spec = { path = "../oci-spec" }
 crun-utils = { path = "../utils" }
 libcrun-sys = { path = "../libcrun-sys" }
-# Latest stable Wasmtime (C linked `libwasmtime.so` via dlopen).
+# Pure-Rust Wasmtime (replaces C dlopen of libwasmtime.so).
 wasmtime = { version = "50.0.1", optional = true, default-features = false, features = [
     "cranelift",
     "runtime",
@@ -39,7 +40,7 @@ wasmtime = { version = "50.0.1", optional = true, default-features = false, feat
 wasmtime-wasi = { version = "50.0.1", optional = true, default-features = false, features = [
     "p1",
 ] }
-# Latest Wasmer + WASIX (C linked `libwasmer.so` via dlopen).
+# Pure-Rust Wasmer + WASIX (replaces C dlopen of libwasmer.so).
 wasmer = { version = "7.5", optional = true, default-features = false, features = [
     "cranelift",
     "wat",

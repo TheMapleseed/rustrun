@@ -310,19 +310,20 @@ pub fn setenv(name: &str, value: &str) -> Result<(), Errno> {
 /// Required so a pid-namespace intermediate can exit and the container init is
 /// still waitable by the runtime (C `libcrun_container_run_internal`).
 pub fn set_child_subreaper() -> Result<(), Errno> {
-    // SAFETY: PR_SET_CHILD_SUBREAPER with arg1=1; remaining args unused.
-    #[allow(unsafe_code)]
-    let ret = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1_isize, 0, 0, 0) };
-    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+    // rustix takes `Option<Pid>`; any nonzero enables. Use pid 1 as the flag.
+    let flag = rustix::process::Pid::from_raw(1).ok_or(Errno::INVAL)?;
+    rustix::process::set_child_subreaper(Some(flag))
 }
 
 /// `prctl(PR_SET_DUMPABLE, dumpable)` — control core dumps / `/proc/self` access.
 pub fn set_dumpable(dumpable: bool) -> Result<(), Errno> {
-    let v = if dumpable { 1_isize } else { 0_isize };
-    // SAFETY: PR_SET_DUMPABLE with a 0/1 arg; remaining args unused.
-    #[allow(unsafe_code)]
-    let ret = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, v, 0, 0, 0) };
-    if ret < 0 { Err(errno_last()) } else { Ok(()) }
+    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+    let cfg = if dumpable {
+        DumpableBehavior::Dumpable
+    } else {
+        DumpableBehavior::NotDumpable
+    };
+    set_dumpable_behavior(cfg)
 }
 
 /// `prctl(PR_SET_NAME, name)` — set the thread name (C handler path before `run_func`).
@@ -330,22 +331,7 @@ pub fn set_dumpable(dumpable: bool) -> Result<(), Errno> {
 /// The kernel truncates to 15 bytes; pass the handler vtable name as C does.
 pub fn set_process_name(name: &str) -> Result<(), Errno> {
     let cname = CString::new(name).map_err(|_| Errno::INVAL)?;
-    // SAFETY: PR_SET_NAME takes a NUL-terminated string pointer; remaining args unused.
-    #[allow(unsafe_code)]
-    let ret = unsafe {
-        libc::prctl(
-            libc::PR_SET_NAME,
-            cname.as_ptr() as usize,
-            0usize,
-            0usize,
-            0usize,
-        )
-    };
-    if ret < 0 {
-        Err(errno_last())
-    } else {
-        Ok(())
-    }
+    rustix::thread::set_name(&cname)
 }
 
 /// Block all signals (C `block_signals` via `sigprocmask(SIG_BLOCK, fillset)`).

@@ -14,9 +14,10 @@ only under `tests/libcrun/` for frozen unit tests / fuzzer.
 the product link set while keeping the frozen suite green. Landed:
 `libcrun-capi` variadic ABI is pure Rust (`c_variadic`, no `vararg.c`);
 seccomp BPF generation is in-tree Rust (no `libseccomp` `.so`;
-`tests/test_seccomp.py` 24/24). Wasmtime/Wasmer already Rust; system
-`libc.so` remains via Rust std; CRIU stays an external daemon. Residual:
-handler engines without safe bindings (wasmedge/wamr/krun/mono/spin).
+`tests/test_seccomp.py` 24/24). Wasmtime/Wasmer Cargo-linked; wasmedge/
+wamr/mono/spin run host CLIs (bind+exec, no FFI); CRIU via `rust-criu` +
+`criu swrk`; system `libc.so` only via Rust std / `libcrun-sys`. Residual:
+krun microVM `run` (await native `libkrun` Rust API — no dlopen).
 
 ### Locked product decision (2026-11-07)
 
@@ -307,15 +308,15 @@ krun build flavor.
 |---------|---------------|----------------|--------------|
 | wasmtime (`wasm` alias) | `wasm` | crates.io `wasmtime` 50 + `wasmtime-wasi` p1 | linked |
 | wasmer (`wasm` alias) | `wasmer` | crates.io `wasmer` 7.5 + `wasmer-wasix` 0.705 | linked |
-| wasmedge (`wasm` alias) | `wasmedge` | feature tag + plugin-dir mount | fail-closed (no safe Wasmedge binding yet) |
-| wamr (`wasm` alias) | `wamr` | feature tag | fail-closed |
+| wasmedge (`wasm` alias) | `wasmedge` | host `wasmedge` CLI bind + exec (no FFI) | linked when host binary present |
+| wamr (`wasm` alias) | `wamr` | host `iwasm` CLI bind + exec (no FFI) | linked when host binary present |
 | spin | `spin` | host `/usr/local/bin/spin` bind + exec | linked when host binary present |
-| dotnet (Mono) | `mono` | `/etc/mono` + `/usr/lib/mono` mounts | fail-closed (no safe libmono binding yet) |
-| krun | `krun` | config dump + kvm/sev/nitro device allow | fail-closed (no safe libkrun binding yet) |
+| dotnet (Mono) | `mono` | host `mono` CLI + `/etc/mono` + `/usr/lib/mono` mounts | linked when host binary present |
+| krun | `krun` | config dump + kvm/sev/nitro device allow | configure done; `run` awaits `libkrun` Rust API |
 
 Build examples: `cargo build -p crun --features seccomp,wasm` (and likewise
 `wasmer`, `krun`, …). CI builds these feature sets in `.github/workflows/rust.yml`.
-Workspace MSRV is **1.97**.
+Workspace MSRV is **1.99**.
 
 ### Milestone 5 — CRIU + bindings + C removal (4–8 weeks)
 

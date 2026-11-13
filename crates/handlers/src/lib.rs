@@ -14,6 +14,13 @@ use std::sync::Arc;
 
 use libcrun_sys as _;
 
+#[cfg(any(
+    feature = "wasmedge",
+    feature = "wamr",
+    feature = "mono",
+    feature = "spin"
+))]
+mod host_engine;
 #[cfg(feature = "krun")]
 mod krun;
 #[cfg(feature = "mono")]
