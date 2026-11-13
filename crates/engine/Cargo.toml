@@ -1,0 +1,31 @@
+[package]
+name = "rustrun-engine"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Daemonless engine orchestration (pull/unpack/run) for rustrun"
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = "1"
+rustrun-image-store = { path = "../image-store" }
+rustrun-registry = { path = "../registry" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+thiserror = "2"
+zstd = "0.13"
+
+# In-process OCI run + engine networking are Linux-only.
+[target.'cfg(target_os = "linux")'.dependencies]
+libcrun = { path = "../libcrun" }
+libcrun-sys = { path = "../libcrun-sys" }
+rustrun-net = { path = "../net" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -13,6 +13,11 @@ members = [
     "crates/seccomp",
     "crates/criu",
     "crates/handlers",
+    "crates/image-store",
+    "crates/registry",
+    "crates/engine",
+    "crates/image-build",
+    "crates/net",
 ]
 # Existing out-of-tree plugin; keep independent of the conversion workspace.
 exclude = ["contrib/seccomp-notify-plugin-rust"]

@@ -13,12 +13,17 @@
   `crates/libcrun-capi` (C ABI for Python/Lua / public `libcrun.h`).
   Do **not** FFI into historic crun C. See [RUST_CODING.md](RUST_CODING.md)
   and [RUST_CONVERSION.md](RUST_CONVERSION.md).
-- **Full-stack (engine) future work** (images/net/UX in one binary):
+- **Full-stack (engine)** (images/net/UX in one binary):
   [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md) + detailed
   checkboxes in [RUST_CONVERSION_TODO.md](RUST_CONVERSION_TODO.md) § M7+.
   **Order:** image pull/store/build → networking/`-p`/DNS → volumes/compose →
   daemonless Docker-script CLI. Do not regress OCI runtime compatibility or
   delete frozen tests while building it.
+- Engine path is **default** (`--features engine`): single binary with
+  Podman-shaped `pull`/`build`/`run`/`ps`/`logs`/`stop`/`rm`/`volume`/
+  `compose` plus OCI `create`/`start`/`run -b`. Lean OCI-only:
+  `--no-default-features`. Store: `$RUSTRUN_STORE` or `/var/lib/rustrun`
+  / `$XDG_DATA_HOME/rustrun`. Smoke: `./tests/run-rust-engine-smoke-docker.sh`.
 
 ## Code Style
 

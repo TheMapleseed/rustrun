@@ -24,7 +24,10 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = []
+# Engine on by default: single-binary Podman-shaped stack. OCI create/start/run
+# with `-b` still works unchanged. Build lean OCI-only with `--no-default-features`.
+default = ["engine"]
+engine = ["dep:rustrun-engine", "dep:rustrun-image-build"]
 seccomp = ["libcrun/seccomp"]
 systemd = ["libcrun/systemd"]
 criu = ["libcrun/criu"]
@@ -40,3 +43,5 @@ krun = ["libcrun/krun"]
 crun-utils = { path = "../utils" }
 libcrun = { path = "../libcrun" }
 regex = "1"
+rustrun-engine = { path = "../engine", optional = true }
+rustrun-image-build = { path = "../image-build", optional = true }

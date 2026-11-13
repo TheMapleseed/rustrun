@@ -1,6 +1,7 @@
 # Full container stack in one Rust binary (future work)
 
-**Status:** planning (post M0–M6 OCI runtime conversion)  
+**Status:** M7–M10 core shipped in the default `rustrun` binary (2026-11-13 smoke);
+polish + M11 remain  
 **Product name:** **rustrun** (`crates/rustrun`; OCI alias `crun`)  
 **Checkbox source of truth:** [RUST_CONVERSION_TODO.md](../RUST_CONVERSION_TODO.md) § Milestone 7+
 
@@ -14,10 +15,10 @@ by default — while remaining an OCI runtime drop-in for Podman/CRI-O/container
 
 | # | Milestone | Scope | Status |
 |---|-----------|--------|--------|
-| 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise) | **Not started — do first** |
-| 2 | **M8** | **Networking** / `-p` / **DNS** | Not started (join netns only today) |
-| 3 | **M9** | **Volumes UX** / **compose** (KDL) | Not started |
-| 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | Not started |
+| 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise) | **Done** — smoke green |
+| 2 | **M8** | **Networking** / `-p` / **DNS** | **Done** — bridge/veth/nft/`-p`/DNS/hairpin (**PUBLISH_OK**) |
+| 3 | **M9** | **Volumes UX** / **compose** (KDL) | **Done** — named vols + `compose up|down|ps` |
+| 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | **Done** — Podman-shaped core; polish open |
 | 5 | **M11** | Perf gates vs Docker | Not started |
 
 **Why this order:** without a local image store and pull/build, networking and
@@ -32,20 +33,20 @@ volumes exist.
 | Layer | Docker / Podman | rustrun today |
 |-------|-----------------|---------------|
 | OCI runtime | runc / crun | **Done** (`crates/rustrun`) |
-| Image pull / store / build | dockerd / c/storage / BuildKit | **Not started** |
-| Networking / `-p` / DNS | libnetwork / netavark | Join existing netns only |
-| Volumes / compose | local vols + compose | OCI mounts only; no compose |
-| Daemonless engine CLI | podman / docker CLI | OCI CLI only |
+| Image pull / store / build | dockerd / c/storage / BuildKit | **Done** — pull/store/unpack/build/`run IMAGE` (engine **default**) |
+| Networking / `-p` / DNS | libnetwork / netavark | **Done** — bridge + NAT + `-p` + DNS (rootless open) |
+| Volumes / compose | local vols + compose | **Done** — named volumes + KDL compose-lite |
+| Daemonless engine CLI | podman / docker CLI | **Done** — pull/build/run/-d/ps/logs/stop/rm/volume/compose |
 
 Cold create/start as `OCI_RUNTIME` can already beat runc. End-to-end
-`docker pull && docker run` is **not** in this binary until M7+.
+`rustrun pull && rustrun run` lives in the **same default binary**.
 
 ---
 
 ## Locked decisions
 
-1. Keep OCI runtime argv (`create`/`start`/`run`/…) working; engine behind
-   feature `engine` (or `rustrun engine …`) so Podman does not break.
+1. Keep OCI runtime argv (`create`/`start`/`run -b`/…) working; engine is
+   **default** (`--features engine`); lean OCI-only via `--no-default-features`.
 2. Pure Rust business crates (`#![forbid(unsafe_code)]`); syscalls only via
    `libcrun-sys` / rustix.
 3. Frozen OCI Python/C suites stay; add **additive** `tests/engine/` later.
@@ -70,9 +71,39 @@ Cold create/start as `OCI_RUNTIME` can already beat runc. End-to-end
 ```
 docker pull IMG     →  rustrun pull IMG
 docker build -t T . →  rustrun build -t T .
-docker run --rm IMG →  rustrun run --rm IMG   (host net OK until M8)
+docker run --rm IMG →  rustrun run --rm IMG   (engine default: bridge)
 docker images/rmi   →  rustrun images / rmi
 ```
+
+Build (engine is default):
+
+```bash
+cargo build -p rustrun --features seccomp
+export RUSTRUN_STORE=/var/lib/rustrun   # or $XDG_DATA_HOME/rustrun
+./target/debug/rustrun pull alpine:latest
+./target/debug/rustrun build -t local/app:dev ./path
+./target/debug/rustrun run --rm local/app:dev
+./target/debug/rustrun run -d --name web -p 8080:80 nginx:alpine
+./target/debug/rustrun compose -f compose.kdl up
+```
+
+Smoke (Linux / OrbStack Docker): `./tests/run-rust-engine-smoke-docker.sh`
+
+### Docker ↔ rustrun mapping (default binary)
+
+| Docker / Podman | rustrun | Notes |
+|-----------------|---------|--------|
+| `docker pull IMG` | `rustrun pull IMG` | OCI layout under `$RUSTRUN_STORE` |
+| `docker images` | `rustrun images` | Tag index |
+| `docker rmi IMG` | `rustrun rmi IMG` | Untag (blob GC later) |
+| `docker tag A B` | `rustrun tag A B` | |
+| `docker inspect NAME` | `rustrun inspect NAME` | Image or container JSON |
+| `docker build -t T .` | `rustrun build -t T .` | Containerfile/Dockerfile; RUN via chroot today |
+| `docker run --rm IMG CMD` | `rustrun run --rm IMG CMD` | Engine default bridge; `-b` for OCI bundle |
+| `docker run -d -p …` | `rustrun run -d -p …` | `_shim` + nft DNAT/hairpin |
+| `docker ps` / `logs` / `stop` / `rm` | same verbs | Engine container state under store |
+| `docker volume …` | `rustrun volume …` | Named volumes |
+| `docker compose …` | `rustrun compose -f FILE.kdl …` | KDL compose-lite |
 
 Pipeline: **registry → verify digests → local OCI layout → unpack layers →
 write `config.json`+`rootfs` → in-process `libcrun` run**.
@@ -84,8 +115,9 @@ write `config.json`+`rootfs` → in-process `libcrun` run**.
 | `crates/image-store` | OCI layout, tags, locks, GC |
 | `crates/registry` | Distribution client (rustls) |
 | `crates/image-build` | Dockerfile/Containerfile → layers |
-| `crates/engine` | Orchestrates store+registry+bundle+libcrun |
-| `crates/rustrun` | CLI feature `engine` |
+| `crates/engine` | Orchestrates store+registry+bundle+net+libcrun |
+| `crates/net` | Bridge / IPAM / nft NAT / DNS inject |
+| `crates/rustrun` | Single binary; `engine` feature **default** |
 
 ### Build subset (first cut)
 
@@ -105,12 +137,10 @@ Full checkbox list: TODO **M7.1–M7.5**.
 
 ## M8 — Networking / `-p` / DNS (detail)
 
-**After images exist.** Provide bridge network, IPAM, NAT, `-p`/`-P`, and DNS
-injection so containers are reachable like `docker run -p`.
+**Done:** bridge (`rustrun0`) + IPAM + nft masquerade/DNAT/hairpin + DNS
+inject; `--network=bridge|host|none`; smoke **DNS_OK** / **PUBLISH_OK**.
 
-- `--network=bridge|host|none` (engine default: bridge)
-- Rootless: prefer pure-Rust userspace; document any temporary helper
-- Exit: curl host→published port; DNS works inside container  
+Still open: rootless userspace net (M8.6); `-P` / EXPOSE auto-publish.
 
 Checkboxes: TODO **M8.1–M8.7**.
 
@@ -118,10 +148,8 @@ Checkboxes: TODO **M8.1–M8.7**.
 
 ## M9 — Volumes UX / compose (detail)
 
-- Named volumes + `-v`/`--mount` → OCI mounts
-- Compose-lite in **KDL** (services, build, ports, volumes, `depends_on`, nets)
-- `rustrun compose up|down|ps`
-- Optional importer from a minimal compose YAML fixture  
+- **Done:** named volumes + `-v` → OCI mounts; `compose.kdl` up|down|ps
+- Still open: `--mount`/tmpfs polish; YAML→KDL importer (M9.5)
 
 Checkboxes: TODO **M9.1–M9.5**.
 
@@ -129,10 +157,10 @@ Checkboxes: TODO **M9.1–M9.5**.
 
 ## M10 — Daemonless engine CLI (detail)
 
-Widen surface so common **Docker shell scripts** work with `rustrun` (or a
-compatibility shim): `ps`, `logs`, `stop`, `rm`, `exec`, `-d`, `-e`, `--name`,
-`--rm`, etc. Additive tests under `tests/engine/` — do **not** rewrite frozen
-OCI Python tests.
+**Done (core):** `ps`, `logs`, `stop`, `rm`, `inspect`, `-d`, `-e`, `-w`, `-u`,
+`--name`, `--entrypoint`, `--rm` in the default binary. Still open: engine
+`exec`/`kill`/`rename`/`--restart`, argv0 `docker` shim, curated `tests/engine/`
+corpus. Do **not** rewrite frozen OCI Python tests.
 
 Checkboxes: TODO **M10.1–M10.6**.
 

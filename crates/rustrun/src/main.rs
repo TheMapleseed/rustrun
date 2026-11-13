@@ -13,6 +13,9 @@ use crun_rs::{
     parse_manage_cgroups_mode, parse_network_lock_method, parse_page_server,
 };
 
+#[cfg(feature = "engine")]
+mod engine_cli;
+
 #[derive(Debug, Default)]
 struct GlobalOpts {
     root: Option<String>,
@@ -72,6 +75,8 @@ Commands:
   version                 Print package version
   help                    Show this help"
     );
+    #[cfg(feature = "engine")]
+    engine_cli::print_engine_usage_lines();
 }
 
 fn feature_tag_line() -> String {
@@ -87,6 +92,9 @@ fn feature_tag_line() -> String {
     }
     if cfg!(feature = "criu") {
         tags.push("+CRIU".into());
+    }
+    if cfg!(feature = "engine") {
+        tags.push("+ENGINE".into());
     }
     tags.push("+JSON_C".into());
     for t in crun_rs::HandlerManager::new().feature_tags() {
@@ -1813,6 +1821,13 @@ fn main() -> ExitCode {
         if rest.len() == 1 || rest.first().map(String::as_str) == Some("help") {
             print_usage();
             return ExitCode::SUCCESS;
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    if let Some(cmd) = rest.first().map(String::as_str) {
+        if let Some(code) = engine_cli::dispatch(&mut ctx, cmd, &rest[1..]) {
+            return code;
         }
     }
 
