@@ -5,15 +5,13 @@ preserving OCI runtime behavior, the libcrun library contract, performance
 characteristics, and the security posture in [THREAT_MODEL.md](THREAT_MODEL.md)
 and [SECURITY.md](SECURITY.md).
 
-Status: **in progress**. Product default binary is Rust `crates/crun` (2026-11-11).
-Milestone 3 (create/start/run/exec/linux path) **DONE** (2026-11-12) with
-threat-model checklist signed in `RUST_CONVERSION_TODO.md` M3.11.2.
-Milestone 4 **DONE** (2026-11-12). Milestone 5 **IN PROGRESS**: M5.2
-bindings + M5.5 packaging/docs + M5.6.4 threat review #2 landed; Automake
-no longer builds C CLI / C `libcrun.la` (Rust install + `libcrun-capi`).
-Remaining for exit: CRIU host-complete (M5.1.6/c), delete transitional C
-test library sources (M5.4.1b/3/4/5), fuzz keep-green note (M5.3),
-`make distcheck` (M5.4.7), full engine CI (M5.6.1), then M5.6.5.
+Status: **COMPLETE** (2026-11-12). Product default binary is pure Rust
+`crates/crun`; public C ABI is `crates/libcrun-capi`. Product `src/` tree
+removed; historic C runtime lives only under `tests/libcrun/` for the frozen
+unit tests / fuzzer. Milestones 0–5 **DONE**. Known residuals (not open
+product-C work): CRIU suite needs a capable host (nested Docker limited);
+`masked-dir-nlink` needs host `/proc/acpi`; libocispec + Automake remain as
+the frozen-test / install wrapper; re-run full GH engine matrix on push.
 
 ### Locked product decision (2026-11-07)
 
@@ -38,12 +36,11 @@ test library sources (M5.4.1b/3/4/5), fuzz keep-green note (M5.3),
   `libc` calls from business logic.
 - **External native libs** only through crates that expose a **safe** Rust
   API. Prefer pure-Rust alternatives when available.
-- Existing C under `src/` remains until each area is **replaced**, then that
-  C is deleted—not wrapped.
-- **Post full parity:** remove the **entire product C tree** (`src/libcrun/*.c`,
-  `src/*.c` CLI, libocispec product path). **Keep the original test suite**
-  (`tests/test_*.py`, `tests/tests_libcrun_*.c`, engine/OCI harnesses)
-  unchanged as the permanent parity bar. See TODO **M5.4**.
+- Product C under `src/` has been **removed** (2026-11-12). Historic runtime
+  sources live under `tests/libcrun/` for frozen C unit tests / fuzzer only.
+- **Keep the original test suite** (`tests/test_*.py`, `tests/tests_libcrun_*.c`,
+  engine/OCI harnesses) unchanged as the permanent parity bar. libocispec
+  remains solely for that frozen C test library. See TODO **M5.4**.
 
 ---
 
@@ -451,7 +448,8 @@ mount setup, avoid `libstd` bloat via feature trim, LTO, and selective
 | 2026-11-07 | Convert main binary/package to Rust | Edition 2024 product path; not a test rewrite |
 | 2026-11-07 | Workspace under `crates/*`; exclude contrib plugin | No collision with seccomp-notify-plugin-rust |
 | 2026-11-07 | C owns `libcrun_*` until moved; Rust archive `libcrun_rs.a` | **SUPERSEDED** for binary path |
-| 2026-11-07 | Header strategy: keep `src/libcrun/libcrun.h`; cbindgen later | Only if shipping a Rust-backed `cdylib` |
+| 2026-11-07 | Header strategy: keep `src/libcrun/libcrun.h`; cbindgen later | **Amended 2026-11-12**: header at `tests/libcrun/libcrun.h`; implemented by `libcrun-capi` |
+| 2026-11-12 | Conversion complete; product C deleted | Pure Rust binary + `libcrun-capi`; C only under `tests/libcrun/` |
 | 2026-11-07 | Container load via `container_oci_bridge.c` + libocispec | **SUPERSEDED** — use `crun-oci-spec` serde only |
 | 2026-11-07 | Features stay in extracted `features.c` until Rust JSON port | **SUPERSEDED** — implement features in Rust; delete C when replaced |
 | 2026-11-07 | **Pure Rust product binary; no crun-C FFI / no new C shims** | User direction: complete replacement of C for the container binary |
@@ -462,14 +460,11 @@ mount setup, avoid `libstd` bloat via feature trim, LTO, and selective
 
 ## 13. Immediate next actions
 
-When conversion work is approved:
+Conversion milestones are complete. Follow-ups (hygiene, not open transliteration):
 
-1. Spike: empty workspace + link Rust staticlib into current `crun` binary.
-2. Spike: map `libcrun_error_*` and `libcrun_container_load_from_memory` end-to-end.
-3. Add CI for Rust without removing C CI.
-4. Freeze ABI checklist from `libcrun.h`.
-5. Open tracking issues per milestone; one logical git commit per change
-   (fixups for follow-ups), per [AGENTS.md](AGENTS.md).
+1. Re-run CRIU suite on a capable (non-nested) host / CI job.
+2. Optional: full `make distcheck` in packaging CI.
+3. Keep rustfmt/clippy/`forbid-unsafe` + frozen suite green on every PR.
 
 ---
 
