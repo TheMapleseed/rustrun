@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustrun_image_store::ImageStore;
-use rustrun_registry::{AuthConfig, RegistryClient};
+use rustrun_registry::{AuthConfig, RegistriesConfig, RegistryClient};
 
 use crate::error::EngineError;
+use crate::state::RestartPolicy;
 
 /// Options for engine-mode `run`.
 #[derive(Debug, Clone, Default)]
@@ -23,8 +24,12 @@ pub struct EngineRunOptions {
     pub network: String,
     /// `-p` publish specs.
     pub publish: Vec<String>,
+    /// `-P` publish all EXPOSEd ports.
+    pub publish_all: bool,
     /// `-v` volume specs.
     pub volumes: Vec<String>,
+    /// `--mount` specs.
+    pub mounts: Vec<String>,
     /// Detach (`-d`).
     pub detach: bool,
     /// Extra env `KEY=VAL`.
@@ -35,6 +40,8 @@ pub struct EngineRunOptions {
     pub user: Option<String>,
     /// Entrypoint override.
     pub entrypoint: Option<Vec<String>>,
+    /// Restart policy.
+    pub restart: RestartPolicy,
 }
 
 /// Pull `image` into `store`.
@@ -43,7 +50,7 @@ pub fn pull_image(
     image: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<rustrun_registry::PullResult, EngineError> {
-    let client = RegistryClient::new(AuthConfig::default(), false);
+    let client = RegistryClient::from_config(AuthConfig::default(), RegistriesConfig::load_default());
     Ok(client.pull(store, image, progress)?)
 }
 
@@ -93,10 +100,13 @@ pub fn prepare_run(
     opts: &EngineRunOptions,
     progress: &mut dyn FnMut(&str),
 ) -> Result<PreparedRun, EngineError> {
-    use crate::bundle::materialize_bundle;
+    use crate::bundle::{image_exposed_ports, materialize_bundle};
     use crate::state::{ContainerRecord, ContainerStatus, ContainerStore, now_unix};
     use crate::volumes::{VolumeMount, VolumeStore, apply_volume_mounts};
-    use rustrun_net::{NetworkEngine, NetworkMode, PortPublish, apply_network_to_config};
+    use rustrun_net::{
+        NetworkEngine, NetworkMode, PortPublish, allocate_host_port, apply_network_to_config,
+        parse_expose_key,
+    };
 
     let needs_pull = opts.pull || store_missing(store, image);
     if needs_pull {
@@ -117,20 +127,60 @@ pub fn prepare_run(
         .unwrap_or_else(|| format!("rustrun-{}", short_id()));
     let name = opts.name.clone().unwrap_or_else(|| id.clone());
 
-    let mode = NetworkMode::parse(if opts.network.is_empty() {
-        "bridge"
+    let cstore = ContainerStore::open(store.root())?;
+    if cstore.name_exists(&name, None)? {
+        return Err(EngineError::Msg(format!(
+            "container name `{name}` already in use"
+        )));
+    }
+
+    let mut network = if opts.network.is_empty() {
+        "bridge".to_string()
     } else {
-        &opts.network
-    })?;
+        opts.network.clone()
+    };
+    // Rootless: bridge needs CAP_NET_ADMIN; fall back to pasta or host.
+    if network == "bridge" && !running_as_root() {
+        if pasta_available() {
+            progress("rootless: using pasta instead of bridge");
+            network = "pasta".into();
+        } else {
+            progress("rootless: pasta not found; using --network=host");
+            network = "host".into();
+        }
+    }
+
+    let mode = NetworkMode::parse(&network)?;
     let mut ports = Vec::new();
+    let mut publish_specs = opts.publish.clone();
     for p in &opts.publish {
         ports.push(PortPublish::parse(p)?);
+    }
+    if opts.publish_all {
+        for key in image_exposed_ports(store, image)? {
+            let (cport, proto) = parse_expose_key(&key)?;
+            let mapped = allocate_host_port(store.root(), cport, proto)?;
+            publish_specs.push(format!(
+                "{}:{}/{}",
+                mapped.host_port,
+                mapped.container_port,
+                mapped.protocol.as_str()
+            ));
+            progress(&format!(
+                "publish-all {} -> {}:{}",
+                key, mapped.host_port, mapped.container_port
+            ));
+            ports.push(mapped);
+        }
     }
 
     let vol_store = VolumeStore::open(store.root())?;
     let mut mounts = Vec::new();
     for v in &opts.volumes {
         mounts.push(VolumeMount::parse(v, &vol_store)?);
+    }
+    for m in &opts.mounts {
+        mounts.push(VolumeMount::parse_mount(m, &vol_store)?);
     }
 
     let net_engine = NetworkEngine::open(store.root())?;
@@ -155,22 +205,28 @@ pub fn prepare_run(
         id: id.clone(),
         name: name.clone(),
         image: image.to_string(),
+        command: cmd.to_vec(),
         status: ContainerStatus::Created,
         pid: None,
         bundle: bundle.path.clone(),
         log_path: log_path.clone(),
-        network: if opts.network.is_empty() {
-            "bridge".into()
-        } else {
-            opts.network.clone()
-        },
-        publish: opts.publish.clone(),
+        network,
+        publish: publish_specs,
         volumes: opts.volumes.clone(),
+        mounts: opts.mounts.clone(),
         created_unix: now_unix(),
         exit_code: None,
         rm: opts.rm,
+        restart_policy: opts.restart.clone(),
+        stopped_by_user: false,
+        publish_all: opts.publish_all,
+        env: opts.env.clone(),
+        workdir: opts.workdir.clone(),
+        user: opts.user.clone(),
+        entrypoint: opts.entrypoint.clone(),
+        restart_count: 0,
     };
-    ContainerStore::open(store.root())?.save(&rec)?;
+    cstore.save(&rec)?;
 
     Ok(PreparedRun {
         id,
@@ -181,6 +237,42 @@ pub fn prepare_run(
         store_root: store.root().to_path_buf(),
         net_teardown_id: net.container_id,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn running_as_root() -> bool {
+    // Prefer /proc to avoid a libc dependency in the forbid(unsafe_code) crate.
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                if parts.next() == Some("0") {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn pasta_available() -> bool {
+    PathBuf::from("/usr/bin/pasta").is_file()
+        || PathBuf::from("/usr/local/bin/pasta").is_file()
+        || which("pasta")
+}
+
+#[cfg(target_os = "linux")]
+fn which(bin: &str) -> bool {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            if PathBuf::from(dir).join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -253,7 +345,7 @@ pub fn run_image(
         rec.status = ContainerStatus::Running;
         rec.pid = Some(pid);
         cstore.save(&rec)?;
-        println!("{}", prepared.id);
+        println!("{}", prepared.name);
         return Ok(0);
     }
 

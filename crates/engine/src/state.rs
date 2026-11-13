@@ -17,11 +17,57 @@ pub enum ContainerStatus {
     Exited,
 }
 
+/// Docker/Podman-compatible restart policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    #[default]
+    No,
+    Always,
+    OnFailure,
+    UnlessStopped,
+}
+
+impl RestartPolicy {
+    pub fn parse(s: &str) -> Result<Self, EngineError> {
+        match s {
+            "no" | "" => Ok(Self::No),
+            "always" => Ok(Self::Always),
+            "on-failure" => Ok(Self::OnFailure),
+            "unless-stopped" => Ok(Self::UnlessStopped),
+            other => Err(EngineError::Msg(format!(
+                "invalid --restart `{other}` (no|always|on-failure|unless-stopped)"
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Always => "always",
+            Self::OnFailure => "on-failure",
+            Self::UnlessStopped => "unless-stopped",
+        }
+    }
+
+    /// Whether the container should be restarted after `exit_code`.
+    pub fn should_restart(&self, exit_code: i32, stopped_by_user: bool) -> bool {
+        match self {
+            Self::No => false,
+            Self::Always => !stopped_by_user,
+            Self::OnFailure => !stopped_by_user && exit_code != 0,
+            Self::UnlessStopped => !stopped_by_user,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerRecord {
     pub id: String,
     pub name: String,
     pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
     pub status: ContainerStatus,
     pub pid: Option<i32>,
     pub bundle: PathBuf,
@@ -29,9 +75,27 @@ pub struct ContainerRecord {
     pub network: String,
     pub publish: Vec<String>,
     pub volumes: Vec<String>,
+    #[serde(default)]
+    pub mounts: Vec<String>,
     pub created_unix: u64,
     pub exit_code: Option<i32>,
     pub rm: bool,
+    #[serde(default)]
+    pub restart_policy: RestartPolicy,
+    #[serde(default)]
+    pub stopped_by_user: bool,
+    #[serde(default)]
+    pub publish_all: bool,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
+    #[serde(default)]
+    pub restart_count: u32,
 }
 
 pub struct ContainerStore {
@@ -105,6 +169,34 @@ impl ContainerStore {
         }
         out.sort_by(|a, b| b.created_unix.cmp(&a.created_unix));
         Ok(out)
+    }
+
+    pub fn name_exists(&self, name: &str, except_id: Option<&str>) -> Result<bool, EngineError> {
+        for r in self.list()? {
+            if r.name == name && except_id != Some(r.id.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn rename(&self, id_or_name: &str, new_name: &str) -> Result<ContainerRecord, EngineError> {
+        if new_name.is_empty()
+            || !new_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err(EngineError::Msg(format!("invalid container name `{new_name}`")));
+        }
+        let mut rec = self.load(id_or_name)?;
+        if self.name_exists(new_name, Some(&rec.id))? {
+            return Err(EngineError::Msg(format!(
+                "container name `{new_name}` already in use"
+            )));
+        }
+        rec.name = new_name.to_string();
+        self.save(&rec)?;
+        Ok(rec)
     }
 
     pub fn remove(&self, id: &str) -> Result<(), EngineError> {

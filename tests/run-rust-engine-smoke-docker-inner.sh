@@ -137,4 +137,27 @@ EOF
 ( cd /tmp && "$BIN" compose -f /tmp/compose.kdl down )
 echo COMPOSE_OK
 
+echo "==> mount tmpfs + kill/rename"
+"$BIN" --no-new-keyring run --rm --network=host \
+  --mount type=tmpfs,target=/mnttmp,tmpfs-size=8m \
+  alpine:latest /bin/sh -c 'mount | grep -q /mnttmp && echo hi > /mnttmp/x && cat /mnttmp/x' | grep -q hi
+"$BIN" --no-new-keyring run -d --name smoke-kr --network=host alpine:latest /bin/sleep 60
+sleep 1
+"$BIN" rename smoke-kr smoke-kr2
+"$BIN" kill -s TERM smoke-kr2
+sleep 1
+"$BIN" rm -f smoke-kr2
+echo KILL_RENAME_OK
+
+echo "==> yaml compose convert"
+cat >/tmp/c.yml <<'EOF'
+services:
+  y:
+    image: alpine:latest
+    command: ["/bin/true"]
+    network_mode: host
+EOF
+"$BIN" compose -f /tmp/c.yml convert | grep -q 'service "y"'
+echo YAML_OK
+
 echo "==> engine smoke OK"

@@ -3,13 +3,15 @@
 
 use std::process::ExitCode;
 
-use crun_rs::RuntimeContext;
+use crun_rs::{ExecOptions, RuntimeContext, oci_spec::Process};
 use rustrun_engine::{
-    EngineRunOptions, ImageStore, VolumeStore, default_store_root, find_compose_file, load_compose,
-    print_ps, pull_image, read_logs,
+    EngineRunOptions, ImageStore, RestartPolicy, VolumeStore, default_store_root,
+    find_compose_file, load_compose, print_ps, pull_image, read_logs, rename_container, yaml_to_kdl,
 };
 #[cfg(target_os = "linux")]
-use rustrun_engine::{remove_container, run_image, run_shim, stop_container};
+use rustrun_engine::{
+    exec_container, kill_container, remove_container, run_image, run_shim, stop_container,
+};
 
 pub fn print_engine_usage_lines() {
     println!(
@@ -20,13 +22,16 @@ pub fn print_engine_usage_lines() {
   tag SOURCE TARGET       Add a tag
   inspect NAME            Image or container JSON
   build -t NAME PATH      Build from Containerfile/Dockerfile
-  run [OPTS] IMAGE [CMD]  Run image (--rm -d -p -v --network -e -w --name)
+  run [OPTS] IMAGE [CMD]  Run image (--rm -d -p -P -v --mount --network -e -w --name --restart)
   ps [-a]                 List containers
   logs [-f] NAME          Container logs
   stop NAME               Stop container
+  kill [-s SIG] NAME      Signal container
+  rename OLD NEW          Rename container
+  exec NAME CMD…          Exec into running container
   rm [-f] NAME…           Remove container
   volume create|ls|rm     Named volumes
-  compose up|down|ps      KDL compose-lite
+  compose up|down|ps|convert   KDL compose-lite (YAML import via convert)
   _shim …                 Internal detach supervisor"
     );
 }
@@ -42,6 +47,9 @@ pub fn dispatch(ctx: &mut RuntimeContext, cmd: &str, args: &[String]) -> Option<
         "ps" if is_engine_ps(args) => Some(cmd_ps(args)),
         "logs" => Some(cmd_logs(args)),
         "stop" => Some(cmd_stop(ctx, args)),
+        "kill" if is_engine_name(args) => Some(cmd_kill(ctx, args)),
+        "rename" => Some(cmd_rename(args)),
+        "exec" if is_engine_name(args) => Some(cmd_exec(ctx, args)),
         "rm" => Some(cmd_rm(ctx, args)),
         "volume" => Some(cmd_volume(args)),
         "compose" => Some(cmd_compose(ctx, args)),
@@ -49,6 +57,32 @@ pub fn dispatch(ctx: &mut RuntimeContext, cmd: &str, args: &[String]) -> Option<
         "run" if is_engine_run(args) => Some(cmd_engine_run(ctx, args)),
         _ => None,
     }
+}
+
+fn is_engine_name(args: &[String]) -> bool {
+    let mut i = 0;
+    let mut name = None;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-s" | "--signal" => i += 2,
+            s if s.starts_with("--signal=") || s == "-a" || s == "--all" || s == "-t" || s == "--tty"
+                || s == "-i" || s == "--interactive" || s == "-it" || s == "-ti" =>
+            {
+                i += 1;
+            }
+            s if s.starts_with('-') => i += 1,
+            _ => {
+                name = Some(args[i].as_str());
+                break;
+            }
+        }
+    }
+    let Some(name) = name else {
+        return false;
+    };
+    rustrun_engine::ContainerStore::open(default_store_root())
+        .and_then(|s| s.load(name).map(|_| ()))
+        .is_ok()
 }
 
 fn open_store() -> Result<ImageStore, String> {
@@ -348,6 +382,148 @@ fn cmd_logs(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_kill(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
+    let mut signal = "KILL".to_string();
+    let mut all = false;
+    let mut name = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-s" | "--signal" => {
+                if i + 1 >= args.len() {
+                    eprintln!("rustrun kill: -s needs a signal");
+                    return ExitCode::from(1);
+                }
+                signal = args[i + 1].clone();
+                i += 2;
+            }
+            s if s.starts_with("--signal=") => {
+                signal = s["--signal=".len()..].to_string();
+                i += 1;
+            }
+            "-a" | "--all" => {
+                all = true;
+                i += 1;
+            }
+            s if !s.starts_with('-') => {
+                name = Some(args[i].clone());
+                i += 1;
+            }
+            other => {
+                eprintln!("rustrun kill: unknown `{other}`");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let Some(name) = name else {
+        eprintln!("rustrun kill: missing NAME");
+        return ExitCode::from(1);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        match kill_container(ctx, &store_root(), &name, &signal, all) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rustrun kill: {e}");
+                ExitCode::from(1)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, name, signal, all);
+        eprintln!("rustrun kill: Linux only");
+        ExitCode::from(1)
+    }
+}
+
+fn cmd_rename(args: &[String]) -> ExitCode {
+    let positional: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    if positional.len() != 2 {
+        eprintln!("rustrun rename: usage: rename OLD NEW");
+        return ExitCode::from(1);
+    }
+    match rename_container(&store_root(), positional[0], positional[1]) {
+        Ok(n) => {
+            println!("{n}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rustrun rename: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_exec(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
+    let mut i = 0;
+    let mut tty = false;
+    let mut interactive = false;
+    let mut name = None;
+    let mut cmd = Vec::new();
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" | "--tty" => {
+                tty = true;
+                i += 1;
+            }
+            "-i" | "--interactive" => {
+                interactive = true;
+                i += 1;
+            }
+            "-it" | "-ti" => {
+                tty = true;
+                interactive = true;
+                i += 1;
+            }
+            s if !s.starts_with('-') && name.is_none() => {
+                name = Some(args[i].clone());
+                i += 1;
+            }
+            _ => {
+                cmd.extend_from_slice(&args[i..]);
+                break;
+            }
+        }
+    }
+    let _ = interactive;
+    let Some(name) = name else {
+        eprintln!("rustrun exec: missing NAME");
+        return ExitCode::from(1);
+    };
+    if cmd.is_empty() {
+        eprintln!("rustrun exec: missing COMMAND");
+        return ExitCode::from(1);
+    }
+    let process = Process {
+        args: Some(cmd),
+        terminal: Some(tty),
+        ..Process::default()
+    };
+    let opts = ExecOptions {
+        process: Some(process),
+        tty,
+        ..ExecOptions::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        match exec_container(ctx, &store_root(), &name, &opts) {
+            Ok(code) if code < 0 => ExitCode::from(1),
+            Ok(code) => ExitCode::from(code.min(255) as u8),
+            Err(e) => {
+                eprintln!("rustrun exec: {e}");
+                ExitCode::from(1)
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, name, opts);
+        eprintln!("rustrun exec: Linux only");
+        ExitCode::from(1)
+    }
+}
+
 fn cmd_stop(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
     let Some(name) = args.iter().find(|a| !a.starts_with('-')) else {
         eprintln!("rustrun stop: missing NAME");
@@ -484,7 +660,7 @@ fn cmd_compose(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
                 file = Some(std::path::PathBuf::from(&s["--file=".len()..]));
                 i += 1;
             }
-            "up" | "down" | "ps" if sub.is_none() => {
+            "up" | "down" | "ps" | "convert" if sub.is_none() => {
                 sub = Some(args[i].clone());
                 i += 1;
             }
@@ -495,7 +671,7 @@ fn cmd_compose(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
         }
     }
     let Some(sub) = sub else {
-        eprintln!("rustrun compose: up|down|ps");
+        eprintln!("rustrun compose: up|down|ps|convert");
         return ExitCode::from(1);
     };
     let file = file.or_else(|| find_compose_file(std::path::Path::new(".")));
@@ -511,6 +687,26 @@ fn cmd_compose(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
         }
     };
     match sub.as_str() {
+        "convert" => {
+            let src = file;
+            let text = match std::fs::read_to_string(&src) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("rustrun compose convert: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match yaml_to_kdl(&text) {
+                Ok(kdl) => {
+                    print!("{kdl}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("rustrun compose convert: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "ps" => cmd_ps(&["-a".into()]),
         "up" => {
             let store = match open_store() {
@@ -706,6 +902,10 @@ fn cmd_engine_run(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
                 opts.publish.push(s["--publish=".len()..].to_string());
                 i += 1;
             }
+            "-P" | "--publish-all" => {
+                opts.publish_all = true;
+                i += 1;
+            }
             "-v" | "--volume" => {
                 if i + 1 >= args.len() {
                     eprintln!("rustrun run: -v needs a value");
@@ -716,6 +916,42 @@ fn cmd_engine_run(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
             }
             s if s.starts_with("--volume=") => {
                 opts.volumes.push(s["--volume=".len()..].to_string());
+                i += 1;
+            }
+            "--mount" => {
+                if i + 1 >= args.len() {
+                    eprintln!("rustrun run: --mount needs a value");
+                    return ExitCode::from(1);
+                }
+                opts.mounts.push(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--mount=") => {
+                opts.mounts.push(s["--mount=".len()..].to_string());
+                i += 1;
+            }
+            "--restart" => {
+                if i + 1 >= args.len() {
+                    eprintln!("rustrun run: --restart needs a value");
+                    return ExitCode::from(1);
+                }
+                match RestartPolicy::parse(&args[i + 1]) {
+                    Ok(p) => opts.restart = p,
+                    Err(e) => {
+                        eprintln!("rustrun run: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
+                i += 2;
+            }
+            s if s.starts_with("--restart=") => {
+                match RestartPolicy::parse(&s["--restart=".len()..]) {
+                    Ok(p) => opts.restart = p,
+                    Err(e) => {
+                        eprintln!("rustrun run: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
                 i += 1;
             }
             "-e" | "--env" => {
@@ -823,8 +1059,11 @@ pub fn is_engine_run(args: &[String]) -> bool {
                 | "--detach"
                 | "-p"
                 | "--publish"
+                | "-P"
+                | "--publish-all"
                 | "-v"
                 | "--volume"
+                | "--mount"
                 | "--network"
                 | "-e"
                 | "--env"
@@ -833,13 +1072,16 @@ pub fn is_engine_run(args: &[String]) -> bool {
                 | "-u"
                 | "--user"
                 | "--entrypoint"
+                | "--restart"
         ) || a.starts_with("--name=")
             || a.starts_with("--publish=")
             || a.starts_with("--volume=")
+            || a.starts_with("--mount=")
             || a.starts_with("--network=")
             || a.starts_with("--env=")
             || a.starts_with("--workdir=")
             || a.starts_with("--user=")
+            || a.starts_with("--restart=")
         {
             return true;
         }

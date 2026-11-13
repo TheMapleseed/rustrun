@@ -12,10 +12,12 @@ mod error;
 mod exec;
 mod ipam;
 mod nat;
+mod portalloc;
 mod publish;
 mod setup;
 
 pub use error::NetError;
 pub use ipam::{default_subnet, state_dir};
+pub use portalloc::{allocate_host_port, parse_expose_key};
 pub use publish::{PortPublish, Proto};
 pub use setup::{ContainerNet, NetworkEngine, NetworkMode, apply_network_to_config, netns_name};

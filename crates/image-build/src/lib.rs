@@ -125,7 +125,13 @@ pub fn build_image(
             }
             Instruction::Run(cmd) if started => {
                 progress(&format!("RUN {cmd}"));
-                run_in_rootfs(&rootfs, &cfg, cmd, progress)?;
+                let cache_key = layer_cache_key("RUN", cmd, &cfg);
+                if try_restore_layer_cache(store, &cache_key, &rootfs, progress)? {
+                    // cached
+                } else {
+                    run_in_rootfs(store, &work, &rootfs, &cfg, cmd, progress)?;
+                    let _ = save_layer_cache(store, &cache_key, &rootfs);
+                }
             }
             Instruction::Copy {
                 sources,
@@ -268,15 +274,92 @@ fn ensure_image(
     Ok(())
 }
 
+fn layer_cache_key(kind: &str, body: &str, cfg: &ImageBuildConfig) -> String {
+    let mut h = Sha256::new();
+    h.update(kind.as_bytes());
+    h.update(b"\0");
+    h.update(body.as_bytes());
+    h.update(b"\0");
+    h.update(cfg.workdir.to_string_lossy().as_bytes());
+    for (k, v) in &cfg.env {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+        h.update(b"\0");
+    }
+    hex::encode(h.finalize())
+}
+
+fn cache_blob_path(store: &ImageStore, key: &str) -> PathBuf {
+    store.root().join("build-cache").join(format!("{key}.tar.gz"))
+}
+
+fn try_restore_layer_cache(
+    store: &ImageStore,
+    key: &str,
+    rootfs: &Path,
+    progress: &mut dyn FnMut(&str),
+) -> Result<bool, BuildError> {
+    let path = cache_blob_path(store, key);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    progress(&format!("cache hit {key}"));
+    if rootfs.exists() {
+        fs::remove_dir_all(rootfs)?;
+    }
+    fs::create_dir_all(rootfs)?;
+    let file = fs::File::open(&path)?;
+    let dec = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(dec);
+    archive.unpack(rootfs)?;
+    Ok(true)
+}
+
+fn save_layer_cache(store: &ImageStore, key: &str, rootfs: &Path) -> Result<(), BuildError> {
+    let dir = store.root().join("build-cache");
+    fs::create_dir_all(&dir)?;
+    let path = cache_blob_path(store, key);
+    let tmp = path.with_extension("tmp");
+    {
+        let file = fs::File::create(&tmp)?;
+        let enc = GzEncoder::new(file, Compression::fast());
+        let mut builder = Builder::new(enc);
+        builder.append_dir_all(".", rootfs)?;
+        let enc = builder.into_inner()?;
+        enc.finish()?;
+    }
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
 fn run_in_rootfs(
+    store: &ImageStore,
+    work: &Path,
     rootfs: &Path,
     cfg: &ImageBuildConfig,
     cmd: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), BuildError> {
-    // Prefer a chroot+shell helper for build RUNs so we do not require a full
-    // OCI create path during nested CI. On systems where chroot works as root
-    // this is enough for alpine-based builds.
+    let mode = std::env::var("RUSTRUN_BUILD_RUN").unwrap_or_else(|_| "auto".into());
+    if mode == "oci" || mode == "auto" {
+        match run_via_oci(store, work, rootfs, cfg, cmd, progress) {
+            Ok(()) => return Ok(()),
+            Err(e) if mode == "oci" => return Err(e),
+            Err(e) => {
+                progress(&format!("OCI RUN failed ({e}); falling back to chroot"));
+            }
+        }
+    }
+    run_via_chroot(rootfs, cfg, cmd, progress)
+}
+
+fn run_via_chroot(
+    rootfs: &Path,
+    cfg: &ImageBuildConfig,
+    cmd: &str,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), BuildError> {
     let shell_cmd = format!("cd {} && {cmd}", cfg.workdir.display());
     let mut command = Command::new("chroot");
     command.arg(rootfs).arg("/bin/sh").arg("-c").arg(&shell_cmd);
@@ -293,6 +376,102 @@ fn run_in_rootfs(
         });
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_via_oci(
+    _store: &ImageStore,
+    work: &Path,
+    rootfs: &Path,
+    cfg: &ImageBuildConfig,
+    cmd: &str,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), BuildError> {
+    use rustrun_engine::EngineError;
+
+    let bundle = work.join(format!("run-bundle-{}", short_id()));
+    fs::create_dir_all(&bundle)?;
+    // Move rootfs into bundle for OCI run, then move back.
+    let bundle_rootfs = bundle.join("rootfs");
+    if bundle_rootfs.exists() {
+        fs::remove_dir_all(&bundle_rootfs)?;
+    }
+    // Prefer rename; fall back to copy if cross-device.
+    if fs::rename(rootfs, &bundle_rootfs).is_err() {
+        copy_dir_recursive(rootfs, &bundle_rootfs)?;
+        fs::remove_dir_all(rootfs)?;
+    }
+
+    let shell_cmd = format!("cd {} && {cmd}", cfg.workdir.display());
+    let mut config: serde_json::Value = serde_json::from_str(&crun_rs::default_spec_json(true, true))
+        .map_err(|e| BuildError::Msg(e.to_string()))?;
+    if let Some(process) = config.get_mut("process") {
+        process["terminal"] = json!(false);
+        process["args"] = json!(["/bin/sh", "-c", shell_cmd]);
+        process["cwd"] = json!("/");
+        process["env"] = json!(cfg.env_strings());
+        if let Some(user) = &cfg.user {
+            if let Ok(uid) = user.parse::<u32>() {
+                process["user"] = json!({ "uid": uid, "gid": uid });
+            }
+        }
+    }
+    if let Some(root) = config.get_mut("root") {
+        root["path"] = json!("rootfs");
+        root["readonly"] = json!(false);
+    }
+    // Prefer host network + loose namespaces for build RUNs.
+    if let Some(linux) = config.get_mut("linux") {
+        if let Some(ns) = linux.get_mut("namespaces").and_then(|n| n.as_array_mut()) {
+            ns.retain(|n| {
+                !matches!(
+                    n.get("type").and_then(|t| t.as_str()),
+                    Some("network" | "user")
+                )
+            });
+        }
+    }
+    fs::write(
+        bundle.join("config.json"),
+        serde_json::to_vec_pretty(&config)?,
+    )?;
+
+    let id = format!("build-{}", short_id());
+    progress(&format!("OCI RUN: {shell_cmd}"));
+    let ctx = crun_rs::RuntimeContext {
+        force_no_cgroup: true,
+        ..crun_rs::RuntimeContext::default()
+    };
+    let code = ctx
+        .run(&id, &bundle.to_string_lossy())
+        .map_err(|e| BuildError::Engine(EngineError::Runtime(e.to_string())))?;
+    let _ = ctx.delete(&id, true);
+    if code != 0 {
+        // Move rootfs back even on failure so the caller can inspect.
+        let _ = fs::rename(&bundle_rootfs, rootfs);
+        let _ = fs::remove_dir_all(&bundle);
+        return Err(BuildError::RunFailed {
+            status: code,
+            detail: format!("OCI RUN exited {code}"),
+        });
+    }
+    if fs::rename(&bundle_rootfs, rootfs).is_err() {
+        copy_dir_recursive(&bundle_rootfs, rootfs)?;
+    }
+    let _ = fs::remove_dir_all(&bundle);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_via_oci(
+    _store: &ImageStore,
+    _work: &Path,
+    _rootfs: &Path,
+    _cfg: &ImageBuildConfig,
+    _cmd: &str,
+    _progress: &mut dyn FnMut(&str),
+) -> Result<(), BuildError> {
+    Err(BuildError::Msg("OCI RUN is Linux-only".into()))
 }
 
 fn copy_into_rootfs(

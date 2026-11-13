@@ -177,7 +177,15 @@ fn split_args(s: &str) -> Vec<String> {
 }
 
 pub fn find_compose_file(dir: &Path) -> Option<PathBuf> {
-    for name in ["compose.kdl", "rustrun-compose.kdl", "Compose.kdl"] {
+    for name in [
+        "compose.kdl",
+        "rustrun-compose.kdl",
+        "Compose.kdl",
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    ] {
         let p = dir.join(name);
         if p.is_file() {
             return Some(p);
@@ -188,7 +196,161 @@ pub fn find_compose_file(dir: &Path) -> Option<PathBuf> {
 
 pub fn load_compose(path: &Path) -> Result<ComposeFile, EngineError> {
     let text = fs::read_to_string(path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "yml" | "yaml") {
+        let kdl = yaml_to_kdl(&text)?;
+        return parse_kdl(&kdl);
+    }
     parse_kdl(&text)
+}
+
+/// Translate a minimal `docker-compose.yml` subset into compose-lite KDL.
+///
+/// Supports top-level `services:` with `image`, `command`, `ports`, `volumes`,
+/// `environment`, `depends_on`, `network_mode` / `networks` (first name).
+pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
+    let mut out = String::new();
+    let mut in_services = false;
+    let mut current: Option<String> = None;
+    let mut body: Vec<String> = Vec::new();
+
+    let flush = |name: &str, body: &[String], out: &mut String| {
+        if name.is_empty() {
+            return;
+        }
+        out.push_str(&format!("service \"{name}\" {{\n"));
+        for line in body {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    };
+
+    for raw in yaml.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        let t = line.trim();
+
+        if indent == 0 && t.starts_with("services:") {
+            in_services = true;
+            continue;
+        }
+        if !in_services {
+            continue;
+        }
+        if indent == 0 && !t.starts_with(' ') && t.ends_with(':') && t != "services:" {
+            // left services block
+            if let Some(name) = current.take() {
+                flush(&name, &body, &mut out);
+                body.clear();
+            }
+            in_services = false;
+            continue;
+        }
+
+        if indent == 2 && t.ends_with(':') && !t.contains(' ') {
+            if let Some(name) = current.take() {
+                flush(&name, &body, &mut out);
+                body.clear();
+            }
+            current = Some(t.trim_end_matches(':').to_string());
+            continue;
+        }
+
+        if current.is_none() {
+            continue;
+        }
+
+        if indent >= 4 {
+            if let Some(rest) = t.strip_prefix("image:") {
+                body.push(format!("  image \"{}\"", unquote_yaml(rest.trim())));
+            } else if let Some(rest) = t.strip_prefix("command:") {
+                let cmd = unquote_yaml(rest.trim());
+                if cmd.starts_with('[') {
+                    // JSON-ish list: ["a","b"]
+                    let inner = cmd.trim_matches(|c| c == '[' || c == ']');
+                    let args: Vec<String> = inner
+                        .split(',')
+                        .map(|s| format!("\"{}\"", unquote_yaml(s.trim())))
+                        .collect();
+                    body.push(format!("  command {}", args.join(" ")));
+                } else {
+                    body.push(format!("  command \"{cmd}\""));
+                }
+            } else if let Some(rest) = t.strip_prefix("network_mode:") {
+                body.push(format!("  network \"{}\"", unquote_yaml(rest.trim())));
+            } else if t.starts_with("- ") && body.last().is_some_and(|l| l.contains("port ")) {
+                // continuation handled below via ports: list
+            } else if t == "ports:" || t == "volumes:" || t == "environment:" || t == "depends_on:"
+            {
+                // list header; items on following lines
+                body.push(format!("  # {t}"));
+            } else if let Some(item) = t.strip_prefix("- ") {
+                let item = unquote_yaml(item.trim());
+                if let Some(last) = body.last() {
+                    if last.contains("# ports:") || last.trim_start().starts_with("port ") {
+                        if last.contains("# ports:") {
+                            body.pop();
+                        }
+                        body.push(format!("  port \"{item}\""));
+                    } else if last.contains("# volumes:") || last.trim_start().starts_with("volume ")
+                    {
+                        if last.contains("# volumes:") {
+                            body.pop();
+                        }
+                        body.push(format!("  volume \"{item}\""));
+                    } else if last.contains("# depends_on:")
+                        || last.trim_start().starts_with("depends_on ")
+                    {
+                        if last.contains("# depends_on:") {
+                            body.pop();
+                        }
+                        body.push(format!("  depends_on \"{item}\""));
+                    } else if last.contains("# environment:") || last.trim_start().starts_with("env ")
+                    {
+                        if last.contains("# environment:") {
+                            body.pop();
+                        }
+                        body.push(format!("  env \"{item}\""));
+                    }
+                }
+            } else if let Some((k, v)) = t.split_once(':') {
+                if body.last().is_some_and(|l| l.contains("# environment:")) {
+                    body.pop();
+                    body.push(format!(
+                        "  env \"{}={}\"",
+                        k.trim(),
+                        unquote_yaml(v.trim())
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(name) = current.take() {
+        flush(&name, &body, &mut out);
+    }
+    if out.is_empty() {
+        return Err(EngineError::Msg(
+            "yaml compose: no services found (need top-level services:)".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn unquote_yaml(s: &str) -> String {
+    let s = s.trim();
+    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +373,24 @@ service "web" {
         assert_eq!(f.services[0].name, "web");
         assert_eq!(f.services[0].image.as_deref(), Some("alpine:latest"));
         assert_eq!(f.services[0].ports, vec!["8080:80"]);
+    }
+
+    #[test]
+    fn yaml_to_kdl_basic() {
+        let y = r#"
+services:
+  web:
+    image: alpine:latest
+    command: ["/bin/sleep", "10"]
+    network_mode: host
+    ports:
+      - "8080:80"
+"#;
+        let k = yaml_to_kdl(y).unwrap();
+        assert!(k.contains("service \"web\""));
+        assert!(k.contains("image \"alpine:latest\""));
+        assert!(k.contains("port \"8080:80\""));
+        let f = parse_kdl(&k).unwrap();
+        assert_eq!(f.services.len(), 1);
     }
 }

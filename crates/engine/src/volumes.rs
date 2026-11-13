@@ -1,4 +1,4 @@
-//! Named volumes for engine `-v` / `volume` commands.
+//! Named volumes and `--mount` / `-v` for engine run.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,16 +71,27 @@ fn validate_name(name: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
-/// Parse Docker-style `-v` specs into (host_or_vol, container_path, read_only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountKind {
+    Bind,
+    Volume,
+    Tmpfs,
+}
+
+/// Parsed `-v` / `--mount` into an OCI mount.
 #[derive(Debug, Clone)]
 pub struct VolumeMount {
-    pub source: PathBuf,
+    pub kind: MountKind,
+    pub source: Option<PathBuf>,
     pub destination: String,
     pub read_only: bool,
     pub named: Option<String>,
+    pub tmpfs_size: Option<String>,
+    pub tmpfs_mode: Option<String>,
 }
 
 impl VolumeMount {
+    /// Docker-style `-v` specs.
     pub fn parse(spec: &str, vols: &VolumeStore) -> Result<Self, EngineError> {
         let (spec, read_only) = if let Some(rest) = spec.strip_suffix(":ro") {
             (rest, true)
@@ -92,14 +103,16 @@ impl VolumeMount {
         let parts: Vec<&str> = spec.splitn(2, ':').collect();
         match parts.as_slice() {
             [dest] => {
-                // anonymous volume
                 let name = format!("anon-{}", crate::state::now_unix());
                 let source = vols.ensure(&name)?;
                 Ok(Self {
-                    source,
+                    kind: MountKind::Volume,
+                    source: Some(source),
                     destination: (*dest).to_string(),
                     read_only,
                     named: Some(name),
+                    tmpfs_size: None,
+                    tmpfs_mode: None,
                 })
             }
             [src, dest] => {
@@ -109,27 +122,117 @@ impl VolumeMount {
                         fs::create_dir_all(&source)?;
                     }
                     Ok(Self {
-                        source,
+                        kind: MountKind::Bind,
+                        source: Some(source),
                         destination: (*dest).to_string(),
                         read_only,
                         named: None,
+                        tmpfs_size: None,
+                        tmpfs_mode: None,
                     })
                 } else {
                     let source = vols.ensure(src)?;
                     Ok(Self {
-                        source,
+                        kind: MountKind::Volume,
+                        source: Some(source),
                         destination: (*dest).to_string(),
                         read_only,
                         named: Some((*src).to_string()),
+                        tmpfs_size: None,
+                        tmpfs_mode: None,
                     })
                 }
             }
             _ => Err(EngineError::Msg(format!("invalid -v spec `{spec}`"))),
         }
     }
+
+    /// Docker-style `--mount type=bind,source=...,target=...`.
+    pub fn parse_mount(spec: &str, vols: &VolumeStore) -> Result<Self, EngineError> {
+        let mut kind = None;
+        let mut source = None;
+        let mut target = None;
+        let mut read_only = false;
+        let mut tmpfs_size = None;
+        let mut tmpfs_mode = None;
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = part.split_once('=') {
+                match k {
+                    "type" => {
+                        kind = Some(match v {
+                            "bind" => MountKind::Bind,
+                            "volume" => MountKind::Volume,
+                            "tmpfs" => MountKind::Tmpfs,
+                            other => {
+                                return Err(EngineError::Msg(format!(
+                                    "unsupported --mount type `{other}`"
+                                )));
+                            }
+                        });
+                    }
+                    "source" | "src" => source = Some(v.to_string()),
+                    "target" | "dst" | "destination" => target = Some(v.to_string()),
+                    "readonly" | "ro" => read_only = v != "false" && v != "0",
+                    "tmpfs-size" | "size" => tmpfs_size = Some(v.to_string()),
+                    "tmpfs-mode" | "mode" => tmpfs_mode = Some(v.to_string()),
+                    _ => {}
+                }
+            } else if part == "readonly" || part == "ro" {
+                read_only = true;
+            }
+        }
+        let destination = target
+            .ok_or_else(|| EngineError::Msg(format!("--mount missing target: `{spec}`")))?;
+        let kind = kind.unwrap_or(MountKind::Volume);
+        match kind {
+            MountKind::Tmpfs => Ok(Self {
+                kind,
+                source: None,
+                destination,
+                read_only,
+                named: None,
+                tmpfs_size,
+                tmpfs_mode,
+            }),
+            MountKind::Bind => {
+                let src = source
+                    .ok_or_else(|| EngineError::Msg(format!("--mount bind missing source: `{spec}`")))?;
+                let path = PathBuf::from(&src);
+                if !path.exists() {
+                    fs::create_dir_all(&path)?;
+                }
+                Ok(Self {
+                    kind,
+                    source: Some(path),
+                    destination,
+                    read_only,
+                    named: None,
+                    tmpfs_size: None,
+                    tmpfs_mode: None,
+                })
+            }
+            MountKind::Volume => {
+                let name = source.unwrap_or_else(|| format!("anon-{}", crate::state::now_unix()));
+                let path = vols.ensure(&name)?;
+                Ok(Self {
+                    kind,
+                    source: Some(path),
+                    destination,
+                    read_only,
+                    named: Some(name),
+                    tmpfs_size: None,
+                    tmpfs_mode: None,
+                })
+            }
+        }
+    }
 }
 
-/// Append bind mounts into an OCI config.json value.
+/// Append mounts into an OCI config.json value.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn apply_volume_mounts(
     config: &mut serde_json::Value,
@@ -144,18 +247,41 @@ pub fn apply_volume_mounts(
         .as_array_mut()
         .ok_or_else(|| EngineError::Msg("config.json mounts not array".into()))?;
     for m in mounts {
-        let mut options = vec!["rbind".to_string(), "rprivate".to_string()];
-        if m.read_only {
-            options.push("ro".into());
-        } else {
-            options.push("rw".into());
+        match m.kind {
+            MountKind::Tmpfs => {
+                let mut options = Vec::new();
+                if let Some(sz) = &m.tmpfs_size {
+                    options.push(format!("size={sz}"));
+                }
+                if let Some(mode) = &m.tmpfs_mode {
+                    options.push(format!("mode={mode}"));
+                }
+                list.push(serde_json::json!({
+                    "destination": m.destination,
+                    "type": "tmpfs",
+                    "source": "tmpfs",
+                    "options": options
+                }));
+            }
+            MountKind::Bind | MountKind::Volume => {
+                let source = m
+                    .source
+                    .as_ref()
+                    .ok_or_else(|| EngineError::Msg("bind/volume mount missing source".into()))?;
+                let mut options = vec!["rbind".to_string(), "rprivate".to_string()];
+                if m.read_only {
+                    options.push("ro".into());
+                } else {
+                    options.push("rw".into());
+                }
+                list.push(serde_json::json!({
+                    "destination": m.destination,
+                    "type": "bind",
+                    "source": source,
+                    "options": options
+                }));
+            }
         }
-        list.push(serde_json::json!({
-            "destination": m.destination,
-            "type": "bind",
-            "source": m.source,
-            "options": options
-        }));
     }
     Ok(())
 }
@@ -163,4 +289,20 @@ pub fn apply_volume_mounts(
 #[allow(dead_code)]
 pub fn volume_dir(store_root: &Path) -> PathBuf {
     store_root.join("volumes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parse_mount_tmpfs() {
+        let dir = tempdir().unwrap();
+        let vols = VolumeStore::open(dir.path()).unwrap();
+        let m = VolumeMount::parse_mount("type=tmpfs,target=/run,tmpfs-size=64m", &vols).unwrap();
+        assert_eq!(m.kind, MountKind::Tmpfs);
+        assert_eq!(m.destination, "/run");
+        assert_eq!(m.tmpfs_size.as_deref(), Some("64m"));
+    }
 }

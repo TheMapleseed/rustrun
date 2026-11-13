@@ -24,6 +24,8 @@ pub enum NetworkMode {
     Host,
     /// Isolated netns with only loopback.
     None,
+    /// Rootless userspace stack via host `pasta` (or slirp4netns fallback).
+    Pasta,
 }
 
 impl NetworkMode {
@@ -32,6 +34,7 @@ impl NetworkMode {
             "bridge" | "" => Ok(Self::Bridge),
             "host" => Ok(Self::Host),
             "none" => Ok(Self::None),
+            "pasta" | "slirp4netns" => Ok(Self::Pasta),
             other => Err(NetError::Msg(format!("unknown network mode `{other}`"))),
         }
     }
@@ -111,8 +114,59 @@ impl NetworkEngine {
                     container_id: container_id.to_string(),
                 })
             }
+            NetworkMode::Pasta => self.setup_pasta(container_id, rootfs, progress),
             NetworkMode::Bridge => self.setup_bridge(container_id, rootfs, ports, progress),
         }
+    }
+
+    fn setup_pasta(
+        &self,
+        container_id: &str,
+        rootfs: &Path,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<ContainerNet, NetError> {
+        let ns_path = self.create_netns(container_id)?;
+        let ns_name = netns_name(container_id);
+        run_ok("ip", &["-n", &ns_name, "link", "set", "lo", "up"])?;
+        // pasta --config-net attaches userspace networking into an existing netns.
+        let pasta_bin = ["/usr/bin/pasta", "/usr/local/bin/pasta"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("pasta");
+        let ns_str = ns_path.to_string_lossy();
+        progress(&format!("network=pasta netns {}", ns_path.display()));
+        // Long-lived userspace stack attached to the netns (Podman-style).
+        let child = std::process::Command::new(pasta_bin)
+            .args(["--config-net", "--netns", ns_str.as_ref()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match child {
+            Ok(_child) => {
+                // Detach: pasta keeps the netns alive while the container runs.
+                // Teardown deletes the netns which drops pasta's attachment.
+            }
+            Err(e) => {
+                return Err(NetError::Msg(format!(
+                    "pasta not available ({e}); install pasta or use --network=host"
+                )));
+            }
+        }
+        inject_hosts(rootfs, Ipv4Addr::LOCALHOST, "rustrun")?;
+        // Copy host resolv.conf for userspace DNS.
+        let host_resolv = Path::new("/etc/resolv.conf");
+        if host_resolv.exists() {
+            let _ = fs::copy(host_resolv, rootfs.join("etc/resolv.conf"));
+        }
+        Ok(ContainerNet {
+            mode: NetworkMode::Pasta,
+            netns_path: Some(ns_path),
+            container_ip: None,
+            gateway: None,
+            host_veth: None,
+            container_id: container_id.to_string(),
+        })
     }
 
     fn setup_bridge(
@@ -277,7 +331,7 @@ pub fn apply_network_to_config(
         NetworkMode::Host => {
             // No network namespace → share host.
         }
-        NetworkMode::None | NetworkMode::Bridge => {
+        NetworkMode::None | NetworkMode::Bridge | NetworkMode::Pasta => {
             let path = net
                 .netns_path
                 .as_ref()

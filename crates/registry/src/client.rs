@@ -8,6 +8,7 @@ use serde_json::Value;
 use rustrun_image_store::{ContentDigest, Descriptor, ImageStore};
 
 use crate::auth::{AuthConfig, basic_header, fetch_bearer_token, parse_www_authenticate};
+use crate::config::RegistriesConfig;
 use crate::error::RegistryError;
 use crate::reference::Reference;
 
@@ -33,21 +34,36 @@ pub struct RegistryClient {
     auth: AuthConfig,
     /// Allow http:// for insecure registries (off by default).
     insecure: bool,
+    registries: RegistriesConfig,
 }
 
 impl Default for RegistryClient {
     fn default() -> Self {
-        Self::new(AuthConfig::default(), false)
+        Self::from_config(AuthConfig::default(), RegistriesConfig::load_default())
     }
 }
 
 impl RegistryClient {
     pub fn new(auth: AuthConfig, insecure: bool) -> Self {
-        // `ureq` built with `tls` and without `native-tls` uses rustls.
+        let mut registries = RegistriesConfig::load_default();
+        if insecure {
+            // Global insecure: treat all hosts as http-capable.
+            registries.insecure.push("*".into());
+        }
         Self {
             agent: ureq::AgentBuilder::new().build(),
             auth,
             insecure,
+            registries,
+        }
+    }
+
+    pub fn from_config(auth: AuthConfig, registries: RegistriesConfig) -> Self {
+        Self {
+            agent: ureq::AgentBuilder::new().build(),
+            auth,
+            insecure: false,
+            registries,
         }
     }
 
@@ -172,8 +188,8 @@ impl RegistryClient {
 
         let url = format!(
             "{scheme}://{host}/v2/{repo}/manifests/{reference}",
-            scheme = self.scheme(),
-            host = reference.registry_host(),
+            scheme = self.scheme_for(reference),
+            host = self.pull_host(reference),
             repo = reference.repository,
             reference = reference.reference(),
         );
@@ -204,8 +220,8 @@ impl RegistryClient {
     ) -> Result<(), RegistryError> {
         let url = format!(
             "{scheme}://{host}/v2/{repo}/blobs/{digest}",
-            scheme = self.scheme(),
-            host = reference.registry_host(),
+            scheme = self.scheme_for(reference),
+            host = self.pull_host(reference),
             repo = reference.repository,
             digest = digest.as_str(),
         );
@@ -214,8 +230,25 @@ impl RegistryClient {
         Ok(())
     }
 
-    fn scheme(&self) -> &'static str {
-        if self.insecure { "http" } else { "https" }
+    fn pull_host<'a>(&'a self, reference: &'a Reference) -> &'a str {
+        let host = reference.registry_host();
+        self.registries
+            .mirror_for(host)
+            .or_else(|| self.registries.mirror_for(&reference.registry))
+            .unwrap_or(host)
+    }
+
+    fn scheme_for(&self, reference: &Reference) -> &'static str {
+        let host = self.pull_host(reference);
+        if self.insecure
+            || self.registries.insecure.iter().any(|h| h == "*")
+            || self.registries.is_insecure(host)
+            || self.registries.is_insecure(&reference.registry)
+        {
+            "http"
+        } else {
+            "https"
+        }
     }
 
     fn authorized_get_bytes(

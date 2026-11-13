@@ -104,6 +104,7 @@ fn feature_tag_line() -> String {
 }
 
 /// C `fill_handler_from_argv0`: `krun` → handler `krun`; `crun-NAME` → `NAME`.
+/// `docker` / `podman` argv0 is a CLI alias only (not a handler plugin).
 fn handler_from_argv0(argv0: &str) -> Option<String> {
     let base = std::path::Path::new(argv0)
         .file_name()
@@ -112,9 +113,20 @@ fn handler_from_argv0(argv0: &str) -> Option<String> {
     if base == "krun" {
         return Some("krun".into());
     }
+    if base == "docker" || base == "podman" {
+        return None;
+    }
     base.strip_prefix("crun-")
-        .filter(|rest| !rest.is_empty())
+        .filter(|rest| !rest.is_empty() && *rest != "docker" && *rest != "podman")
         .map(str::to_string)
+}
+
+fn argv0_is_docker_shim(argv0: &str) -> bool {
+    let base = std::path::Path::new(argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(argv0);
+    base == "docker" || base == "podman"
 }
 
 fn print_version(root: Option<&str>) {
@@ -1825,9 +1837,44 @@ fn main() -> ExitCode {
     }
 
     #[cfg(feature = "engine")]
-    if let Some(cmd) = rest.first().map(String::as_str) {
-        if let Some(code) = engine_cli::dispatch(&mut ctx, cmd, &rest[1..]) {
-            return code;
+    {
+        // `ln -s rustrun docker` / `rustrun docker …` → engine surface.
+        let mut engine_rest = rest.as_slice();
+        if argv0_is_docker_shim(&argv0)
+            || rest.first().map(String::as_str) == Some("docker")
+            || rest.first().map(String::as_str) == Some("podman")
+        {
+            if !argv0_is_docker_shim(&argv0)
+                && matches!(
+                    rest.first().map(String::as_str),
+                    Some("docker") | Some("podman")
+                )
+            {
+                engine_rest = &rest[1..];
+            }
+            if engine_rest.is_empty()
+                || matches!(
+                    engine_rest.first().map(String::as_str),
+                    Some("--help") | Some("-h") | Some("help")
+                )
+            {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+        }
+        if let Some(cmd) = engine_rest.first().map(String::as_str) {
+            if let Some(code) = engine_cli::dispatch(&mut ctx, cmd, &engine_rest[1..]) {
+                return code;
+            }
+            if argv0_is_docker_shim(&argv0)
+                || rest.first().map(String::as_str) == Some("docker")
+                || rest.first().map(String::as_str) == Some("podman")
+            {
+                eprintln!(
+                    "rustrun: unsupported docker/podman command `{cmd}` (try pull|build|run|ps|logs|stop|rm|exec|kill|compose|volume|images)"
+                );
+                return ExitCode::from(1);
+            }
         }
     }
 

@@ -3895,6 +3895,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "hex",
+ "libcrun",
  "rustrun-engine",
  "rustrun-image-store",
  "rustrun-registry",

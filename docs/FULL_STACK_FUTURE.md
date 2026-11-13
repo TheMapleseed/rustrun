@@ -16,10 +16,10 @@ by default — while remaining an OCI runtime drop-in for Podman/CRI-O/container
 | # | Milestone | Scope | Status |
 |---|-----------|--------|--------|
 | 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise) | **Done** — smoke green |
-| 2 | **M8** | **Networking** / `-p` / **DNS** | **Done** — bridge/veth/nft/`-p`/DNS/hairpin (**PUBLISH_OK**) |
-| 3 | **M9** | **Volumes UX** / **compose** (KDL) | **Done** — named vols + `compose up|down|ps` |
-| 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | **Done** — Podman-shaped core; polish open |
-| 5 | **M11** | Perf gates vs Docker | Not started |
+| 2 | **M8** | **Networking** / `-p` / **DNS** | **Done** — bridge/`-P`/pasta-rootless |
+| 3 | **M9** | **Volumes UX** / **compose** (KDL) | **Done** — `--mount` + YAML→KDL |
+| 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | **Done** |
+| 5 | **M11** | Perf gates vs Docker | Harness done; frozen-suite re-verify open |
 
 **Why this order:** without a local image store and pull/build, networking and
 compose have nothing durable to attach to. A thin `pull`/`build`/`run` CLI is

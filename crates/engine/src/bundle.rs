@@ -48,6 +48,8 @@ struct ConfigBody {
     working_dir: Option<String>,
     #[serde(default, rename = "Labels")]
     labels: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, rename = "ExposedPorts")]
+    exposed_ports: Option<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +101,24 @@ pub fn materialize_bundle(
     Ok(Bundle {
         path: bundle_dir.to_path_buf(),
     })
+}
+
+/// Return ExposedPorts keys from a local image (`80/tcp`, …).
+pub fn image_exposed_ports(
+    store: &ImageStore,
+    image: &str,
+) -> Result<Vec<String>, EngineError> {
+    let manifest_digest = resolve_manifest(store, image)?;
+    let manifest_bytes = store.read_blob(&manifest_digest)?;
+    let manifest: ImageManifest = serde_json::from_slice(&manifest_bytes)?;
+    let config_digest = ContentDigest::parse(&manifest.config.digest)?;
+    let config_bytes = store.read_blob(&config_digest)?;
+    let image_config: ImageConfig = serde_json::from_slice(&config_bytes)?;
+    Ok(image_config
+        .config
+        .and_then(|c| c.exposed_ports)
+        .map(|m| m.into_keys().collect())
+        .unwrap_or_default())
 }
 
 fn resolve_manifest(store: &ImageStore, image: &str) -> Result<ContentDigest, EngineError> {
