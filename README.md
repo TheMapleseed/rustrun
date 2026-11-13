@@ -11,9 +11,16 @@ A fast and low-memory footprint OCI Container Runtime written in
 crun conforms to the OCI Container Runtime specifications
 (<https://github.com/opencontainers/runtime-spec>).
 
+**Today:** drop-in OCI runtime (what Podman/CRI-O/containerd exec).  
+**Future:** optional pure-Rust full stack (images + net + UX) in the same
+project — see [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md).
+
 ## Documentation
 
 The user documentation is available [here](crun.1.md).
+
+Conversion / purity notes: [RUST_CONVERSION.md](RUST_CONVERSION.md).  
+Agent / layout rules: [AGENTS.md](AGENTS.md).
 
 ## Build
 

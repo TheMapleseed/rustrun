@@ -4,12 +4,16 @@
 
 - The shipped OCI runtime is the pure Rust binary in `crates/crun`
   (edition **2024**). Install via `cargo build -p crun` / `make install`
-  (`rust-crun` target).
+  (`rust-crun` target). There is **no product `src/` C tree** — historic
+  runtime C lives only under `tests/libcrun/` for the frozen suite.
 - First-party business crates use `#![forbid(unsafe_code)]`. The only
   first-party `unsafe` edges are `crates/libcrun-sys` (syscalls) and
   `crates/libcrun-capi` (C ABI for Python/Lua / public `libcrun.h`).
   Do **not** FFI into historic crun C. See [RUST_CODING.md](RUST_CODING.md)
   and [RUST_CONVERSION.md](RUST_CONVERSION.md).
+- **Full-stack (engine) future work** (images/net/UX in one binary):
+  [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md). Do not regress
+  OCI runtime compatibility or delete frozen tests while building it.
 
 ## Code Style
 
@@ -57,7 +61,9 @@
 - Python/Lua Automake modules link `$(CRUN_RUST_LIBCRUN)` (`make rust-libcrun`).
 - Symbol drift gate: `tests/abi/check-libcrun-capi-symbols.sh`.
 - Historic C runtime sources live under `tests/libcrun/` for frozen C unit
-  tests / fuzzer only — not the product binary.
+  tests / fuzzer only — not the product binary. **Do not delete** that tree
+  as “replaced C”; it is the parity / ABI bar. Product C under `src/` is
+  already gone.
 
 ## Man pages
 

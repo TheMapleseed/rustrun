@@ -84,6 +84,18 @@ compile_commands.json
 /rust-target/
 **/*.rs.bk
 
+# Local suite / ldd scratch (Docker harness on macOS hosts)
+.suite-*.out
+.suite-*.txt
+.ldd-*.txt
+.test-*.log
+/crun.new
+/target-linux/debug/crun.new
+
+# Autotools editor backups
+/configure~
+/config.h.in~
+
 # LuaRocks development files
 /luarocks
 /lua_modules

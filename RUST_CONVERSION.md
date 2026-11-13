@@ -19,6 +19,11 @@ wamr/mono/spin run host CLIs (bind+exec, no FFI); CRIU via `rust-criu` +
 `criu swrk`; system `libc.so` only via Rust std / `libcrun-sys`. Residual:
 krun microVM `run` (await native `libkrun` Rust API — no dlopen).
 
+**Future (M7+ — full stack):** optional pure-Rust engine (images/net/UX) in
+this repo toward a Docker-class one-binary — see
+[docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md). OCI runtime mode and
+frozen tests stay.
+
 ### Locked product decision (2026-11-07)
 
 - **Convert the main binary/package** (`crun` / `libcrun` product path) to

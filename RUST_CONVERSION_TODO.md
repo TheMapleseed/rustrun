@@ -1057,6 +1057,26 @@ stay optional.
 - [x] **M6.5.2** Harness default features `seccomp,systemd`; install `python3-libmount` + `iproute`; PTY via `script` so TTY cases can run (2026-11-13)
 - [ ] **M6.5.3** Drive remaining `#SKIP` to real pass on a capable host matrix (not OrbStack-only): CRIU non-nested, host systemd, cgroup v1/hybrid, NUMA, AppArmor/SELinux, idmap/nested userns, rootless, hugepages/nullb — these are host gates, not missing Rust ports
 
+---
+
+## Milestone 7+ — Full container stack (future work)
+
+**Status:** `PLANNED`  
+**Doc:** [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md)
+
+Integrate a Docker-class engine **into this project** (pure Rust, same binary
+or feature-gated sibling), without removing OCI runtime mode or frozen tests.
+
+- [ ] **M7** Image store + pull + in-process bundle → existing Rust runtime
+- [ ] **M8** Networking / port publish
+- [ ] **M9** Volumes, build, compose-lite (KDL)
+- [ ] **M10** Performance gates vs Docker on cold run / RSS / rootless
+
+**Cleanup note (2026-11-13):** Product `src/` C is already removed. Remaining
+`.c` under `tests/libcrun/`, `tests/*.c`, `python/`, `lua/`, `contrib/` is
+**kept on purpose** (frozen suite, bindings, examples). Do not delete as
+“replaced C.”
+
 ### M6 residual policy (no new FFI / no new `unsafe` in business crates)
 
 | Residual | Pure-Rust approach | Status |
