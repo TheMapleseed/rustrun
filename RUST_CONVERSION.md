@@ -5,13 +5,18 @@ preserving OCI runtime behavior, the libcrun library contract, performance
 characteristics, and the security posture in [THREAT_MODEL.md](THREAT_MODEL.md)
 and [SECURITY.md](SECURITY.md).
 
-Status: **COMPLETE** (2026-11-12). Product default binary is pure Rust
-`crates/crun`; public C ABI is `crates/libcrun-capi`. Product `src/` tree
-removed; historic C runtime lives only under `tests/libcrun/` for the frozen
-unit tests / fuzzer. Milestones 0–5 **DONE**. Known residuals (not open
-product-C work): CRIU suite needs a capable host (nested Docker limited);
-`masked-dir-nlink` needs host `/proc/acpi`; libocispec + Automake remain as
-the frozen-test / install wrapper; re-run full GH engine matrix on push.
+Status: **COMPLETE** (2026-11-12) for C→Rust product conversion (M0–M5).
+Product default binary is pure Rust `crates/crun`; public C ABI is
+`crates/libcrun-capi`. Product `src/` tree removed; historic C runtime lives
+only under `tests/libcrun/` for frozen unit tests / fuzzer.
+
+**Follow-on (M6 — pure-Rust native edges):** drop remaining foreign C from
+the product link set while keeping the frozen suite green. Landed:
+`libcrun-capi` variadic ABI is pure Rust (`c_variadic`, no `vararg.c`);
+seccomp BPF generation is in-tree Rust (no `libseccomp` `.so`;
+`tests/test_seccomp.py` 24/24). Wasmtime/Wasmer already Rust; system
+`libc.so` remains via Rust std; CRIU stays an external daemon. Residual:
+handler engines without safe bindings (wasmedge/wamr/krun/mono/spin).
 
 ### Locked product decision (2026-11-07)
 

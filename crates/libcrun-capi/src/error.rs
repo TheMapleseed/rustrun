@@ -1,4 +1,4 @@
-//! `libcrun_error_*` and string helpers used by the C vararg trampoline.
+//! `libcrun_error_*` and string helpers used by the Rust variadic ABI.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};

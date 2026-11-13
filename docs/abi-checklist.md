@@ -5,7 +5,8 @@ Update `status` as ownership moves: `C` → `hybrid` → `Rust`.
 
 **2026-11-12:** all `libcrun.h` function symbols are exported by
 `crates/libcrun-capi` (`cdylib`/`staticlib` `libcrun`). Variadic
-`libcrun_make_error` / log printers live in `crates/libcrun-capi/c/vararg.c`.
+`libcrun_make_error` / log printers live in `crates/libcrun-capi/src/vararg.rs`
+(pure Rust `c_variadic`, Rust ≥ 1.99).
 Drift gate: `tests/abi/check-libcrun-capi-symbols.sh` (67/67).
 
 Scaffold-only (not in the historic header, conversion marker):
@@ -48,7 +49,7 @@ All symbols below: status **Rust** (`libcrun-capi`), verified by
 ### Error / logging
 
 `libcrun_error_get_status`, `libcrun_error_get_message`, `libcrun_error_release`,
-`libcrun_make_error` (+ `c/vararg.c`), `libcrun_error_report_and_release`,
+`libcrun_make_error` (`vararg.rs`), `libcrun_error_report_and_release`,
 `libcrun_fail_with_error`, `libcrun_set_verbosity`, `libcrun_get_verbosity`,
 `libcrun_set_log_format`, `libcrun_debug`, `libcrun_warning`, `libcrun_error`.
 

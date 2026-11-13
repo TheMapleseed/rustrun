@@ -1011,3 +1011,39 @@ When all milestones are `DONE`:
 - [x] This TODO has no open **required** checkboxes (optional: M5.2.5 pure-Rust client crate; M5.3.2 cargo fuzz)
 - [x] Engine CI + threat model signed (M3.11 / M5.6.1 / M5.6.4); performance budget explicitly deferred
 - [x] Product C removed; frozen test suite still present and green aside from documented env limits (M5.4)
+
+---
+
+## Milestone 6 — Pure-Rust native edges (post-conversion)
+
+**Status:** `IN PROGRESS` (2026-11-12)  
+**Goal:** minimize foreign C in the product link/runtime set while keeping the
+frozen suite green. External daemons (CRIU) and unfinished handler engines
+stay optional.
+
+### M6.1 Drop first-party C from `libcrun-capi`
+
+- [x] **M6.1.1** Replace `c/vararg.c` + `cc` build with Rust `c_variadic` (`vararg.rs`); MSRV ≥ 1.99 (2026-11-12)
+- [x] **M6.1.2** ABI symbol gate still 67/67 after removal (2026-11-12)
+
+### M6.2 Pure-Rust seccomp (drop `libseccomp` `.so`)
+
+- [x] **M6.2.1** In-tree multi-action BPF emitter (`bpf_emit` / `bpf_insn`; seccompiler single-action IR insufficient for OCI) (2026-11-12)
+- [x] **M6.2.2** `export_seccomp_bpf` / `apply_seccomp` / load flags without linking libseccomp; syscall names via `syscalls` crate (2026-11-12)
+- [x] **M6.2.3** Notify listener path via `libcrun-sys` seccomp ioctls (unchanged)
+- [x] **M6.2.4** `tests/test_seccomp.py` **24/24 ok**; features annotation reports `0.0.0-crun-rust` (2026-11-12)
+
+### M6.3 Syscall / libc surface
+
+- [ ] **M6.3.1** Audit remaining `libc::` call sites; prefer `rustix` / `libcrun-sys` where equivalent
+- [ ] **M6.3.2** Document unavoidable system `libc.so` link (Rust std) vs eliminated direct C API use
+
+### M6.4 Handlers already on Rust engines
+
+- [x] **M6.4.1** Wasmtime / Wasmer features link Rust crates (not dlopen of C `.so`) — already true
+- [ ] **M6.4.2** Wasmedge / WAMR / krun / mono / spin — safe Rust bindings or explicit unsupported until available
+
+### M6.5 Verification
+
+- [x] **M6.5.1** `test_seccomp.py` green after M6.2 cutover (2026-11-12); full suite re-run still recommended
+- [x] **M6.2 inventory** Product no longer links `libseccomp` (2026-11-12)

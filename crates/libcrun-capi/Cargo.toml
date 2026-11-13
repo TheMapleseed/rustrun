@@ -26,6 +26,3 @@ criu = ["libcrun/criu"]
 libcrun = { path = "../libcrun" }
 crun-utils = { path = "../utils" }
 libc = "0.2"
-
-[build-dependencies]
-cc = "1"

@@ -21,8 +21,9 @@ exclude = ["contrib/seccomp-notify-plugin-rust"]
 edition = "2024"
 license = "LGPL-2.1-or-later"
 repository = "https://github.com/containers/crun"
-# Wasmtime 50 / Wasmer 7 need a recent stable (see crates.io MSRV notes).
-rust-version = "1.97"
+# Wasmtime 50 / Wasmer 7 need a recent stable; libcrun-capi variadic ABI
+# needs `c_variadic` (stable since 1.99).
+rust-version = "1.99"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

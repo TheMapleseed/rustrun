@@ -4,8 +4,8 @@
 //! `extern "C"` symbols consumed by Python/Lua bindings and C unit tests.
 //! Business logic stays in `libcrun` (`#![forbid(unsafe_code)]`).
 //!
-//! Variadic `make_error` / log printers are implemented in `c/vararg.c` and
-//! call into the `crun_capi_*_str` helpers below.
+//! Variadic `make_error` / log printers are pure Rust (`vararg` module;
+//! requires Rust ≥ 1.99 `c_variadic`) and call into `crun_capi_*_str` helpers.
 
 #![allow(unsafe_code)]
 #![allow(clippy::missing_safety_doc)]
@@ -20,6 +20,7 @@ mod logging;
 mod scaffold;
 mod status;
 mod util;
+mod vararg;
 
 pub use checkpoint::*;
 pub use container::*;
