@@ -6,8 +6,37 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
+
+/// Accept JSON strings or numbers in string lists (suite configs sometimes
+/// pass integer argv elements like `isatty` `0`).
+fn deserialize_string_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(values) => {
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                match v {
+                    serde_json::Value::String(s) => out.push(s),
+                    serde_json::Value::Number(n) => out.push(n.to_string()),
+                    serde_json::Value::Bool(b) => out.push(b.to_string()),
+                    serde_json::Value::Null => out.push(String::new()),
+                    other => {
+                        return Err(serde::de::Error::custom(format!(
+                            "expected string or number in string list, got {other}"
+                        )));
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+    }
+}
 
 /// Top-level OCI runtime configuration (`config.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -30,7 +59,9 @@ pub struct Process {
     pub terminal: Option<bool>,
     pub console_size: Option<ConsoleSize>,
     pub user: Option<User>,
+    #[serde(default, deserialize_with = "deserialize_string_vec")]
     pub args: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_string_vec")]
     pub env: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub capabilities: Option<Capabilities>,

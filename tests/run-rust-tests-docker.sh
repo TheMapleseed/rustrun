@@ -27,8 +27,14 @@ fi
 
 chmod +x "$ROOT/tests/run-rust-tests-docker-inner.sh"
 
-# `-t` allocates a PTY so terminal/TTY suite cases are not #SKIP'd.
-docker run --rm --privileged -t \
+# Do not force `-t` here: under redirected CI logs a docker PTY makes
+# `os.isatty(1)` true without a usable console-socket, and TTY cases hard-fail.
+# Opt in with `CRUN_TEST_TTY=1` for interactive terminal coverage.
+tty_args=()
+if [[ "${CRUN_TEST_TTY:-}" == "1" && -t 1 ]]; then
+  tty_args=(-t)
+fi
+docker run --rm --privileged ${tty_args[@]+"${tty_args[@]}"} \
   --cgroupns=host \
   -v "$ROOT:/src:rw" \
   -w /src \

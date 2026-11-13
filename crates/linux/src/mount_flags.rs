@@ -300,6 +300,16 @@ pub fn parse_mount_options(options: &[String]) -> ParsedMountOptions {
                 if o.flags & !(ms::BIND | PROPAGATION) != 0 {
                     out.has_flag_options = true;
                 }
+                // C `get_mount_flag_from_option`: MS_SYNCHRONOUS / MS_DIRSYNC cannot
+                // be set via fsmount attr_flags alone — also pass as fsconfig data.
+                if !o.clear {
+                    if o.flags & ms::SYNCHRONOUS != 0 && out.flags & ms::SYNCHRONOUS == 0 {
+                        out.data.push("sync".into());
+                    }
+                    if o.flags & ms::DIRSYNC != 0 && out.flags & ms::DIRSYNC == 0 {
+                        out.data.push("dirsync".into());
+                    }
+                }
                 out.flags |= o.flags;
             }
         } else {

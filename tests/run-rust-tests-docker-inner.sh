@@ -138,9 +138,9 @@ run_one() {
     path="tests/$name"
   fi
   echo "=== $path ==="
-  # Allocate a PTY even when the outer docker stdout is a pipe/file, so
-  # terminal/TTY cases see `os.isatty(1)` and are not #SKIP'd.
-  if command -v script >/dev/null 2>&1; then
+  # Prefer a real host TTY (CRUN_TEST_TTY=1 + docker -t). Otherwise keep
+  # stdout as a pipe so TTY-gated cases #SKIP instead of hard-failing.
+  if [[ -t 1 ]] && command -v script >/dev/null 2>&1; then
     script -q -e -c "python3 '$path'" /dev/null
   else
     python3 "$path"

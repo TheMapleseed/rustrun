@@ -1046,17 +1046,31 @@ fn is_engine_ps(args: &[String]) -> bool {
 }
 
 pub fn is_engine_run(args: &[String]) -> bool {
+    // Shared with OCI `run` (`-d`/`--detach`, `--console-socket`, …) — must NOT
+    // force the engine path or the frozen suite's `run --detach ID` is stolen
+    // and treated as `pull ID` from docker.io.
     for a in args {
-        if a == "-b" || a == "--bundle" || a.starts_with("--bundle=") {
+        if a == "-b"
+            || a == "--bundle"
+            || a.starts_with("--bundle=")
+            || a == "--console-socket"
+            || a.starts_with("--console-socket=")
+            || a == "--pid-file"
+            || a.starts_with("--pid-file=")
+            || a == "--preserve-fds"
+            || a.starts_with("--preserve-fds=")
+        {
             return false;
         }
+    }
+
+    let mut engine_exclusive = false;
+    for a in args {
         if matches!(
             a.as_str(),
             "--rm"
                 | "--pull"
                 | "--name"
-                | "-d"
-                | "--detach"
                 | "-p"
                 | "--publish"
                 | "-P"
@@ -1083,13 +1097,25 @@ pub fn is_engine_run(args: &[String]) -> bool {
             || a.starts_with("--user=")
             || a.starts_with("--restart=")
         {
-            return true;
+            engine_exclusive = true;
+            break;
         }
     }
+
+    // OCI suite / Podman: cwd is the bundle (config.json present). Prefer OCI
+    // unless the caller passed engine-only flags.
+    if !engine_exclusive && std::path::Path::new("config.json").is_file() {
+        return false;
+    }
+    if engine_exclusive {
+        return true;
+    }
+
     let positional: Vec<_> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let Some(first) = positional.first() else {
         return false;
     };
+    // Image refs look like repo:tag, registry/repo, or digest.
     if first.contains('/') || first.contains('@') || first.contains(':') {
         return true;
     }
