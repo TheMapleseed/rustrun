@@ -1068,16 +1068,172 @@ stay optional.
 
 ## Milestone 7+ — Full container stack (future work)
 
-**Status:** `PLANNED`  
-**Doc:** [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md)
+**Status:** `PLANNED` (ordered; **do not reorder** — each milestone builds on the prior)  
+**Doc (narrative):** [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md)  
+**Product:** **rustrun** — pure Rust; `#![forbid(unsafe_code)]` in business crates;  
+keep OCI runtime mode (`rustrun`/`crun` create|start|run|…) and frozen suites green.
 
-Integrate a Docker-class engine **into this project** (pure Rust, same binary
-or feature-gated sibling), without removing OCI runtime mode or frozen tests.
+**Docker / OCI compliance bar (engine path):** scripts that today do
+`docker pull` / `docker build` / `docker run` / `docker stop` / `docker rm`
+must work with `rustrun …` equivalents once the matching milestone is done.
+Runtime-spec bundles remain JSON; engine config prefers **KDL**.
 
-- [ ] **M7** Image store + pull + in-process bundle → existing Rust runtime
-- [ ] **M8** Networking / port publish
-- [ ] **M9** Volumes, build, compose-lite (KDL)
-- [ ] **M10** Performance gates vs Docker on cold run / RSS / rootless
+| Order | Milestone | Focus | Status |
+|------:|-----------|--------|--------|
+| 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise them) | Not started |
+| 2 | **M8** | **Networking** / `-p` / **DNS** | Not started (join netns only today) |
+| 3 | **M9** | **Volumes UX** / **compose** | Not started |
+| 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | Not started |
+| 5 | **M11** | Perf gates vs Docker (cold run / RSS / rootless) | Not started |
+
+---
+
+### M7 — Image pull / store / build (FIRST — do this before net/volumes/CLI polish)
+
+**Goal:** Pure-Rust content store + registry client + build path such that
+`rustrun pull …`, `rustrun build …`, and a minimal `rustrun run IMAGE …` produce
+a valid **OCI Runtime Spec** bundle and invoke existing `libcrun` **in-process**.
+
+#### M7.1 Local image store (OCI Image Layout)
+
+- [ ] **M7.1.1** New crate `crates/image-store` (`#![forbid(unsafe_code)]`):
+      content-addressed blobs under `blobs/<alg>/<hex>`
+- [ ] **M7.1.2** Persist OCI Image Layout on disk: `oci-layout`, `index.json`,
+      blobs (image-spec [image-layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md))
+- [ ] **M7.1.3** Tag / name index (repo:tag → manifest digest); list / delete
+- [ ] **M7.1.4** Store root paths: rootful `/var/lib/rustrun`, rootless
+      `$XDG_DATA_HOME/rustrun` (document + env override)
+- [ ] **M7.1.5** Digest verify on every blob write/read (sha256); refuse mismatch
+- [ ] **M7.1.6** Concurrent-safe lock (file lock) for pull/build vs delete
+
+#### M7.2 Registry pull (OCI Distribution Spec)
+
+- [ ] **M7.2.1** HTTPS client (pure Rust: `ureq`/`reqwest` + rustls — **no**
+      OpenSSL/`native-tls` in the default product path)
+- [ ] **M7.2.2** `GET /v2/` ping; parse `www-authenticate` for Bearer/Basic
+- [ ] **M7.2.3** Token auth (docker.io + generic realm/service/scope)
+- [ ] **M7.2.4** Pull manifest: `GET /v2/<name>/manifests/<ref>` with Accept for
+      OCI manifest / image index / docker schema2
+- [ ] **M7.2.5** Platform select from image index (`linux/<arch>`)
+- [ ] **M7.2.6** Pull blobs: `GET /v2/<name>/blobs/<digest>` (+ Range resume optional)
+- [ ] **M7.2.7** Mirror / insecure-registry knobs (KDL config); default secure-only
+- [ ] **M7.2.8** CLI: `rustrun pull IMAGE[:TAG|@digest]` progress on stderr
+- [ ] **M7.2.9** Compliance: pull `docker.io/library/alpine` (and one private
+      registry fixture) into local layout; `rustrun images` shows it
+
+#### M7.3 Unpack → rootfs + OCI runtime bundle
+
+- [ ] **M7.3.1** Apply layers in order (tar+gzip/zstd); whiteouts / opaque dirs
+      per image-spec
+- [ ] **M7.3.2** Rootfs materialization strategy (start: extract to directory;
+      later: overlay lowerdirs) — document security (no unchecked setuid unless
+      configured)
+- [ ] **M7.3.3** Map image config → OCI Runtime `config.json` process/root/mounts
+      (User, Env, Entrypoint, Cmd, WorkingDir, Labels → annotations)
+- [ ] **M7.3.4** Write bundle dir (`config.json` + `rootfs/`); invoke
+      `libcrun` create/run **in-process** (no `exec` of another runtime)
+- [ ] **M7.3.5** Minimal `rustrun run IMAGE [CMD…]` (host netns OK for M7;
+      full `-p` is M8): equivalent of `docker run --rm IMAGE CMD` for happy path
+- [ ] **M7.3.6** Exit codes / stderr shape close enough for common scripts
+      (`docker run` non-zero → rustrun non-zero)
+
+#### M7.4 Image build (Containerfile / Dockerfile)
+
+- [ ] **M7.4.1** Parse Dockerfile/Containerfile (subset first: `FROM`, `RUN`,
+      `COPY`/`ADD`, `ENV`, `WORKDIR`, `USER`, `EXPOSE`, `ENTRYPOINT`/`CMD`,
+      `LABEL`)
+- [ ] **M7.4.2** Build executor: each `RUN` as OCI container from prior layer
+      via in-process runtime (cache by instruction digest)
+- [ ] **M7.4.3** Commit layer tarball → store blob; update manifest/config
+- [ ] **M7.4.4** `COPY`/`ADD` from build context (path safety: no escape)
+- [ ] **M7.4.5** Multi-stage `FROM … AS` + `--target`
+- [ ] **M7.4.6** CLI: `rustrun build -t NAME:TAG PATH|URL` (context tar/dir)
+- [ ] **M7.4.7** Compliance: build a tiny Containerfile, `pull` not required,
+      `run` the tag; match docker build layer-cache invalidation basics
+
+#### M7.5 Image management CLI (thin — enough to use M7)
+
+- [ ] **M7.5.1** `rustrun images` / `rmi` / `tag` / `inspect` (JSON)
+- [ ] **M7.5.2** Feature gate `engine` on `crates/rustrun` (default off until
+      stable); OCI runtime subcommands unchanged when feature off
+- [ ] **M7.5.3** Docs: mapping table Docker ↔ rustrun for pull/build/run/rmi
+
+**M7 exit:** `rustrun pull alpine && rustrun run --rm alpine /bin/true` and
+`rustrun build -t local:test ./fixture && rustrun run --rm local:test` on Linux;
+`OCI_RUNTIME=…/rustrun` frozen suite still green.
+
+---
+
+### M8 — Networking / `-p` / DNS
+
+**Depends on:** M7 (containers exist from images).  
+**Today:** runtime can join a supplied netns; no bridge/NAT/DNS.
+
+- [ ] **M8.1** Create per-container netns; veth pair into engine bridge
+- [ ] **M8.2** Bridge + NAT (iptables/nftables via rustix/netlink — prefer
+      nftables); IPAM (private subnet, lease table in store)
+- [ ] **M8.3** Port publish `-p host:container` and `-P` (EXPOSE); DNAT +
+      localhost publish
+- [ ] **M8.4** DNS: resolver in container net (`aardvark`-class or embedded
+      stub → bridge gateway); `/etc/hosts` / `/etc/resolv.conf` injection
+- [ ] **M8.5** Options: `--network=host|none|bridge` (default bridge for engine
+      run; OCI mode unchanged)
+- [ ] **M8.6** Rootless networking path (slirp4netns **or** pure-Rust
+      userspace — prefer Rust; document if host helper temporarily required)
+- [ ] **M8.7** Compliance: `rustrun run -p 8080:80 IMAGE` curl from host;
+      container DNS resolves `example.com`
+
+**M8 exit:** published port + DNS work without Docker/Podman.
+
+---
+
+### M9 — Volumes UX / compose
+
+**Depends on:** M7; M8 for multi-service networks.
+
+- [ ] **M9.1** Named volumes store (`volumes/<name>/_data`); `volume create|
+      ls|rm|inspect`
+- [ ] **M9.2** Engine `-v` / `--mount` → OCI mounts (bind, named volume,
+      tmpfs); SELinux/AppArmor label opts as today on runtime
+- [ ] **M9.3** Compose-lite: **KDL** file (services, images, build, ports,
+      volumes, `depends_on`, networks)
+- [ ] **M9.4** `rustrun compose up|down|ps` (daemonless; attach logs optional)
+- [ ] **M9.5** Compliance: translate a minimal `docker-compose.yml` fixture
+      (doc + optional importer) to KDL; `up` two services on a bridge network
+
+**M9 exit:** named volume survives recreate; compose-lite brings up 2 services.
+
+---
+
+### M10 — Daemonless engine CLI (Docker-script surface)
+
+**Depends on:** M7–M9. Expand CLI so common **Docker shell scripts** need only
+s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
+
+- [ ] **M10.1** Lifecycle: `ps`, `logs`, `stop`, `kill`, `rm`, `rename`,
+      `inspect` (container JSON)
+- [ ] **M10.2** Run flags parity (phased): `--rm`, `-d`, `-e`, `-w`, `-u`,
+      `--name`, `--entrypoint`, `--restart` (policy table)
+- [ ] **M10.3** `exec` via engine ID → existing runtime exec
+- [ ] **M10.4** Exit code / signal semantics aligned with Docker for scripts
+- [ ] **M10.5** Optional argv0 shim or `rustrun docker …` compatibility
+      subcommand documenting unsupported flags
+- [ ] **M10.6** Compliance suite: curated shell scripts (`pull|build|run|stop|
+      rm`) under `tests/engine/` (new; **additive** — do not rewrite frozen
+      OCI Python suite)
+
+**M10 exit:** documented script corpus passes against rustrun engine.
+
+---
+
+### M11 — Performance vs Docker
+
+- [ ] **M11.1** Bench: cached-image cold `run → exit 0` vs Docker on same host
+- [ ] **M11.2** RSS / binary size budget for one-shot run
+- [ ] **M11.3** Rootless daemonless path without user daemon if feasible
+- [ ] **M11.4** Keep `OCI_RUNTIME=…/rustrun` frozen suite green
+
+---
 
 **Cleanup note (2026-11-13):** Product `src/` C is already removed. Remaining
 `.c` under `tests/libcrun/`, `tests/*.c`, `python/`, `lua/`, `contrib/` is

@@ -14,8 +14,11 @@
   Do **not** FFI into historic crun C. See [RUST_CODING.md](RUST_CODING.md)
   and [RUST_CONVERSION.md](RUST_CONVERSION.md).
 - **Full-stack (engine) future work** (images/net/UX in one binary):
-  [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md). Do not regress
-  OCI runtime compatibility or delete frozen tests while building it.
+  [docs/FULL_STACK_FUTURE.md](docs/FULL_STACK_FUTURE.md) + detailed
+  checkboxes in [RUST_CONVERSION_TODO.md](RUST_CONVERSION_TODO.md) § M7+.
+  **Order:** image pull/store/build → networking/`-p`/DNS → volumes/compose →
+  daemonless Docker-script CLI. Do not regress OCI runtime compatibility or
+  delete frozen tests while building it.
 
 ## Code Style
 
