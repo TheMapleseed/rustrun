@@ -935,7 +935,7 @@ environment. Details, skip audit and environment changes:
 | **CP.9** | Flake: `checkpoint-restore-with-runc-config` fails about 1 run in 40–100 (`runc-dump.log` not found) | open: cause unknown, not reproduced with tracing in 260 runs |
 | **CP.10** | cgroup **v1** writers (`devices.allow/deny`, `net_cls`/`net_prio`), per-hierarchy enter/mount, `disableOOMKiller` parsing, CRIU v1 external mounts | done: hybrid-guest v1 leg 537 ok, the only 3 failures also fail on the 1.30.1 oracle |
 | **CP.11** | Guest legs: PTY, systemd, selinux, rootless, v1 | done: `.oracle/vm/guest-run.sh` (see `docs/TEST-ENVIRONMENT.md` item 26) |
-| **CP.12** | AppArmor leg (3 tests) needs an AppArmor guest (Ubuntu); `cgroup-cpu-realtime` needs a kernel with `RT_GROUP_SCHED` | open: decision pending |
+| **CP.12** | AppArmor leg (3 tests): Ubuntu 24.04 guest, `.oracle/vm/start-vm-ubuntu.sh` + `apparmor-leg.sh` | done: all 3 pass on rustrun and oracle. `cgroup-cpu-realtime` still needs a kernel with `RT_GROUP_SCHED` (open) |
 | **CP.13** | Possible leak of `/init memhog` processes after failed CRIU tests | open: not investigated |
 
 **Fixed this pass (2026-12-02):**

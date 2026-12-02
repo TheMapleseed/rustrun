@@ -234,6 +234,22 @@ copied into the guest. Building it inside the guest under TCG is much slower.
     with `doesn't have a proper root mount`, and the "cgroup v1 is deprecated"
     warning went to stderr instead of the (hidden by default) warning log.
 
+30. **AppArmor needs a second guest.** Fedora's kernel has no AppArmor, so the three
+    `process-apparmor-profile*` tests always skip there. They run in an Ubuntu 24.04
+    x86-64 guest (`noble-server-cloudimg-amd64.img`, sha256 `04e8f246…b6c94`, matching
+    Ubuntu's `SHA256SUMS`; the GPG signature of `SHA256SUMS` was not checked) booted by
+    `.oracle/vm/start-vm-ubuntu.sh` in the same `crun-vm` container (TCG, 2 vCPU, 3 GB,
+    SSH on `localhost:2223`, user `ubuntu`, same key). Setup: copy `tests/` (without
+    `tests/libcrun`), the **x86-64 `tests/init` taken from the Fedora guest** (the one
+    in git is arm64), the Fedora-built `rustrun` (it only needs glibc 2.39, Ubuntu 24.04
+    has 2.39) and the 1.30.1 oracle; then `.oracle/vm/apparmor-leg.sh <binary>`. Both the
+    oracle and rustrun pass all three tests there (not skips). Ubuntu sets
+    `kernel.apparmor_restrict_unprivileged_userns=1` and a 0750 home directory; the
+    latter exposed a product defect: after `unshare(CLONE_NEWUSER)` the container init
+    wrote `userns-wait` through a **path** under the state directory, and a path walk
+    through a directory owned by an unmapped id fails (`EACCES`). The init now uses the
+    state directory fd it opened before the clone (as C does with its sync socket).
+
 ## Harness changes (runner scripts and build files)
 
 | Change | Why |
@@ -283,7 +299,7 @@ skips the same tests in the same environment (the oracle skips one more:
 | `cgroup-cpu-realtime` | realtime needs cgroup v1 **and** a kernel with `CONFIG_RT_GROUP_SCHED`; Fedora's kernel has none (fails on the oracle in the v1 leg too) | No, not without a custom kernel |
 | `sd-notify-proxy`, `annotation-systemd-subgroup`, `annotation-delegate-cgroup[-dotdot]`, `annotation-systemd-force-cgroup-v1` | need `CGROUP_MANAGER=systemd` (the last also a v1 `name=systemd` mount) | Yes (systemd leg): all pass |
 | 18 TTY tests (`terminal-*`, `console-socket`, `test-*-tty`, `exec-test-uid-tty`) | need a TTY on stdout | Yes under `script`: all pass except 4, which fail on the oracle too |
-| `process-apparmor-profile*` (3) | AppArmor not available (Fedora's kernel is built without it) | No: needs an AppArmor guest (for example Ubuntu 24.04 cloud image) |
+| `process-apparmor-profile*` (3) | AppArmor not available (Fedora's kernel is built without it) | Yes in the Ubuntu 24.04 guest (item 30): all three pass |
 | `sysctl-kernel-hostname`, `sysctl-multiple` | the test skips on any error mentioning "sysctl"; crun and rustrun both reject `kernel.hostname` with the same message ``the sysctl `kernel.hostname` conflicts with OCI field `hostname` `` | No: the test cannot reach its assertion on any runtime |
 | `annotation-pidfd-receiver` | the test calls `tests/init check-feature pidfd`, which `init.c` does not implement ("unknown feature") | No: a defect of the suite, skipped on every runtime |
 | `setgroups-deny`, `additional-gids-setgroups-deny` | only meaningful for non-root | Yes (rootless leg): pass |
@@ -308,7 +324,9 @@ crun rejects by design.
   `kernel.hostname`), `annotation-pidfd-receiver` (`init` has no `check-feature
   pidfd`), and `terminal-allocation`, `terminal-detach`, `terminal-exec`,
   `terminal-exec-no-tty` (fail under a PTY on the oracle as well).
-- Not runnable in the Fedora guest: `process-apparmor-profile*` (needs an AppArmor
-  kernel) and `cgroup-cpu-realtime` (needs `CONFIG_RT_GROUP_SCHED`).
+- `process-apparmor-profile*` run in the Ubuntu guest (item 30), not in the Fedora
+  guest. `cgroup-cpu-realtime` needs a kernel with `CONFIG_RT_GROUP_SCHED` (neither
+  Fedora's nor Ubuntu's stock kernel has it).
+- `rustrun --version | head -1` panics on `EPIPE` (print to a closed stdout).
 - The CRIU tests can leave `/init memhog 10` processes behind when a test fails;
   whether a rustrun restore/delete path leaks them is not yet investigated.
