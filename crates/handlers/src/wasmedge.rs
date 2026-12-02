@@ -13,10 +13,7 @@ use crate::{
     wasm_can_handle_container,
 };
 
-const HOST_CANDIDATES: &[&str] = &[
-    "/usr/local/bin/wasmedge",
-    "/usr/bin/wasmedge",
-];
+const HOST_CANDIDATES: &[&str] = &["/usr/local/bin/wasmedge", "/usr/bin/wasmedge"];
 /// Path inside the container after bind-mount.
 const CONTAINER_BIN: &str = "/usr/local/bin/wasmedge";
 

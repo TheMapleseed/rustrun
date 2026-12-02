@@ -90,11 +90,7 @@ pub unsafe extern "C" fn libcrun_container_status_load(
     match store.read_status(id) {
         Ok(file) => {
             unsafe {
-                *out = Box::into_raw(Box::new(wrap_status(
-                    id.to_string(),
-                    state_root,
-                    file,
-                )));
+                *out = Box::into_raw(Box::new(wrap_status(id.to_string(), state_root, file)));
             }
             0
         }

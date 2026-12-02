@@ -14,11 +14,11 @@ workspace = true
 [features]
 default = []
 # Pure-Rust OCI seccomp BPF emitter (no libseccomp .so).
-native = ["dep:syscalls"]
+native = ["dep:syscalls", "dep:crun-utils"]
 
 [dependencies]
 crun-oci-spec = { path = "../oci-spec" }
-crun-utils = { path = "../utils" }
+crun-utils = { path = "../utils", optional = true }
 libcrun-sys = { path = "../libcrun-sys" }
 # Syscall name → number tables (pure Rust).
 syscalls = { version = "0.8", optional = true, default-features = false, features = ["std"] }

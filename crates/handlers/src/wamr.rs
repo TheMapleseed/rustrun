@@ -75,6 +75,8 @@ fn cookie_host(cookie: Option<&Cookie>) -> Result<&PathBuf> {
     cookie
         .and_then(|c| c.downcast_ref::<PathBuf>())
         .ok_or_else(|| {
-            HandlerError::Message("handler `wamr`: missing host binary cookie (load failed?)".into())
+            HandlerError::Message(
+                "handler `wamr`: missing host binary cookie (load failed?)".into(),
+            )
         })
 }

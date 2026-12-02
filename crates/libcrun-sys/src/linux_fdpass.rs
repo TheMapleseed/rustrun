@@ -92,12 +92,7 @@ pub fn connect_unix_socket(path: &str, dgram: bool) -> Result<OwnedFd, Errno> {
     } else {
         SocketType::STREAM
     };
-    let sock = socket_with(
-        AddressFamily::UNIX,
-        sock_type,
-        SocketFlags::CLOEXEC,
-        None,
-    )?;
+    let sock = socket_with(AddressFamily::UNIX, sock_type, SocketFlags::CLOEXEC, None)?;
 
     let connect_path;
     let _opath;
@@ -137,12 +132,7 @@ pub fn bind_unix_socket(path: &str, dgram: bool) -> Result<OwnedFd, Errno> {
     } else {
         SocketType::STREAM
     };
-    let sock = socket_with(
-        AddressFamily::UNIX,
-        sock_type,
-        SocketFlags::CLOEXEC,
-        None,
-    )?;
+    let sock = socket_with(AddressFamily::UNIX, sock_type, SocketFlags::CLOEXEC, None)?;
 
     let addr = if path.len() >= UNIX_PATH_MAX {
         let p = Path::new(path);

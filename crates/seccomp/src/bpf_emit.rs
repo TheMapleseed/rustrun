@@ -4,13 +4,14 @@
 //! (Amazon / rust-vmm). Filter shape is multi-action (per-rule RET), matching
 //! libseccomp / OCI — not seccompiler's single match_action model.
 
+use crate::SeccompError;
 use crate::bpf_insn::{
     AUDIT_ARCH_AARCH64, AUDIT_ARCH_RISCV64, AUDIT_ARCH_X32, AUDIT_ARCH_X86, AUDIT_ARCH_X86_64,
-    BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W,
-    BPF_MAX_LEN, CONDITION_MAX_LEN, SECCOMP_DATA_ARCH_OFFSET, SECCOMP_DATA_ARGS_OFFSET,
-    SECCOMP_DATA_ARG_SIZE, SECCOMP_DATA_NR_OFFSET, SockFilter, bpf_jump, bpf_stmt, program_to_bytes,
+    BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JMP, BPF_K, BPF_LD, BPF_MAX_LEN,
+    BPF_RET, BPF_W, CONDITION_MAX_LEN, SECCOMP_DATA_ARCH_OFFSET, SECCOMP_DATA_ARG_SIZE,
+    SECCOMP_DATA_ARGS_OFFSET, SECCOMP_DATA_NR_OFFSET, SockFilter, bpf_jump, bpf_stmt,
+    program_to_bytes,
 };
-use crate::SeccompError;
 
 /// Return action encoded as `SECCOMP_RET_*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +197,12 @@ fn condition_to_bpf(cond: &Condition, offset: u8) -> Vec<SockFilter> {
             vec![
                 bpf_stmt(BPF_LD | BPF_W | BPF_ABS, u32::from(msb_offset)),
                 bpf_stmt(BPF_ALU | BPF_AND | BPF_K, mask_msb),
-                bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, v_msb, 0, offset.saturating_add(3)),
+                bpf_jump(
+                    BPF_JMP | BPF_JEQ | BPF_K,
+                    v_msb,
+                    0,
+                    offset.saturating_add(3),
+                ),
                 bpf_stmt(BPF_LD | BPF_W | BPF_ABS, u32::from(lsb_offset)),
                 bpf_stmt(BPF_ALU | BPF_AND | BPF_K, mask_lsb),
                 bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, v_lsb, 0, offset),
@@ -215,7 +221,10 @@ fn compile_rule_block(rule: &Rule) -> Result<Vec<SockFilter>, SeccompError> {
     //   RET action
     let mut body: Vec<SockFilter> = Vec::new();
     if rule.conditions.is_empty() {
-        body.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, u32::from(SECCOMP_DATA_NR_OFFSET)));
+        body.push(bpf_stmt(
+            BPF_LD | BPF_W | BPF_ABS,
+            u32::from(SECCOMP_DATA_NR_OFFSET),
+        ));
         // jf=1 skips the RET when syscall mismatches.
         body.push(bpf_jump(
             BPF_JMP | BPF_JEQ | BPF_K,
@@ -249,7 +258,10 @@ fn compile_rule_block(rule: &Rule) -> Result<Vec<SockFilter>, SeccompError> {
     let cond_len: usize = cond_blocks.iter().map(Vec::len).sum();
     // LD + JEQ + conditions + RET
     let mut out = Vec::with_capacity(cond_len + 3);
-    out.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, u32::from(SECCOMP_DATA_NR_OFFSET)));
+    out.push(bpf_stmt(
+        BPF_LD | BPF_W | BPF_ABS,
+        u32::from(SECCOMP_DATA_NR_OFFSET),
+    ));
     let skip = u8::try_from(cond_len + 1).map_err(|_| {
         SeccompError::Message("seccomp rule too complex for classic BPF jumps".into())
     })?;
@@ -343,9 +355,8 @@ pub fn compile_filter(
         let remaining = n - i - 1;
         // If match: jump over remaining checks + RET default → into rules (jt).
         // If miss: fall through (jf=0) to next check / RET.
-        let jt = u8::try_from(remaining + 1).map_err(|_| {
-            SeccompError::Message("too many seccomp architectures".into())
-        })?;
+        let jt = u8::try_from(remaining + 1)
+            .map_err(|_| SeccompError::Message("too many seccomp architectures".into()))?;
         header.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, *arch, jt, 0));
     }
     header.push(bpf_stmt(BPF_RET | BPF_K, default.to_ret()));

@@ -14,12 +14,12 @@ const BPF_OBJ_GET: u32 = 7;
 const BPF_PROG_ATTACH: u32 = 8;
 /// `BPF_PROG_DETACH`
 const BPF_PROG_DETACH: u32 = 9;
-/// `BPF_PROG_GET_FD_BY_ID`
-const BPF_PROG_GET_FD_BY_ID: u32 = 14;
+/// `BPF_PROG_GET_FD_BY_ID` (`enum bpf_cmd`; 14 is `BPF_MAP_GET_FD_BY_ID`).
+const BPF_PROG_GET_FD_BY_ID: u32 = 13;
 /// `BPF_OBJ_GET_INFO_BY_FD`
 const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
-/// `BPF_PROG_QUERY`
-const BPF_PROG_QUERY: u32 = 17;
+/// `BPF_PROG_QUERY` (`enum bpf_cmd`; 17 is `BPF_RAW_TRACEPOINT_OPEN`).
+const BPF_PROG_QUERY: u32 = 16;
 
 /// `BPF_PROG_TYPE_CGROUP_DEVICE` (`linux/bpf.h`; after `SK_SKB` = 14).
 const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
@@ -292,4 +292,25 @@ pub fn bpf_prog_attach_cgroup_device(prog: &OwnedFd, cgroup_dirfd: RawFd) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Values from `enum bpf_cmd` / `enum bpf_attach_type` / `enum bpf_prog_type`
+    /// in `linux/bpf.h`. A wrong number issues a different syscall command.
+    #[test]
+    fn command_numbers_match_kernel_uapi() {
+        assert_eq!(BPF_PROG_LOAD, 5);
+        assert_eq!(BPF_OBJ_PIN, 6);
+        assert_eq!(BPF_OBJ_GET, 7);
+        assert_eq!(BPF_PROG_ATTACH, 8);
+        assert_eq!(BPF_PROG_DETACH, 9);
+        assert_eq!(BPF_PROG_GET_FD_BY_ID, 13);
+        assert_eq!(BPF_OBJ_GET_INFO_BY_FD, 15);
+        assert_eq!(BPF_PROG_QUERY, 16);
+        assert_eq!(BPF_CGROUP_DEVICE, 6);
+        assert_eq!(BPF_PROG_TYPE_CGROUP_DEVICE, 15);
+    }
 }

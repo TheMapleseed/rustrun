@@ -199,7 +199,16 @@ fn set_loopback_up_netlink() -> Result<(), (Errno, &'static str)> {
 
     // SAFETY: receive ACK / error.
     #[allow(unsafe_code)]
-    let got = unsafe { libc::recvfrom(sock, buf.as_mut_ptr() as *mut _, buf.len(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    let got = unsafe {
+        libc::recvfrom(
+            sock,
+            buf.as_mut_ptr() as *mut _,
+            buf.len(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
     // SAFETY: close after recv.
     #[allow(unsafe_code)]
     unsafe {
@@ -222,10 +231,7 @@ fn set_loopback_up_netlink() -> Result<(), (Errno, &'static str)> {
         // SAFETY: ACK payload present.
         #[allow(unsafe_code)]
         let err_code = unsafe {
-            std::ptr::read_unaligned(
-                buf.as_ptr()
-                    .add(std::mem::size_of::<NlMsgHdr>()) as *const i32,
-            )
+            std::ptr::read_unaligned(buf.as_ptr().add(std::mem::size_of::<NlMsgHdr>()) as *const i32)
         };
         // 0 means success acknowledgement (NLM_F_ACK).
         if err_code < 0 {
@@ -258,11 +264,7 @@ pub fn kill_raw(pid: rustix::process::Pid, sig: i32) -> Result<(), Errno> {
     // SAFETY: positive pid from `Pid`; sig is a kernel signal number.
     #[allow(unsafe_code)]
     let ret = unsafe { libc::kill(raw, sig) };
-    if ret < 0 {
-        Err(errno_last())
-    } else {
-        Ok(())
-    }
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
 }
 
 /// `_exit(2)` — terminate immediately without running atexit/`Drop` (C `_safe_exit`).
@@ -284,11 +286,7 @@ pub fn clearenv() -> Result<(), Errno> {
     // SAFETY: libc clearenv; child is single-threaded on the create path.
     #[allow(unsafe_code)]
     let ret = unsafe { libc::clearenv() };
-    if ret < 0 {
-        Err(errno_last())
-    } else {
-        Ok(())
-    }
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
 }
 
 /// `setenv(3)` — set `name=value`, overwriting any previous value.
@@ -298,11 +296,7 @@ pub fn setenv(name: &str, value: &str) -> Result<(), Errno> {
     // SAFETY: setenv copies name/value; pointers need only be valid for the call.
     #[allow(unsafe_code)]
     let ret = unsafe { libc::setenv(c_name.as_ptr(), c_value.as_ptr(), 1) };
-    if ret < 0 {
-        Err(errno_last())
-    } else {
-        Ok(())
-    }
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
 }
 
 /// `prctl(PR_SET_CHILD_SUBREAPER, 1)` — become subreaper for orphaned children.
@@ -528,7 +522,7 @@ pub fn check_proc_super_magic(fd: impl std::os::fd::AsFd) -> Result<(), Errno> {
     use rustix::fs::{PROC_SUPER_MAGIC, fstatfs};
 
     let sfs = fstatfs(fd)?;
-    if sfs.f_type != i64::from(PROC_SUPER_MAGIC) {
+    if sfs.f_type != PROC_SUPER_MAGIC {
         // C: errno 0 + "not on a procfs"; map to INVAL for Result<(), Errno>.
         return Err(Errno::INVAL);
     }
@@ -536,7 +530,10 @@ pub fn check_proc_super_magic(fd: impl std::os::fd::AsFd) -> Result<(), Errno> {
 }
 
 /// C `libcrun_open_proc_file` without a cached container proc fd.
-pub fn open_proc_file(path: &str, flags: rustix::fs::OFlags) -> Result<std::os::fd::OwnedFd, Errno> {
+pub fn open_proc_file(
+    path: &str,
+    flags: rustix::fs::OFlags,
+) -> Result<std::os::fd::OwnedFd, Errno> {
     use rustix::fs::{Mode, OFlags, openat};
 
     let proc_fd = open_proc()?;
@@ -714,6 +711,7 @@ pub fn command_mark_fds_cloexec_at_exec(cmd: &mut std::process::Command) {
 /// `argv` is the full argv including argv0. `env` is `KEY=VAL` entries; `None`
 /// inherits the current environment (`environ`). Returns the process exit code
 /// (0 = success). `timeout_secs == 0` means wait indefinitely.
+#[allow(clippy::too_many_arguments)]
 pub fn run_hook_process(
     path: &str,
     argv: &[&str],
@@ -824,11 +822,7 @@ pub fn run_hook_process(
                         let mut env_ptrs: Vec<*const libc::c_char> =
                             c_env.iter().map(|s| s.as_ptr()).collect();
                         env_ptrs.push(std::ptr::null());
-                        libc::execvpe(
-                            c_path.as_ptr(),
-                            arg_ptrs.as_ptr(),
-                            env_ptrs.as_ptr(),
-                        );
+                        libc::execvpe(c_path.as_ptr(), arg_ptrs.as_ptr(), env_ptrs.as_ptr());
                     }
                     None => {
                         // Inherit environ (C `env = environ`).
@@ -850,8 +844,8 @@ pub fn run_hook_process(
             drop(pipe_w);
 
             let status = if timeout_secs > 0 {
-                let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_secs(timeout_secs);
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
                 loop {
                     match crate::linux_process::waitpid_ignore_stopped(
                         Some(pid),
@@ -859,10 +853,8 @@ pub fn run_hook_process(
                     ) {
                         Ok(Some((_p, st))) => break st,
                         Ok(None) if std::time::Instant::now() > deadline => {
-                            let _ = rustix::process::kill_process(
-                                pid,
-                                rustix::process::Signal::KILL,
-                            );
+                            let _ =
+                                rustix::process::kill_process(pid, rustix::process::Signal::KILL);
                             let _ = crate::linux_process::waitpid_ignore_stopped(
                                 Some(pid),
                                 rustix::process::WaitOptions::empty(),

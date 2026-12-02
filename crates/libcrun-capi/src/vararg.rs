@@ -115,7 +115,11 @@ pub unsafe extern "C" fn libcrun_error(errno_: c_int, fmt: *const c_char, args: 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn libcrun_fail_with_error(errno_: c_int, fmt: *const c_char, args: ...) -> ! {
+pub unsafe extern "C" fn libcrun_fail_with_error(
+    errno_: c_int,
+    fmt: *const c_char,
+    args: ...
+) -> ! {
     // SAFETY: format then noreturn log/exit (historic trampoline leaked on abort).
     let formatted = unsafe { format_msg(fmt, args) };
     unsafe { crun_capi_fail_with_error_str(errno_, formatted) }

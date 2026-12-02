@@ -162,9 +162,17 @@ pub fn waitpid_ignore_stopped(
     pid: Option<Pid>,
     options: rustix::process::WaitOptions,
 ) -> Result<Option<(Pid, rustix::process::WaitStatus)>, Errno> {
-    use rustix::process::waitpid;
+    use rustix::process::{wait, waitpid};
     loop {
-        match waitpid(pid, options)? {
+        // `waitpid(None, ..)` is `wait4(0, ..)` (children in our own process
+        // group only). C uses `waitpid(-1, ..)`; a container init that called
+        // `setsid` or was restored by CRIU lives in another group and must
+        // still be reaped, so `None` means "any child" via `wait`.
+        let waited = match pid {
+            Some(p) => waitpid(Some(p), options)?,
+            None => wait(options)?,
+        };
+        match waited {
             Some((_p, status)) if status.stopped() || status.continued() => continue,
             other => return Ok(other),
         }

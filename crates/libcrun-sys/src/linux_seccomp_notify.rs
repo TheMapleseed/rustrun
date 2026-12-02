@@ -82,10 +82,7 @@ impl SeccompNotifyContext {
             .map_err(|e| {
                 // C `seccomp GET_NOTIF_SIZES` + strerror (no `(os error N)`).
                 let full = std::io::Error::from_raw_os_error(e.raw_os_error()).to_string();
-                let msg = full
-                    .split(" (os error")
-                    .next()
-                    .unwrap_or(full.as_str());
+                let msg = full.split(" (os error").next().unwrap_or(full.as_str());
                 format!("seccomp GET_NOTIF_SIZES: {msg}")
             })?;
         let sreq = vec![0_u8; sizes.seccomp_notif as usize];

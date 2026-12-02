@@ -41,11 +41,7 @@ pub fn setns_flags(ns_fd: impl AsFd, nstype: u64) -> Result<(), Errno> {
     // SAFETY: setns on a valid namespace/pidfd with CLONE_NEW* bits.
     #[allow(unsafe_code)]
     let ret = unsafe { libc::setns(ns_fd.as_fd().as_raw_fd(), nstype as libc::c_int) };
-    if ret < 0 {
-        Err(errno_last())
-    } else {
-        Ok(())
-    }
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
 }
 
 /// Owning user namespace of `ns_fd` (`ioctl(NS_GET_USERNS)`).

@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+// Compiled for unit tests even without `native`, where only tests use it.
+#[cfg(any(feature = "native", test))]
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 mod bpf_emit;
 mod bpf_insn;
 mod notify;
@@ -18,6 +21,7 @@ pub use notify::{
     load_notify_plugins, parse_plugin_list, resolve_plugins_spec,
 };
 
+#[cfg(feature = "native")]
 use bpf_emit::{CmpOp, Condition, FilterAction, Rule, compile_filter, resolve_audit_arch};
 
 #[derive(Debug)]

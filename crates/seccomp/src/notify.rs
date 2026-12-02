@@ -137,16 +137,13 @@ pub fn handle_notify(
     notify_fd: RawFd,
 ) -> Result<bool, SeccompError> {
     match ctx {
-        Some(ctx) => ctx
-            .inner
-            .handle(notify_fd)
-            .map_err(|e| {
-                // C `ioctl` on NOTIF_RECV / NOTIF_SEND.
-                SeccompError::Message(format!(
-                    "ioctl: {}",
-                    crun_utils::errno_message(e.raw_os_error())
-                ))
-            }),
+        Some(ctx) => ctx.inner.handle(notify_fd).map_err(|e| {
+            // C `ioctl` on NOTIF_RECV / NOTIF_SEND.
+            SeccompError::Message(format!(
+                "ioctl: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        }),
         None => handle_notify_default(notify_fd),
     }
 }

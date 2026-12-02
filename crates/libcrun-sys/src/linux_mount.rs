@@ -226,11 +226,7 @@ pub fn statmount(req: &MntIdReq, buf: &mut [u8]) -> Result<(), Errno> {
             0u32,
         )
     };
-    if ret < 0 {
-        Err(errno_last())
-    } else {
-        Ok(())
-    }
+    if ret < 0 { Err(errno_last()) } else { Ok(()) }
 }
 
 /// `mount_setattr(fd, "", AT_EMPTY_PATH [| AT_RECURSIVE], attr)`.

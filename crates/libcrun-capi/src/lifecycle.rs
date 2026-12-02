@@ -26,12 +26,7 @@ unsafe fn ctx_id_bundle(ctx: LibcrunContextT) -> Result<(String, String), String
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "container id not set".to_string())?
         .to_string();
-    let bundle = ctx
-        .inner
-        .bundle
-        .as_deref()
-        .unwrap_or(".")
-        .to_string();
+    let bundle = ctx.inner.bundle.as_deref().unwrap_or(".").to_string();
     Ok((id, bundle))
 }
 
@@ -533,13 +528,7 @@ pub unsafe extern "C" fn libcrun_container_exec_json(
     let process = match crun_rs::oci_spec::Process::from_json(pj) {
         Ok(p) => p,
         Err(e) => {
-            return unsafe {
-                set_error(
-                    err,
-                    0,
-                    &format!("cannot parse process file: `{e}`"),
-                )
-            };
+            return unsafe { set_error(err, 0, &format!("cannot parse process file: `{e}`")) };
         }
     };
     let opts = ExecOptions {
@@ -583,13 +572,7 @@ pub unsafe extern "C" fn libcrun_container_exec_with_options_json(
     let process = match crun_rs::oci_spec::Process::from_json(pj) {
         Ok(p) => p,
         Err(e) => {
-            return unsafe {
-                set_error(
-                    err,
-                    0,
-                    &format!("cannot parse process file: `{e}`"),
-                )
-            };
+            return unsafe { set_error(err, 0, &format!("cannot parse process file: `{e}`")) };
         }
     };
     let exec_opts = ExecOptions {

@@ -251,15 +251,13 @@ fn bind_or_mknod_char(rootfs: &str, rel: &str, host: &str, major: u32, minor: u3
     let mode = Mode::from_bits_truncate(0o666);
     let dev = rfs::makedev(major, minor);
     if !dest.exists() {
-        rfs::mknodat(CWD, dest.as_os_str(), FileType::CharacterDevice, mode, dev).map_err(
-            |e| {
-                HandlerError::Message(format!(
-                    "mknodat `{}`: {}",
-                    dest.display(),
-                    crun_utils::errno_message(e.raw_os_error())
-                ))
-            },
-        )?;
+        rfs::mknodat(CWD, dest.as_os_str(), FileType::CharacterDevice, mode, dev).map_err(|e| {
+            HandlerError::Message(format!(
+                "mknodat `{}`: {}",
+                dest.display(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
     }
     Ok(())
 }

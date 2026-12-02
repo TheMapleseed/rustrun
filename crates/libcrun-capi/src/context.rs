@@ -32,10 +32,7 @@ pub unsafe extern "C" fn libcrun_context_new(
         ..Default::default()
     };
     let boxed = Box::new(LibcrunContext {
-        state_root_c: inner
-            .state_root
-            .as_deref()
-            .map(owned_cstring),
+        state_root_c: inner.state_root.as_deref().map(owned_cstring),
         pid_file_c: None,
         inner,
     });
@@ -219,7 +216,8 @@ pub unsafe extern "C" fn libcrun_context_get_handler_feature_tags(
     }
     // Allocate NULL-terminated array of malloc'd strings (caller frees each + array).
     let n = tags.len();
-    let arr = unsafe { libc::malloc((n + 1) * std::mem::size_of::<*mut c_char>()) as *mut *mut c_char };
+    let arr =
+        unsafe { libc::malloc((n + 1) * std::mem::size_of::<*mut c_char>()) as *mut *mut c_char };
     if arr.is_null() {
         unsafe {
             crate::error::set_error(err, libc::ENOMEM, "out of memory");
