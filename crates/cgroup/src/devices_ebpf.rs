@@ -1,17 +1,19 @@
 //! cgroup v2 device filter via eBPF (C `create_dev_bpf` / `libcrun_ebpf_load`).
 
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "systemd")]
+use std::path::PathBuf;
 
 use crun_oci_spec::LinuxDeviceCgroup;
-use libcrun_sys::{
-    BpfInsn, bpf_obj_get, bpf_obj_pin, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device,
-    bpf_prog_query_cgroup_device, bpf_prog_xlated_bytes,
-};
+use libcrun_sys::{BpfInsn, bpf_prog_attach_cgroup_device, bpf_prog_load_cgroup_device};
+#[cfg(feature = "systemd")]
+use libcrun_sys::{bpf_obj_get, bpf_obj_pin, bpf_prog_query_cgroup_device, bpf_prog_xlated_bytes};
 
 use crate::mode::CgroupError;
 
 /// C `SYS_FS_BPF`.
+#[cfg(feature = "systemd")]
 pub const SYS_FS_BPF: &str = "/sys/fs/bpf";
 
 // Instruction class / size / mode bits (linux/bpf_common.h).
@@ -372,12 +374,14 @@ pub fn apply_devices_v2(
 }
 
 /// Whether `/sys/fs/bpf` is a BPF filesystem (C `has_bpf_fs`).
+#[cfg(feature = "systemd")]
 pub fn has_bpf_fs() -> bool {
     libcrun_sys::has_bpf_fs()
 }
 
 /// Confirm systemd attached at least one `BPF_CGROUP_DEVICE` program on the
 /// scope cgroup (C `verify_ebpf_device_filter_installed`).
+#[cfg(feature = "systemd")]
 pub fn verify_ebpf_device_filter_installed(cgroup_path: &str) -> Result<(), CgroupError> {
     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
 
@@ -410,6 +414,7 @@ pub fn verify_ebpf_device_filter_installed(cgroup_path: &str) -> Result<(), Cgro
 }
 
 /// Pin path for a systemd scope (C `bpfprog_path_from_scope`).
+#[cfg(feature = "systemd")]
 pub fn bpfprog_path_from_scope(scope: &str) -> PathBuf {
     let flat: String = scope
         .chars()
@@ -419,6 +424,7 @@ pub fn bpfprog_path_from_scope(scope: &str) -> PathBuf {
 }
 
 /// Best-effort unlink of a systemd-scoped BPF pin (C destroy path).
+#[cfg(feature = "systemd")]
 pub fn unlink_bpfprog_for_scope(scope: &str) {
     if scope.is_empty() {
         return;
@@ -426,6 +432,7 @@ pub fn unlink_bpfprog_for_scope(scope: &str) {
     let _ = std::fs::remove_file(bpfprog_path_from_scope(scope));
 }
 
+#[cfg(feature = "systemd")]
 fn program_insns_bytes(insns: &[BpfInsn]) -> Vec<u8> {
     let mut out = Vec::with_capacity(std::mem::size_of_val(insns));
     for insn in insns {
@@ -437,6 +444,7 @@ fn program_insns_bytes(insns: &[BpfInsn]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "systemd")]
 fn read_pinned_xlated(path: &Path) -> Result<Vec<u8>, CgroupError> {
     let prog = bpf_obj_get(path).map_err(|e| {
         CgroupError::Message(format!(
@@ -454,6 +462,7 @@ fn read_pinned_xlated(path: &Path) -> Result<Vec<u8>, CgroupError> {
     })
 }
 
+#[cfg(feature = "systemd")]
 fn load_and_read_xlated(insns: &[BpfInsn], pin: &Path) -> Result<Vec<u8>, CgroupError> {
     let _ = std::fs::remove_file(pin);
     let prog = bpf_prog_load_cgroup_device(insns).map_err(|(e, log)| {
@@ -481,6 +490,7 @@ fn load_and_read_xlated(insns: &[BpfInsn], pin: &Path) -> Result<Vec<u8>, Cgroup
 ///
 /// Returns `Ok(true)` when unchanged, `Ok(false)` when different (caller must
 /// error — systemd cannot replace `BPFProgram`). Missing pin → `Ok(false)`.
+#[cfg(feature = "systemd")]
 pub fn systemd_bpf_devices_unchanged(
     scope: &str,
     devices: &[LinuxDeviceCgroup],
@@ -507,6 +517,7 @@ pub fn systemd_bpf_devices_unchanged(
 ///
 /// Loads and pins under `/sys/fs/bpf/crun/<flat_scope>` without attaching;
 /// systemd attaches via the `BPFProgram` property. Returns the pin path.
+#[cfg(feature = "systemd")]
 pub fn pin_devices_program_for_systemd(
     scope: &str,
     devices: &[LinuxDeviceCgroup],
@@ -547,6 +558,7 @@ pub fn pin_devices_program_for_systemd(
 }
 
 /// Format one systemd `DeviceAllow` device string (C `append_device_allow`).
+#[cfg(feature = "systemd")]
 pub fn device_allow_name(type_ch: char, major: i32, minor: i32) -> Option<String> {
     const WILDCARD: i32 = -1;
     if major == WILDCARD && minor != WILDCARD {
@@ -564,6 +576,7 @@ pub fn device_allow_name(type_ch: char, major: i32, minor: i32) -> Option<String
 }
 
 /// Default devices used for systemd `DeviceAllow` (C `get_default_devices`).
+#[cfg(feature = "systemd")]
 pub fn default_device_allows() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for d in DEFAULT_DEVICES {

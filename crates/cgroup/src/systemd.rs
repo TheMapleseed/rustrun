@@ -211,7 +211,13 @@ pub fn enter_systemd(
         .collect::<Result<Vec<_>, CgroupError>>()?;
     let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
 
-    let _job: OwnedObjectPath = proxy
+    // Subscribe before the call so the completion signal cannot be missed
+    // (C `systemd_check_job_status_setup`).
+    let mut job_removed = proxy
+        .receive_signal("JobRemoved")
+        .map_err(|e| CgroupError::Message(format!("sd-bus match signal: {e}")))?;
+
+    let job: OwnedObjectPath = proxy
         .call("StartTransientUnit", &(scope.as_str(), "fail", props, aux))
         .map_err(|e| {
             // C `sd-bus call: %s` (D-Bus error message / name).
@@ -219,6 +225,11 @@ pub fn enter_systemd(
             maybe_register_missing_property(state_dir, &msg);
             CgroupError::Message(msg)
         })?;
+
+    // `StartTransientUnit` only queues a job. Until it finishes the pid has
+    // not been moved into the scope yet, so reading its cgroup now would
+    // return the caller's own cgroup (and a later kill would take that down).
+    wait_for_job(&mut job_removed, job.as_str(), "creating")?;
 
     let mut path = read_unified_cgroup_for_pid(pid).unwrap_or_else(|| format!("/{scope}"));
     if let Some(sub) = subgroup.filter(|s| !s.is_empty() && *s != ".") {
@@ -234,15 +245,26 @@ pub fn enter_systemd(
         crate::move_pid::move_process_to_cgroup(pid, &sub_path, None)?;
         path = sub_path;
     }
+    // C `systemd_finalize`: enable the controllers along the scope path (a
+    // controller systemd does not manage, e.g. hugetlb, is otherwise missing
+    // from the scope when the resources are written).
+    crate::enable_controllers(&path)?;
     if let Some(res) = resources {
         // When systemd attached the device filter via BPFProgram, skip
         // re-applying devices through cgroupfs (C `bpf_dev_set`).
-        if devices_via_bpf {
+        let applied = if devices_via_bpf {
             let mut res_no_dev = res.clone();
             res_no_dev.devices = None;
-            let _ = update_cgroup_resources(&path, &res_no_dev);
+            update_cgroup_resources(&path, &res_no_dev)
         } else {
-            let _ = update_cgroup_resources(&path, res);
+            update_cgroup_resources(&path, res)
+        };
+        // C `fail_destroy`: the caller never gets a status for a scope whose
+        // resources were refused, so stop it here and report the error.
+        if let Err(e) = applied {
+            let _ = crate::cgroup_killall_path(&path, libcrun_sys::rustix::process::Signal::KILL);
+            let _ = destroy_systemd_scope(&scope, user);
+            return Err(e);
         }
     }
 
@@ -1116,13 +1138,48 @@ pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError>
     )
     .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
+    let job_removed = proxy
+        .receive_signal("JobRemoved")
+        .map_err(|e| CgroupError::Message(format!("sd-bus match signal: {e}")));
     let stop_result = proxy.call("StopUnit", &(scope, "replace"));
     // C unlinks the BPF pin after StopUnit regardless of stop errors.
     #[cfg(target_os = "linux")]
     crate::devices_ebpf::unlink_bpfprog_for_scope(scope);
-    let _job: OwnedObjectPath =
+    let job: OwnedObjectPath =
         stop_result.map_err(|e| CgroupError::Message(format!("sd-bus call: {e}")))?;
-    Ok(())
+    wait_for_job(&mut job_removed?, job.as_str(), "removing")
+}
+
+/// Block until systemd reports the given job finished (C
+/// `systemd_check_job_status`). Any result other than `done` is an error.
+#[cfg(feature = "systemd")]
+fn wait_for_job(
+    signals: &mut impl Iterator<Item = zbus::Message>,
+    job: &str,
+    op: &str,
+) -> Result<(), CgroupError> {
+    use zbus::zvariant::OwnedObjectPath;
+
+    for msg in signals {
+        let Ok((_id, path, unit, result)) = msg
+            .body()
+            .deserialize::<(u32, OwnedObjectPath, String, String)>()
+        else {
+            continue;
+        };
+        if path.as_str() != job {
+            continue;
+        }
+        if result != "done" {
+            return Err(CgroupError::Message(format!(
+                "error `{op}` systemd unit `{unit}`: got `{result}`"
+            )));
+        }
+        return Ok(());
+    }
+    Err(CgroupError::Message(format!(
+        "sd-bus process: signal stream closed while `{op}` systemd unit"
+    )))
 }
 
 #[cfg(not(feature = "systemd"))]

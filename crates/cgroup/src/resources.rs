@@ -4,7 +4,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crun_oci_spec::{LinuxCpu, LinuxMemory, LinuxPids, LinuxResources};
+use crun_oci_spec::{
+    LinuxCpu, LinuxDeviceCgroup, LinuxHugepageLimit, LinuxMemory, LinuxPids, LinuxResources,
+};
 
 use crate::mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode};
 
@@ -178,16 +180,13 @@ fn cgroup_dir(cgroup_path: &str, mode: CgroupMode) -> PathBuf {
 
 fn write_file(path: &Path, data: &str) -> Result<(), CgroupError> {
     // C `write_cgroup_file` / `write_file_at_with_flags`.
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|e| {
-            CgroupError::Message(format!(
-                "open `{}` for writing: {}",
-                path.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
+    let mut f = fs::OpenOptions::new().write(true).open(path).map_err(|e| {
+        CgroupError::Message(format!(
+            "open `{}` for writing: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     f.write_all(data.as_bytes()).map_err(|e| {
         CgroupError::Message(format!(
             "write to `{}`: {}",
@@ -485,6 +484,47 @@ fn write_block_io(
     Ok(())
 }
 
+/// C `write_hugetlb_resources`: `hugetlb.<size>.{max|limit_in_bytes}`, plus the
+/// reservation counter (`hugetlb.<size>.rsvd.*`, Linux >= 5.7) when present.
+fn write_hugetlb(
+    dir: &Path,
+    cgroup2: bool,
+    limits: &[LinuxHugepageLimit],
+) -> Result<(), CgroupError> {
+    let suffix = if cgroup2 { "max" } else { "limit_in_bytes" };
+    let mut skip_rsvd = false;
+    for entry in limits {
+        let (Some(page_size), Some(limit)) = (entry.page_size.as_deref(), entry.limit) else {
+            continue;
+        };
+        // The page size becomes part of a file name; refuse path syntax.
+        if page_size.is_empty() || page_size.contains(['/', '\0']) || page_size.starts_with('.') {
+            return Err(CgroupError::Message(format!(
+                "invalid hugepage size `{page_size}`"
+            )));
+        }
+        let value = limit.to_string();
+        write_file(&dir.join(format!("hugetlb.{page_size}.{suffix}")), &value)?;
+        if skip_rsvd {
+            continue;
+        }
+        let rsvd = dir.join(format!("hugetlb.{page_size}.rsvd.{suffix}"));
+        match write_file(&rsvd, &value) {
+            Ok(()) => {}
+            Err(CgroupError::Message(m))
+                if crun_utils::errno_message_matches(
+                    &m,
+                    libcrun_sys::rustix::io::Errno::NOENT.raw_os_error(),
+                ) =>
+            {
+                skip_rsvd = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn apply_v2(dir: &Path, resources: &LinuxResources) -> Result<(), CgroupError> {
     if resources.network.is_some() {
         return Err(CgroupError::Message(
@@ -501,6 +541,9 @@ fn apply_v2(dir: &Path, resources: &LinuxResources) -> Result<(), CgroupError> {
         write_cpu(dir, true, cpu)?;
     }
     write_block_io(dir, true, resources)?;
+    if let Some(ref hugepages) = resources.hugepage_limits {
+        write_hugetlb(dir, true, hugepages)?;
+    }
     write_unified(dir, resources)?;
     #[cfg(target_os = "linux")]
     crate::devices_ebpf::apply_devices_v2(dir, resources.devices.as_deref())?;
@@ -533,6 +576,127 @@ fn apply_v1(cgroup_path: &str, resources: &LinuxResources) -> Result<(), CgroupE
         false,
         resources,
     )?;
+    if let Some(ref hugepages) = resources.hugepage_limits {
+        write_hugetlb(
+            &Path::new(CGROUP_ROOT).join("hugetlb").join(trimmed),
+            false,
+            hugepages,
+        )?;
+    }
+    if let Some(ref network) = resources.network {
+        write_network_v1(trimmed, network)?;
+    }
+    if let Some(ref devices) = resources.devices
+        && !devices.is_empty()
+    {
+        write_devices_v1(
+            &Path::new(CGROUP_ROOT).join("devices").join(trimmed),
+            devices,
+        )?;
+    }
+    Ok(())
+}
+
+/// C `write_network_resources`: `net_cls.classid` and `net_prio.ifpriomap`.
+fn write_network_v1(trimmed: &str, network: &serde_json::Value) -> Result<(), CgroupError> {
+    write_network_v1_at(
+        &Path::new(CGROUP_ROOT).join("net_cls").join(trimmed),
+        &Path::new(CGROUP_ROOT).join("net_prio").join(trimmed),
+        network,
+    )
+}
+
+fn write_network_v1_at(
+    net_cls: &Path,
+    net_prio: &Path,
+    network: &serde_json::Value,
+) -> Result<(), CgroupError> {
+    if let Some(class_id) = network
+        .get("classID")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|id| *id != 0)
+    {
+        write_file(&net_cls.join("net_cls.classid"), &class_id.to_string())?;
+    }
+    if let Some(priorities) = network
+        .get("priorities")
+        .and_then(serde_json::Value::as_array)
+        .filter(|p| !p.is_empty())
+    {
+        let path = net_prio.join("net_prio.ifpriomap");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|e| {
+                CgroupError::Message(format!(
+                    "open `net_prio.ifpriomap`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+        for prio in priorities {
+            // The kernel parses one `<ifname> <priority>` record per write.
+            let line = format!(
+                "{} {}\n",
+                prio.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                prio.get("priority")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            );
+            f.write_all(line.as_bytes()).map_err(|e| {
+                CgroupError::Message(format!(
+                    "write `net_prio.ifpriomap`: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Baseline devices every container may use (C `default_devices`).
+const V1_DEFAULT_DEVICES: &[(char, Option<u32>, Option<u32>, &str)] = &[
+    ('c', None, None, "m"),
+    ('b', None, None, "m"),
+    ('c', Some(1), Some(3), "rwm"),
+    ('c', Some(1), Some(8), "rwm"),
+    ('c', Some(1), Some(7), "rwm"),
+    ('c', Some(5), Some(0), "rwm"),
+    ('c', Some(1), Some(5), "rwm"),
+    ('c', Some(1), Some(9), "rwm"),
+    ('c', Some(5), Some(1), "rwm"),
+    ('c', Some(136), None, "rwm"),
+    ('c', Some(5), Some(2), "rwm"),
+    ('c', Some(10), Some(200), "rwm"),
+];
+
+/// C `write_devices_resources_v1`: the OCI rules first, then the default allow list.
+fn write_devices_v1(dir: &Path, devices: &[LinuxDeviceCgroup]) -> Result<(), CgroupError> {
+    let number = |n: Option<i64>| n.map_or_else(|| "*".to_string(), |v| v.to_string());
+    for dev in devices {
+        let file = if dev.allow == Some(true) {
+            "devices.allow"
+        } else {
+            "devices.deny"
+        };
+        let rule = match dev.r#type.as_deref() {
+            None => "a".to_string(),
+            Some(t) if t.starts_with('a') => "a".to_string(),
+            Some(t) => format!(
+                "{t} {}:{} {}",
+                number(dev.major),
+                number(dev.minor),
+                dev.access.as_deref().unwrap_or("")
+            ),
+        };
+        write_file(&dir.join(file), &rule)?;
+    }
+    for (kind, major, minor, access) in V1_DEFAULT_DEVICES {
+        let n = |v: &Option<u32>| v.map_or_else(|| "*".to_string(), |v| v.to_string());
+        let rule = format!("{kind} {}:{} {access}", n(major), n(minor));
+        write_file(&dir.join("devices.allow"), &rule)?;
+    }
     Ok(())
 }
 
@@ -578,6 +742,96 @@ pub fn update_cgroup_resources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hugepage(size: &str, limit: u64) -> LinuxHugepageLimit {
+        LinuxHugepageLimit {
+            page_size: Some(size.into()),
+            limit: Some(limit),
+        }
+    }
+
+    #[test]
+    fn hugetlb_writes_limit_and_rsvd_when_present() {
+        let dir = std::env::temp_dir().join(format!("crun-hugetlb-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for f in ["hugetlb.2MB.max", "hugetlb.2MB.rsvd.max", "hugetlb.1GB.max"] {
+            fs::write(dir.join(f), "max").unwrap();
+        }
+        // 1GB has no rsvd file: skipped silently, 2MB gets both.
+        write_hugetlb(
+            &dir,
+            true,
+            &[hugepage("2MB", 2_097_152), hugepage("1GB", 1_073_741_824)],
+        )
+        .unwrap();
+        let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(read("hugetlb.2MB.max"), "2097152");
+        assert_eq!(read("hugetlb.2MB.rsvd.max"), "2097152");
+        assert_eq!(read("hugetlb.1GB.max"), "1073741824");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devices_v1_writes_rules_then_default_allow_list() {
+        let dir = std::env::temp_dir().join(format!("crun-devv1-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for f in ["devices.allow", "devices.deny"] {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let rules = [
+            LinuxDeviceCgroup {
+                allow: Some(false),
+                ..LinuxDeviceCgroup::default()
+            },
+            LinuxDeviceCgroup {
+                allow: Some(true),
+                r#type: Some("c".into()),
+                major: Some(10),
+                minor: None,
+                access: Some("rw".into()),
+            },
+        ];
+        write_devices_v1(&dir, &rules).unwrap();
+        // The file keeps only the last write; the default list ends with `c 10:200 rwm`.
+        assert_eq!(fs::read_to_string(dir.join("devices.deny")).unwrap(), "a");
+        assert_eq!(
+            fs::read_to_string(dir.join("devices.allow")).unwrap(),
+            "c 10:200 rwm"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_v1_writes_classid_and_priorities() {
+        let root = std::env::temp_dir().join(format!("crun-netv1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (cls, prio) = (root.join("net_cls"), root.join("net_prio"));
+        fs::create_dir_all(&cls).unwrap();
+        fs::create_dir_all(&prio).unwrap();
+        fs::write(cls.join("net_cls.classid"), "0").unwrap();
+        fs::write(prio.join("net_prio.ifpriomap"), "").unwrap();
+        let network: serde_json::Value = serde_json::from_str(
+            r#"{"classID": 1048577, "priorities": [{"name": "lo", "priority": 5}]}"#,
+        )
+        .unwrap();
+        write_network_v1_at(&cls, &prio, &network).unwrap();
+        assert_eq!(
+            fs::read_to_string(cls.join("net_cls.classid")).unwrap(),
+            "1048577"
+        );
+        assert_eq!(
+            fs::read_to_string(prio.join("net_prio.ifpriomap")).unwrap(),
+            "lo 5\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hugetlb_rejects_path_syntax_in_page_size() {
+        let dir = std::env::temp_dir();
+        assert!(write_hugetlb(&dir, true, &[hugepage("../x", 1)]).is_err());
+        assert!(write_hugetlb(&dir, true, &[hugepage("", 1)]).is_err());
+    }
 
     #[test]
     fn shares_to_weight_bounds() {

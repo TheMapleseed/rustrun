@@ -259,34 +259,6 @@ pub fn enable_controllers(rel_path: &str) -> Result<(), CgroupError> {
     Ok(())
 }
 
-fn ensure_cgroup_dir(rel_path: &str, mode: CgroupMode) -> Result<(), CgroupError> {
-    match mode {
-        CgroupMode::Unified => {
-            enable_controllers(rel_path)?;
-        }
-        CgroupMode::Legacy | CgroupMode::Hybrid => {
-            let trimmed = rel_path.trim_start_matches('/');
-            for sub in [
-                "memory", "cpu", "pids", "cpuset", "blkio", "devices", "freezer",
-            ] {
-                let dir = Path::new(CGROUP_ROOT).join(sub).join(trimmed);
-                if Path::new(CGROUP_ROOT).join(sub).is_dir() {
-                    fs::create_dir_all(&dir).map_err(|e| {
-                        CgroupError::Message(format!(
-                            "create directory `{}`: {}",
-                            dir.display(),
-                            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                        ))
-                    })?;
-                    // C `enter_cgroup_v1_subsystem` after mkdir.
-                    crate::setup::maybe_init_v1_subsystem(sub, &dir)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Precreate the cgroup directory tree (for `CLONE_INTO_CGROUP`).
 ///
 /// Returns `(relative_path, absolute_path, newly_created)`.
@@ -327,7 +299,7 @@ pub fn precreate_cgroup(
         }
     } else {
         let before = abs.exists();
-        ensure_cgroup_dir(&path, mode)?;
+        crate::move_pid::enter_cgroup_v1(None, &path, true)?;
         !before && abs.exists()
     };
 
@@ -378,31 +350,34 @@ pub fn enter_cgroup_ex(
         return Ok(path);
     }
 
-    if mode == CgroupMode::Unified {
-        if let Err(first) = enable_controllers(&path) {
-            // C: only sibling-fallback when the OCI path was unset.
-            if cgroups_path.is_none() || cgroups_path == Some("") {
-                if let Some(sibling) = sibling_of_current_cgroup(id) {
-                    match enable_controllers(&sibling) {
-                        Ok(()) => path = sibling,
-                        Err(_) => return Err(first),
-                    }
-                } else {
-                    return Err(first);
+    if mode == CgroupMode::Unified
+        && let Err(first) = enable_controllers(&path)
+    {
+        // C: only sibling-fallback when the OCI path was unset.
+        if cgroups_path.is_none() || cgroups_path == Some("") {
+            if let Some(sibling) = sibling_of_current_cgroup(id) {
+                match enable_controllers(&sibling) {
+                    Ok(()) => path = sibling,
+                    Err(_) => return Err(first),
                 }
             } else {
                 return Err(first);
             }
+        } else {
+            return Err(first);
         }
-    } else {
-        ensure_cgroup_dir(&path, mode)?;
     }
 
     if crate::freezer::is_frozen(&path) {
         return Err(CgroupError::Message(format!("cgroup `{path}` is frozen")));
     }
 
-    move_process_to_cgroup(pid, &path, None)?;
+    if mode == CgroupMode::Unified {
+        move_process_to_cgroup(pid, &path, None)?;
+    } else {
+        // C `enter_cgroup_v1`: create and join every hierarchy of this process.
+        crate::move_pid::enter_cgroup_v1(Some(pid), &path, true)?;
+    }
 
     if let Some(res) = resources {
         update_cgroup_resources(&path, res)?;
@@ -431,6 +406,13 @@ pub fn enter_cgroup_optional_ex(
     match enter_cgroup_ex(id, cgroups_path, pid, resources, already_joined) {
         Ok(p) => Ok(p),
         Err(e) => {
+            // C `can_ignore_cgroup_enter_errors`: rootless with no explicit
+            // `cgroupsPath` carries on without a cgroup, resources or not.
+            if libcrun_sys::rustix::process::geteuid().as_raw() != 0
+                && cgroups_path.is_none_or(str::is_empty)
+            {
+                return Ok(String::new());
+            }
             let needs = resources.is_some_and(|r| {
                 r.memory.is_some()
                     || r.cpu.is_some()

@@ -69,6 +69,92 @@ fn write_pid_to_procs(procs: &Path, pid: i32) -> Result<(), ProcsErr> {
     Ok(())
 }
 
+/// C `enter_cgroup_v1_subsystem`: optionally create the cgroup under one v1
+/// hierarchy (initialising cpuset/memory), then move `pid` into it.
+fn enter_cgroup_v1_subsystem(
+    pid: Option<i32>,
+    subsystem: &str,
+    path: &str,
+    create_if_missing: bool,
+) -> Result<(), (Option<i32>, CgroupError)> {
+    let trimmed = path.trim_start_matches('/');
+    let dir = Path::new(CGROUP_ROOT).join(subsystem).join(trimmed);
+    if create_if_missing {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            // C: a read-only hierarchy is skipped, anything else is fatal.
+            if e.raw_os_error() == Some(30) {
+                return Ok(());
+            }
+            return Err((
+                e.raw_os_error(),
+                CgroupError::Message(format!(
+                    "creating cgroup directory `{}`: {}",
+                    dir.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                )),
+            ));
+        }
+        crate::setup::maybe_init_v1_subsystem(subsystem, &dir).map_err(|e| (None, e))?;
+    } else if !dir.exists() {
+        return Ok(());
+    }
+    let Some(pid) = pid else {
+        return Ok(());
+    };
+    let procs = dir.join("cgroup.procs");
+    write_pid_to_procs(&procs, pid).map_err(|e| (e.errno(), e.into_cgroup(&procs)))
+}
+
+/// C `enter_cgroup_v1`: join every hierarchy listed in `/proc/self/cgroup`.
+///
+/// Rootless callers skip hierarchies they may not write (`EACCES`/`EPERM`).
+pub fn enter_cgroup_v1(
+    pid: Option<i32>,
+    path: &str,
+    create_if_missing: bool,
+) -> Result<(), CgroupError> {
+    let content = match fs::read_to_string("/proc/self/cgroup") {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(CgroupError::Message(format!(
+                "open `/proc/self/cgroup`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            )));
+        }
+    };
+    let rootless = libcrun_sys::rustix::process::geteuid().as_raw() != 0;
+    let mut entered_any = false;
+    for line in content.lines() {
+        let mut fields = line.splitn(3, ':');
+        let (Some(_id), Some(controller), Some(_)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let controller = controller.strip_prefix("name=").unwrap_or(controller);
+        let subsystem = match controller {
+            "" => "unified",
+            "net_prio,net_cls" => "net_cls,net_prio",
+            "cpuacct,cpu" => "cpu,cpuacct",
+            other => other,
+        };
+        if !Path::new(CGROUP_ROOT).join(subsystem).exists() {
+            continue;
+        }
+        entered_any = true;
+        match enter_cgroup_v1_subsystem(pid, subsystem, path, create_if_missing) {
+            Ok(()) => {}
+            Err((Some(13 | 1), _)) if rootless => {}
+            Err((_, e)) => return Err(e),
+        }
+    }
+    if entered_any {
+        Ok(())
+    } else {
+        Err(CgroupError::Message("could not join cgroup".into()))
+    }
+}
+
 /// Write `pid` into the target cgroup's `cgroup.procs`.
 pub fn move_process_to_cgroup(
     pid: i32,
@@ -81,6 +167,9 @@ pub fn move_process_to_cgroup(
         ));
     }
     let mode = cgroup_mode()?;
+    if mode != CgroupMode::Unified && subsystem.is_none() {
+        return enter_cgroup_v1(Some(pid), cgroup_path, false);
+    }
     let path = procs_path(cgroup_path, subsystem, mode);
     match write_pid_to_procs(&path, pid) {
         Ok(()) => Ok(()),

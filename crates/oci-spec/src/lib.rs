@@ -322,6 +322,7 @@ pub struct LinuxMemory {
     pub kernel: Option<i64>,
     pub kernel_tcp: Option<i64>,
     pub swappiness: Option<u64>,
+    #[serde(rename = "disableOOMKiller")]
     pub disable_oom_killer: Option<bool>,
     pub use_hierarchy: Option<bool>,
     pub check_before_update: Option<bool>,
