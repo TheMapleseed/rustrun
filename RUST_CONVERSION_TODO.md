@@ -915,20 +915,28 @@ such as `libcrun_set_raw(fd, ...)` and `crun_make_error`. A pure-Rust binary can
 without keeping C in the build. Their status is recorded in the matrix below and is not a
 blocker for the binary target. Do not port them to Rust unless the owner asks.
 
-**Last full run** (`tests/run-rust-tests-docker.sh --all`, OrbStack, `seccomp,systemd`):
-453 pass / 1 fail / 86 skip. The earlier run with forced PTY was 463 / 8 / 69. The 540 ok / 0
-fail close-out (2026-11-12) has not been reproduced since.
+**Last full run** (2026-12-02, x86-64 QEMU Fedora 41 guest, SELinux Enforcing, cgroup v2,
+`seccomp,systemd,criu`, `tests/run-rust-tests-docker-inner.sh --all`): rustrun **540 ok /
+0 not ok / 38 skip**, exit 0. Upstream crun 1.30.1 in the same guest: 493 / 47 / 39. The
+earlier 540/0 claim (2026-11-12) is now reproduced on the pinned x86-64 reference
+environment. Details, skip audit and environment changes:
+[docs/TEST-ENVIRONMENT.md](docs/TEST-ENVIRONMENT.md).
 
 | Item | Test | Status (2026-12-02) |
 |------|------|---------------------|
-| **CP.1** | `test_cgroup_setup.py::test_cgroup_exec_frozen_subcgroup` (line 1643) | fails: `mount cgroup2 to /sys/fs/cgroup: Invalid argument` and `recv mount fd count: unexpected EOF`. Root cause open. Check whether the `mount_flags.rs` `sync`/`dirsync` change caused it |
-| **CP.2** | `test_exec.py::test_exec_getpgrp` (line 487) | failed in an earlier run; re-verify |
-| **CP.3** | `test_exec.py::test_exec_test_uid_tty` | failed in an earlier run; re-verify with a real TTY (`CRUN_TEST_TTY=1`) |
-| **CP.4** | TTY-gated tests (16 cases, `#SKIP` without a TTY) | run once with `CRUN_TEST_TTY=1` from an interactive terminal and confirm they pass on the C crun too |
-| **CP.5** | Skip audit: list every `#SKIP` in the last run and mark each as environmental (also skipped on C crun) or missing-in-Rust | not started |
-| **CP.6** | Re-run the full suite on rustrun after CP.1–CP.5 and record the final numbers here | not started |
-| **CP.7** | `test_checkpoint_restore.py`: `rustrun checkpoint --pre-dump` hung in `criu swrk` for more than 13 minutes in the x86-64 QEMU guest (TCG). Find out whether the upstream 1.30.1 oracle also hangs. The harness now times the file out after `CRUN_TEST_TIMEOUT` (default 1200 s) | open |
-| **CP.8** | Run the binary-level suite in the x86-64 QEMU guest for both rustrun and the upstream 1.30.1 oracle, with no manual kills (see [docs/TEST-ENVIRONMENT.md](docs/TEST-ENVIRONMENT.md)). Earlier amd64-container results are invalid (arm64 `tests/init`) | in progress (2026-12-02) |
+| **CP.1** | `test_cgroup_setup.py::test_cgroup_exec_frozen_subcgroup` | **fixed** (handshake-file race, atomic publish); passes in the complete guest run |
+| **CP.2** | `test_exec.py::test_exec_getpgrp` | **passes** in the complete guest run and under a PTY |
+| **CP.3** | `test_exec.py::test_exec_test_uid_tty` | **passes** under a PTY (`script`) in the guest |
+| **CP.4** | TTY-gated tests (18 cases) | **done** under a PTY in the guest: all pass except `terminal-allocation`, `terminal-detach`, `terminal-exec`, `terminal-exec-no-tty`, which are test defects and fail identically on the 1.30.1 oracle |
+| **CP.5** | Skip audit | **done**: 38 skips, all environmental or test defects, same on the oracle (table in [docs/TEST-ENVIRONMENT.md](docs/TEST-ENVIRONMENT.md)). Two former Rust-only skips (`mount-add-mounts-nested-userns*`) were a real bug and are fixed |
+| **CP.6** | Re-run the full suite on rustrun and record the final numbers | **done 2026-12-02**: rustrun 540 ok / **0 not ok** / 38 skip (`rustrun_exit=0`). Oracle 1.30.1: 493 / 47 / 39 |
+| **CP.7** | `test_checkpoint_restore.py`: `rustrun checkpoint --pre-dump` hung in `criu swrk` (socket leak in rust-criu) | **fixed**: vendored rust-criu patch, CRIU 4.3.1, SELinux module v1.1, ext-ns CLOEXEC, `wait` vs `waitpid(None)`, pre-dump `track_mem` / parent path, post-restore mount restrictions, cgroup cleanup on failed restore, `run --detach` waits for exec. 15/15 in 10 consecutive guest runs |
+| **CP.8** | Run the binary-level suite in the x86-64 QEMU guest for both rustrun and the upstream 1.30.1 oracle, with no manual kills (see [docs/TEST-ENVIRONMENT.md](docs/TEST-ENVIRONMENT.md)). Earlier amd64-container results are invalid (arm64 `tests/init`) | **done** 2026-12-02 (oracle binary GPG-verified against `crun.keyring`) |
+| **CP.9** | Flake: `checkpoint-restore-with-runc-config` fails about 1 run in 40–100 (`runc-dump.log` not found) | open: cause unknown, not reproduced with tracing in 260 runs |
+| **CP.10** | cgroup **v1** writers (`devices.allow/deny`, `net_cls`/`net_prio`), per-hierarchy enter/mount, `disableOOMKiller` parsing, CRIU v1 external mounts | done: hybrid-guest v1 leg 537 ok, the only 3 failures also fail on the 1.30.1 oracle |
+| **CP.11** | Guest legs: PTY, systemd, selinux, rootless, v1 | done: `.oracle/vm/guest-run.sh` (see `docs/TEST-ENVIRONMENT.md` item 26) |
+| **CP.12** | AppArmor leg (3 tests) needs an AppArmor guest (Ubuntu); `cgroup-cpu-realtime` needs a kernel with `RT_GROUP_SCHED` | open: decision pending |
+| **CP.13** | Possible leak of `/init memhog` processes after failed CRIU tests | open: not investigated |
 
 **Fixed this pass (2026-12-02):**
 
@@ -936,11 +944,23 @@ fail close-out (2026-11-12) has not been reproduced since.
 - [x] Harness rebuilt `tests/init` only when it was missing. An arm64 copy from the Mac ran under `qemu-aarch64-static` in the guest. The harness now checks the ELF machine and rebuilds on mismatch.
 - [x] Harness `set -o pipefail` silently exited when `tests/init` was missing (the ELF check). Fixed.
 - [x] Harness now times out each test file (`CRUN_TEST_TIMEOUT`) and records it as `not ok`.
+- [x] systemd cgroup manager: `StartTransientUnit` / `StopUnit` are asynchronous. rustrun now waits for its own `JobRemoved` signal (`crates/cgroup/src/systemd.rs`, `wait_for_job`). Before, the pid was still in the caller's cgroup and a later cgroup kill took the test harness down.
+- [x] `bpf(2)` command numbers: `BPF_PROG_GET_FD_BY_ID` 14 → 13, `BPF_PROG_QUERY` 17 → 16 (`crates/libcrun-sys/src/linux_bpf.rs`, pinned by a unit test). `bpf-devices-*` now pass for real (4/4) in the guest once the SELinux module in `.oracle/vm/crun-test-bpf.te` is installed (upstream skips them without it).
+- [x] Handshake-file race: `init-pid`, `create-error` and the sync markers are published atomically (temp file + rename) in `crates/libcrun/src/create.rs`. Fixed intermittent `invalid init-pid ``` and `recv mount fd count: unexpected EOF` (`domainname` failed about 40 % of runs; now 20/20).
+- [x] Checkpoint/restore: swrk socket leak (vendored rust-criu), `waitpid(-1)` reaper (`rustix::process::wait`), inherit-fd `FD_CLOEXEC`, pre-dump `track_mem` + parent-path validation, post-restore mount restrictions, cgroup removal on failed restore, SELinux ifconfig/iptables rule, upstream CRIU 4.3.1. `test_checkpoint_restore.py` 15/15, stable over 10 runs.
+- [x] `run --detach` could return before the init exec'd (checkpoint/cmdline read the runtime instead of the container). Now waits (bounded) for `/proc/<pid>/exe` to change; `startContainer` hook state JSON is built before the fifo wait.
+- [x] `hugepageLimits` were never written (`hugetlb.<size>.max`, `.rsvd.max`, v1 `limit_in_bytes`): added `write_hugetlb` in `crates/cgroup/src/resources.rs` with unit tests and page-size validation. `cgroup-resources-hugetlb-limits` passes.
+- [x] User-namespace containers chrooted instead of pivoting, so a container could not create a nested user namespace (`mount-add-mounts-nested-userns*` skipped itself). New `PivotMode::PivotOrChroot` (pivot like C, chroot only if the kernel refuses).
+- [x] Failed `restore` now removes the cgroup it created (`checkpoint-restore-failed-cgroup-cleanup`).
+- [x] Lean-build warnings (`--no-default-features`, `crun-cgroup` without `systemd`, `crun-seccomp` without `native`) fixed by feature-gating code and optional dependencies, nothing removed. `cargo clippy --workspace --all-targets -D warnings` and the lean `cargo build` are clean.
+- [x] Unit test `recursive_options_feed_rec_clear_set` asserted behavior C does not have; corrected to match C `get_mount_flags`.
+- [ ] `cargo test -p crun-seccomp --features native` fails 2 notify tests in the amd64 build container (`seccomp GET_NOTIF_SIZES: EINVAL`, emulated kernel); not run in the guest yet.
+- [x] Warnings: about 40 clippy findings fixed without removing behavior (let-chains, `Reverse` sort keys, `expect` → let-else, `too_many_arguments` allow on `run_hook_process`, wrong BPF constant docs). `cargo clippy --workspace -D warnings` and `cargo build -p rustrun` are clean.
 
 **Other items found in this pass (not part of the binary target but still open):**
 
-- [ ] **PT.1** `cargo build -p rustrun` warns: `file crates/rustrun/src/main.rs found in multiple build targets` (`[[bin]] rustrun` and `[[bin]] crun` both use `src/main.rs`). Warnings are not acceptable.
-- [ ] **PT.2** `cargo clippy` warns that the MSRV differs (`clippy.toml` says 1.97.0, `Cargo.toml` `rust-version` differs).
+- [x] **PT.1** Duplicate-bin warning fixed: `[[bin]] crun` now builds `crates/rustrun/src/bin/crun.rs`, a thin wrapper around `main.rs`.
+- [x] **PT.2** Clippy MSRV mismatch fixed (`clippy.toml` `msrv = "1.99"` matches `Cargo.toml`).
 - [ ] **PT.3** `tests/engine/*.sh` and `tests/engine/run-corpus-docker.sh` were written but never run. Run them, or mark M10.6 / M11.1 unverified.
 - [ ] **PT.4** Session work is uncommitted (last commit `eb2186c4`). Commit per logical change per AGENTS.md.
 
