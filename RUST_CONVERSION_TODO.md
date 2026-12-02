@@ -40,7 +40,7 @@ are historical; prefer X.* and Rust-native M1 items).
 
 ## Global gates (apply to every milestone)
 
-- [x] No intentional OCI / CLI / annotation / handler feature regressions on `main` (frozen suite green on Rust `crun`; `masked-dir-nlink` uses existing `/proc` dir when ACPI absent, 2026-11-12)
+- [ ] No intentional OCI / CLI / annotation / handler feature regressions on `main` — **reopened 2026-12-02**: last full frozen run (OrbStack, `seccomp,systemd`) was 453 pass / 1 fail (`cgroup-exec-frozen-subcgroup`) / 86 skip; `exec-getpgrp` and `exec-test-uid-tty` were failing in an earlier run and are unverified since. See "C-crun test parity" section below.
 - [x] `clippy -D warnings` clean for all Rust crates touched (CI `rust.yml`; ongoing hygiene)
 - [x] No new `unwrap`/`expect` on untrusted (rootfs) paths (policy held through conversion)
 - [x] `#![forbid(unsafe_code)]` remains on every first-party crate; no new `unsafe` (`forbid-unsafe` CI + sole edges `libcrun-sys` / `libcrun-capi`)
@@ -875,6 +875,7 @@ Delete only when each area’s checklist is Rust and tests prove it (X.6).
 ### M5.6 Final verification
 
 - [x] **M5.6.1** Verification bar for conversion close-out (2026-11-12): frozen Python suite **540 ok / 0 fail** on Rust `crun` (`seccomp`; 105 feature/env `#SKIP`); C unit sample PASS after `tests/libcrun` move; prior oci-validation + podman smoke green on Rust path. CRIU remains host-limited (M5.1.6). Re-run full GH matrix (containerd/handlers/criu) on push as ongoing CI hygiene, not open product work.
+  - **Superseded 2026-12-02:** the 540/0 result above is not reproduced. Later runs were 463 pass / 8 fail / 69 skip (forced PTY) and 453 pass / 1 fail / 86 skip (current harness). The C unit tests were not re-run and the Podman/containerd harnesses were not re-verified. Treat this close-out as **reopened** until the "C-crun test parity" section below is closed.
 - [x] **M5.6.2** Performance budget — **skipped** (same posture as M3.10.5/M3.10.6; functional replacement first)
 - [x] **M5.6.3** ABI checklist 100% `Rust` via `libcrun-capi` (67/67 symbol gate) (2026-11-12)
 - [x] **M5.6.4** Threat-model review #2 signed off — see below (2026-11-12)
@@ -893,6 +894,73 @@ Reviewed against [THREAT_MODEL.md](THREAT_MODEL.md) after M5.2/`libcrun-capi`:
 | Installed `libcrun` is Rust staticlib/cdylib; C `libcrun.la` not product | Held — M5.4.1a / M5.4.2 |
 | Frozen suite unmodified; Docker smoke green | Held — `--smoke` 2026-11-12 |
 | Residual: C unit/fuzzer still compile transitional C internals | Accepted — tracked M5.4.1b / M5.4.6b; not a product binary exposure |
+
+---
+
+## C-crun test parity (goal: `rustrun` passes the C version's tests)
+
+**Status:** `IN PROGRESS` (reopened 2026-12-02).
+
+**Test environment.** How the suite is run on this arm64 Mac (emulated amd64 container,
+the pinned upstream 1.30.1 oracle, what was changed and why) is in
+[docs/TEST-ENVIRONMENT.md](docs/TEST-ENVIRONMENT.md).
+
+**Target.** `rustrun` must pass every binary-level test that the C crun passes. That is the
+frozen Python suite `tests/test_*.py`, run with `OCI_RUNTIME=<rustrun>`, with **zero
+failures**. A `#SKIP` counts as passing only when the skip is environmental and the same skip
+happens on the C crun. Skips caused by a missing Rust feature do not count.
+
+**Out of scope for the binary target.** `tests/tests_libcrun_*.c` call internal C functions
+such as `libcrun_set_raw(fd, ...)` and `crun_make_error`. A pure-Rust binary cannot run them
+without keeping C in the build. Their status is recorded in the matrix below and is not a
+blocker for the binary target. Do not port them to Rust unless the owner asks.
+
+**Last full run** (`tests/run-rust-tests-docker.sh --all`, OrbStack, `seccomp,systemd`):
+453 pass / 1 fail / 86 skip. The earlier run with forced PTY was 463 / 8 / 69. The 540 ok / 0
+fail close-out (2026-11-12) has not been reproduced since.
+
+| Item | Test | Status (2026-12-02) |
+|------|------|---------------------|
+| **CP.1** | `test_cgroup_setup.py::test_cgroup_exec_frozen_subcgroup` (line 1643) | fails: `mount cgroup2 to /sys/fs/cgroup: Invalid argument` and `recv mount fd count: unexpected EOF`. Root cause open. Check whether the `mount_flags.rs` `sync`/`dirsync` change caused it |
+| **CP.2** | `test_exec.py::test_exec_getpgrp` (line 487) | failed in an earlier run; re-verify |
+| **CP.3** | `test_exec.py::test_exec_test_uid_tty` | failed in an earlier run; re-verify with a real TTY (`CRUN_TEST_TTY=1`) |
+| **CP.4** | TTY-gated tests (16 cases, `#SKIP` without a TTY) | run once with `CRUN_TEST_TTY=1` from an interactive terminal and confirm they pass on the C crun too |
+| **CP.5** | Skip audit: list every `#SKIP` in the last run and mark each as environmental (also skipped on C crun) or missing-in-Rust | not started |
+| **CP.6** | Re-run the full suite on rustrun after CP.1–CP.5 and record the final numbers here | not started |
+| **CP.7** | `test_checkpoint_restore.py`: `rustrun checkpoint --pre-dump` hung in `criu swrk` for more than 13 minutes in the x86-64 QEMU guest (TCG). Find out whether the upstream 1.30.1 oracle also hangs. The harness now times the file out after `CRUN_TEST_TIMEOUT` (default 1200 s) | open |
+| **CP.8** | Run the binary-level suite in the x86-64 QEMU guest for both rustrun and the upstream 1.30.1 oracle, with no manual kills (see [docs/TEST-ENVIRONMENT.md](docs/TEST-ENVIRONMENT.md)). Earlier amd64-container results are invalid (arm64 `tests/init`) | in progress (2026-12-02) |
+
+**Fixed this pass (2026-12-02):**
+
+- [x] `configure.ac` `AC_CONFIG_SRCDIR` pointed at the removed `crates/crun/src/main.rs`, so `./configure` could not run and `tests/init` could not be rebuilt. Now `crates/rustrun/src/main.rs`.
+- [x] Harness rebuilt `tests/init` only when it was missing. An arm64 copy from the Mac ran under `qemu-aarch64-static` in the guest. The harness now checks the ELF machine and rebuilds on mismatch.
+- [x] Harness `set -o pipefail` silently exited when `tests/init` was missing (the ELF check). Fixed.
+- [x] Harness now times out each test file (`CRUN_TEST_TIMEOUT`) and records it as `not ok`.
+
+**Other items found in this pass (not part of the binary target but still open):**
+
+- [ ] **PT.1** `cargo build -p rustrun` warns: `file crates/rustrun/src/main.rs found in multiple build targets` (`[[bin]] rustrun` and `[[bin]] crun` both use `src/main.rs`). Warnings are not acceptable.
+- [ ] **PT.2** `cargo clippy` warns that the MSRV differs (`clippy.toml` says 1.97.0, `Cargo.toml` `rust-version` differs).
+- [ ] **PT.3** `tests/engine/*.sh` and `tests/engine/run-corpus-docker.sh` were written but never run. Run them, or mark M10.6 / M11.1 unverified.
+- [ ] **PT.4** Session work is uncommitted (last commit `eb2186c4`). Commit per logical change per AGENTS.md.
+
+**Informational: C unit tests (`tests/tests_libcrun_*.c`).** Recorded for reference only. Not a binary-target blocker.
+
+| C file (cases) | Status |
+|----------------|--------|
+| `tests_libcrun_ring_buffer.c` (6) | not run against Rust; Rust ring buffer has 2 unit tests |
+| `tests_libcrun_terminal.c` (7) | not run against Rust; needs C `libcrun_set_raw(fd)` |
+| `tests_libcrun_errors.c` (9) | not run against Rust; needs C `crun_make_error` |
+| `tests_libcrun_utils.c` (27) | not run against Rust |
+| `tests_libcrun_linux.c` (12) | not run against Rust |
+| `tests_libcrun_signals.c` (12) | not run against Rust |
+| `tests_libcrun_intelrdt.c` (3) | not run against Rust |
+| `tests_libcrun_mount_flags.c` (5) | not run against Rust |
+| `tests_libcrun_cgroup.c` (8) | not run against Rust |
+| `tests_libcrun_chroot_realpath.c` (11) | not run against Rust |
+| `tests_libcrun_custom_handler.c` (3) | not run against Rust |
+| `tests_libcrun_seccomp_notify.c` (5) | not run against Rust |
+| `tests_libcrun_fuzzer.c` | fuzz driver, kept under `tests/libcrun/` |
 
 ---
 
@@ -1229,7 +1297,9 @@ s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
       polish still open)
 - [x] **M10.5** argv0 `docker`/`podman` shim + `rustrun docker …` mapping
 - [x] **M10.6** Compliance: engine smoke + curated `tests/engine/` corpus
-      (`01-pull-run`, `02-lifecycle`, `03-compose-yaml`, bench)
+      (`01-pull-run`, `02-lifecycle`, `03-compose-yaml`, bench).
+      **Caveat 2026-12-02:** the `tests/engine/` corpus scripts were written but not
+      executed (PT.3). Smoke was last green before later OCI-spec and mount-flag edits.
 
 **M10 exit:** Podman-shaped daemonless surface in the **default** single
 `rustrun` binary — **met**.
@@ -1244,7 +1314,8 @@ s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
       left to host `ps`/`time` — no hard RSS fail yet)
 - [x] **M11.3** Rootless daemonless path: pasta/host auto (M8.6); no user daemon
 - [ ] **M11.4** Keep `OCI_RUNTIME=…/rustrun` frozen suite green (re-run after
-      polish; not blocked on engine path)
+      polish; not blocked on engine path). **Open 2026-12-02:** last run 453 pass /
+      1 fail / 86 skip; see CP.1–CP.3.
 
 ---
 

@@ -82,7 +82,17 @@ rustc --version
 cargo --version
 
 echo "==> building tests/init"
-if [[ ! -x tests/init ]]; then
+# tests/init is the container init the Python suite uses. A copy built on another
+# architecture (e.g. an arm64 macOS checkout) runs through binfmt emulation and
+# silently changes behavior, so rebuild unless the ELF machine matches this host.
+init_machine="$(od -An -tx1 -j18 -N1 tests/init 2>/dev/null | tr -d ' ' || true)"
+case "$(uname -m)" in
+  x86_64) want_machine=3e ;;
+  aarch64) want_machine=b7 ;;
+  *) want_machine="" ;;
+esac
+if [[ ! -x tests/init || -z "$want_machine" || "$init_machine" != "$want_machine" ]]; then
+  echo "==> rebuilding tests/init for $(uname -m) (have e_machine=${init_machine:-none})"
   # Always regenerates with the container's autoconf/automake so host-edited
   # configure.ac / Makefile.am do not demand a mismatched aclocal version.
   ./autogen.sh >/tmp/autogen.log 2>&1 || {
@@ -104,10 +114,17 @@ BUILD_ARGS=(-p rustrun)
 if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
-cargo build "${BUILD_ARGS[@]}"
-
-# Prefer the primary binary; fall back to the `crun` OCI alias.
-BIN="${CARGO_TARGET_DIR:-target}/debug/rustrun"
+# CRUN_PREBUILT_RUSTRUN=<path> uses a binary built elsewhere with the same
+# features (e.g. in the amd64 build container) instead of compiling it in this
+# environment, which can be far slower under software emulation.
+if [[ -n "${CRUN_PREBUILT_RUSTRUN:-}" ]]; then
+  echo "==> using prebuilt rustrun: $CRUN_PREBUILT_RUSTRUN"
+  BIN="$CRUN_PREBUILT_RUSTRUN"
+else
+  cargo build "${BUILD_ARGS[@]}"
+  # Prefer the primary binary; fall back to the `crun` OCI alias.
+  BIN="${CARGO_TARGET_DIR:-target}/debug/rustrun"
+fi
 if [[ ! -x "$BIN" ]]; then
   BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
 fi
@@ -120,6 +137,29 @@ BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 export OCI_RUNTIME="$BIN"
 echo "OCI_RUNTIME=$OCI_RUNTIME"
 "$OCI_RUNTIME" --version || true
+
+# Reference oracle: the upstream C crun release binary that matches this repo
+# (see CRUN_ORACLE_BIN / CRUN_ORACLE_VERSION). No gcc build and no distro
+# package: the same suite runs against that binary so the Rust binary's
+# behavior can be compared test-for-test.
+if [[ "${CRUN_ORACLE:-}" == "1" ]]; then
+  : "${CRUN_ORACLE_BIN:?CRUN_ORACLE=1 needs CRUN_ORACLE_BIN}"
+  : "${CRUN_ORACLE_VERSION:?CRUN_ORACLE=1 needs CRUN_ORACLE_VERSION}"
+  if [[ ! -x "$CRUN_ORACLE_BIN" ]]; then
+    echo "error: oracle binary not executable: $CRUN_ORACLE_BIN" >&2
+    exit 1
+  fi
+  export OCI_RUNTIME="$CRUN_ORACLE_BIN"
+  oracle_ver="$("$OCI_RUNTIME" --version | head -1)"
+  echo "OCI_RUNTIME=$OCI_RUNTIME (oracle: $oracle_ver)"
+  case "$oracle_ver" in
+    "crun version $CRUN_ORACLE_VERSION") ;;
+    *)
+      echo "error: oracle version mismatch: want $CRUN_ORACLE_VERSION, got '$oracle_ver'" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 # Propagation tests (`mount-propagation-slave` / `mount-propagation-shared`)
 # need a shared peer group on the host. Docker's overlay root is typically
@@ -140,11 +180,33 @@ run_one() {
   echo "=== $path ==="
   # Prefer a real host TTY (CRUN_TEST_TTY=1 + docker -t). Otherwise keep
   # stdout as a pipe so TTY-gated cases #SKIP instead of hard-failing.
-  if [[ -t 1 ]] && command -v script >/dev/null 2>&1; then
-    script -q -e -c "python3 '$path'" /dev/null
+  # CRUN_TEST_PTY=1 forces a PTY via `script` even without docker -t.
+  # The Python runner always exits 0 (TAP reports failures as `not ok`
+  # lines), so the harness must check the TAP output itself.
+  local out rc
+  out="$(mktemp)"
+  set +e
+  # `timeout` runs the test in its own process group, so on expiry it also
+  # stops the rustrun/criu children a hung test leaves behind (rc 124 = timed out).
+  local limit="${CRUN_TEST_TIMEOUT:-1200}"
+  if { [[ -t 1 ]] || [[ "${CRUN_TEST_PTY:-}" == "1" ]]; } && command -v script >/dev/null 2>&1; then
+    script -q -e -c "timeout -k 60 '$limit' python3 '$path'" /dev/null 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
   else
-    python3 "$path"
+    timeout -k 60 "$limit" python3 "$path" 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
   fi
+  if [[ "$rc" == 124 || "$rc" == 137 ]]; then
+    echo "# TIMED OUT after ${limit}s: $path" >&2
+    printf 'not ok 0 - %s (timed out after %ss)\n' "$path" "$limit" >>"$out"
+  fi
+  set -e
+  if grep -q '^not ok ' "$out"; then
+    echo "# FAILED TAP cases in $path: $(grep -c '^not ok ' "$out")" >&2
+    rc=1
+  fi
+  rm -f "$out"
+  return "$rc"
 }
 
 if [[ $# -eq 0 ]]; then

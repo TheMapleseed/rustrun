@@ -15,11 +15,14 @@ by default — while remaining an OCI runtime drop-in for Podman/CRI-O/container
 
 | # | Milestone | Scope | Status |
 |---|-----------|--------|--------|
-| 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise) | **Done** — smoke green |
-| 2 | **M8** | **Networking** / `-p` / **DNS** | **Done** — bridge/`-P`/pasta-rootless |
+| 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise) | **Done** — smoke green (last verified before 2026-12-02 edits) |
+| 2 | **M8** | **Networking** / `-p` / **DNS** | **Done** — bridge/`-P`/pasta-rootless (pasta path unverified) |
 | 3 | **M9** | **Volumes UX** / **compose** (KDL) | **Done** — `--mount` + YAML→KDL |
-| 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | **Done** |
-| 5 | **M11** | Perf gates vs Docker | Harness done; frozen-suite re-verify open |
+| 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | **Done** — corpus scripts in `tests/engine/` not yet executed |
+| 5 | **M11** | Perf gates vs Docker | Harness written; frozen-suite re-verify **open** (453 pass / 1 fail / 86 skip on last run) |
+
+**Status note (2026-12-02):** the engine milestones are not a claim of full C-crun
+parity. Parity is tracked in `RUST_CONVERSION_TODO.md` → "C-crun test parity".
 
 **Why this order:** without a local image store and pull/build, networking and
 compose have nothing durable to attach to. A thin `pull`/`build`/`run` CLI is
