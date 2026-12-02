@@ -29,11 +29,9 @@ impl std::fmt::Display for FileIoError {
             FileIoError::TooBig { description, max } => {
                 write!(f, "`{description}` is bigger than {max} bytes")
             }
-            FileIoError::Io(e) => write!(
-                f,
-                "{}",
-                crate::errno_message(e.raw_os_error().unwrap_or(0))
-            ),
+            FileIoError::Io(e) => {
+                write!(f, "{}", crate::errno_message(e.raw_os_error().unwrap_or(0)))
+            }
         }
     }
 }
@@ -193,10 +191,7 @@ fn read_all_fd_internal(
 /// C `set_blocking_fd`.
 pub fn set_blocking_fd(fd: impl AsFd, blocking: bool) -> Result<(), FileIoError> {
     let flags = fcntl_getfl(&fd).map_err(|e| {
-        FileIoError::Message(format!(
-            "fcntl: {}",
-            crate::errno_message(e.raw_os_error())
-        ))
+        FileIoError::Message(format!("fcntl: {}", crate::errno_message(e.raw_os_error())))
     })?;
     let new_flags = if blocking {
         flags.difference(OFlags::NONBLOCK)
@@ -204,10 +199,7 @@ pub fn set_blocking_fd(fd: impl AsFd, blocking: bool) -> Result<(), FileIoError>
         flags.union(OFlags::NONBLOCK)
     };
     fcntl_setfl(&fd, new_flags).map_err(|e| {
-        FileIoError::Message(format!(
-            "fcntl: {}",
-            crate::errno_message(e.raw_os_error())
-        ))
+        FileIoError::Message(format!("fcntl: {}", crate::errno_message(e.raw_os_error())))
     })?;
     Ok(())
 }

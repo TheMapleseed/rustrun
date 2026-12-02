@@ -10,7 +10,10 @@ use crate::remount::RemountQueue;
 pub enum MountError {
     Message(String),
     /// Syscall failure with raw errno for soft-skip / fallback matching.
-    Syscall { message: String, errno: i32 },
+    Syscall {
+        message: String,
+        errno: i32,
+    },
 }
 
 impl MountError {
@@ -106,17 +109,11 @@ pub fn mount_bind_with_remounts(
     if recursive {
         // C classic bind: `mount `%s` to `%s``.
         mount::mount_bind_recursive(source, target).map_err(|e| {
-            MountError::syscall(
-                format!("mount `{source}` to `{target}`"),
-                e.raw_os_error(),
-            )
+            MountError::syscall(format!("mount `{source}` to `{target}`"), e.raw_os_error())
         })?;
     } else {
         mount::mount_bind(source, target).map_err(|e| {
-            MountError::syscall(
-                format!("mount `{source}` to `{target}`"),
-                e.raw_os_error(),
-            )
+            MountError::syscall(format!("mount `{source}` to `{target}`"), e.raw_os_error())
         })?;
     }
 
@@ -130,9 +127,8 @@ pub fn mount_bind_with_remounts(
 
     if options.propagation != 0 {
         let prop = to_propagation_flags(options.propagation);
-        mount::mount_change(target, prop).map_err(|e| {
-            MountError::syscall(format!("mount `{target}`"), e.raw_os_error())
-        })?;
+        mount::mount_change(target, prop)
+            .map_err(|e| MountError::syscall(format!("mount `{target}`"), e.raw_os_error()))?;
     }
     Ok(())
 }
@@ -202,8 +198,10 @@ pub fn apply_propagation_flags(
     // `attr.propagation` (which rejects it with EINVAL).
     let prop_bits = mountflags & (ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE);
     if let Some(fd) = target_fd {
-        let mut attr = MountAttr::default();
-        attr.propagation = prop_bits;
+        let attr = MountAttr {
+            propagation: prop_bits,
+            ..MountAttr::default()
+        };
         if mount_setattr(fd.as_fd(), recursive, &attr).is_ok() {
             return Ok(());
         }
@@ -333,11 +331,7 @@ pub fn unmount_host_mntns_rootfs(rootfs: &std::path::Path, mount_id: u64) {
         if let Err(e) = unmount(canon.as_path(), flags) {
             // C `libcrun_warning` + strerror (no `(os error N)`).
             let msg = crun_utils::errno_message(e.raw_os_error());
-            let msg = if msg.is_empty() {
-                e.to_string()
-            } else {
-                msg
-            };
+            let msg = if msg.is_empty() { e.to_string() } else { msg };
             eprintln!("cannot unmount `{}`: {msg}", canon.display());
             return;
         }
@@ -370,10 +364,7 @@ pub fn mount_fs(
     };
     let flags = to_mount_flags(options.flags & !(ms::BIND | ms::REC));
     mount::mount(source, target, fstype, flags, data_c.as_deref()).map_err(|e| {
-        MountError::syscall(
-            format!("mount `{source}` to `{target}`"),
-            e.raw_os_error(),
-        )
+        MountError::syscall(format!("mount `{source}` to `{target}`"), e.raw_os_error())
     })?;
     Ok(())
 }
@@ -428,9 +419,12 @@ pub fn get_bind_mount(
     }
     // Propagation for mount_setattr excludes MS_REC (see apply_propagation_flags).
     attr.propagation = propagation & (ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE);
-    mount_setattr(fd.as_fd(), recursive, &attr).map_err(|e| {
-        MountError::syscall(format!("mount_setattr `{source}`"), e.raw_os_error())
-    })?;
+    // An empty attribute set (keep the source peer group) is a no-op.
+    if attr.attr_set != 0 || attr.propagation != 0 {
+        mount_setattr(fd.as_fd(), recursive, &attr).map_err(|e| {
+            MountError::syscall(format!("mount_setattr `{source}`"), e.raw_os_error())
+        })?;
+    }
     Ok(fd)
 }
 
@@ -572,8 +566,8 @@ pub fn prepare_userns_bind_mount_fds(
     }
 
     // C: `has_userns = NEWUSER || check_running_in_user_namespace()`.
-    let has_userns = container_has_userns
-        || crate::userns::check_running_in_user_namespace().unwrap_or(false);
+    let has_userns =
+        container_has_userns || crate::userns::check_running_in_user_namespace().unwrap_or(false);
 
     let mut out = Vec::with_capacity(mounts.len());
     for m in mounts {
@@ -646,6 +640,11 @@ pub fn prepare_userns_bind_mount_fds(
                 if has_userns {
                     // C prepare path: always PRIVATE / rootfs_propagation.
                     get_bind_mount(None, source, recursive, false, nofollow, prop).ok()
+                } else if opts.propagation & ms::SHARED != 0 {
+                    // An explicit `shared` / `rshared` bind mount must stay in
+                    // the host's peer group (crun issue 2392): clone it in the
+                    // host mount namespace and leave its propagation as is.
+                    get_bind_mount(None, source, recursive, false, nofollow, 0).ok()
                 } else {
                     // No userns: open later in apply_mount (config-order mount IDs).
                     None
@@ -718,8 +717,8 @@ pub fn can_use_open_tree_namespace(
     if preopened.len() < mounts.len() {
         return false;
     }
-    for i in 0..mounts.len() {
-        if preopened[i].is_none() {
+    for (i, slot) in preopened.iter().take(mounts.len()).enumerate() {
+        if slot.is_none() {
             let has_cached = copy_symlink_targets
                 .get(i)
                 .and_then(|t| t.as_ref())
@@ -762,8 +761,8 @@ pub fn cache_copy_symlink_targets(mounts: &[crun_oci_spec::Mount]) -> Vec<Option
 pub fn mounts_hit_pinned_mount_namespace(mounts: &[crun_oci_spec::Mount]) -> bool {
     use crate::mount_flags::is_bind_mount;
     use libcrun_sys::{
-        LSMT_ROOT, MntIdReq, STATMOUNT_FS_TYPE, STATMOUNT_MNT_POINT, STATMOUNT_MNT_ROOT,
-        listmount, statmount,
+        LSMT_ROOT, MntIdReq, STATMOUNT_FS_TYPE, STATMOUNT_MNT_POINT, STATMOUNT_MNT_ROOT, listmount,
+        statmount,
     };
 
     let mut abs_binds: Vec<(String, bool)> = Vec::new();
@@ -865,9 +864,7 @@ pub fn has_early_open_tree_hooks(hooks: Option<&crun_oci_spec::Hooks>) -> bool {
 
 /// C `maybe_open_tree_namespace` — soft-ok on `EINVAL` / `ENOSYS` / `EPERM`.
 #[cfg(target_os = "linux")]
-pub fn maybe_open_tree_namespace(
-    rootfs: &std::path::Path,
-) -> Result<Option<OwnedFd>, MountError> {
+pub fn maybe_open_tree_namespace(rootfs: &std::path::Path) -> Result<Option<OwnedFd>, MountError> {
     use std::os::fd::AsFd;
 
     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
@@ -881,9 +878,7 @@ pub fn maybe_open_tree_namespace(
         OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| {
-        MountError::syscall(format!("open `{}`", rootfs.display()), e.raw_os_error())
-    })?;
+    .map_err(|e| MountError::syscall(format!("open `{}`", rootfs.display()), e.raw_os_error()))?;
 
     match open_tree(
         Some(root_fd.as_fd()),
@@ -900,9 +895,7 @@ pub fn maybe_open_tree_namespace(
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn maybe_open_tree_namespace(
-    _rootfs: &std::path::Path,
-) -> Result<Option<OwnedFd>, MountError> {
+pub fn maybe_open_tree_namespace(_rootfs: &std::path::Path) -> Result<Option<OwnedFd>, MountError> {
     Ok(None)
 }
 

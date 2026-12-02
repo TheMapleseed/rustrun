@@ -121,6 +121,7 @@ fn handler_from_argv0(argv0: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(feature = "engine")]
 fn argv0_is_docker_shim(argv0: &str) -> bool {
     let base = std::path::Path::new(argv0)
         .file_name()
@@ -187,6 +188,7 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
             }
             "--debug" => {
                 opts.debug = true;
+                crun_utils::set_warnings_enabled(true);
                 i += 1;
             }
             "--log" => {
@@ -208,10 +210,17 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
                 if v == "debug" {
                     opts.debug = true;
                 }
+                if v == "warning" || v == "debug" {
+                    crun_utils::set_warnings_enabled(true);
+                }
             }
             s if s.starts_with("--log-level=") => {
-                if &s["--log-level=".len()..] == "debug" {
+                let v = &s["--log-level=".len()..];
+                if v == "debug" {
                     opts.debug = true;
+                }
+                if v == "warning" || v == "debug" {
+                    crun_utils::set_warnings_enabled(true);
                 }
                 i += 1;
             }
@@ -1806,7 +1815,7 @@ fn cmd_restore(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
     }
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let argv0 = env::args().next().unwrap_or_else(|| "rustrun".into());
     let args: Vec<String> = env::args().skip(1).collect();
     let (mut globals, rest) = match parse_global(&args) {

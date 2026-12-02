@@ -6,9 +6,7 @@ use libcrun_sys::rustix::process::Signal;
 
 use crate::error::{Error, Result};
 use crate::runtime::RuntimeContext;
-use crate::status::{
-    ContainerState, StatusError, is_container_running, resolve_state_result,
-};
+use crate::status::{ContainerState, StatusError, is_container_running, resolve_state_result};
 
 impl From<crun_linux::SignalError> for Error {
     fn from(value: crun_linux::SignalError) -> Self {
@@ -45,9 +43,7 @@ impl RuntimeContext {
             match resolve_state_result(&store, id, &status)? {
                 ContainerState::Stopped => {}
                 ContainerState::Created => force = true,
-                ContainerState::Running
-                | ContainerState::Paused
-                | ContainerState::Creating => {
+                ContainerState::Running | ContainerState::Paused | ContainerState::Creating => {
                     return Err(Error::Message(format!(
                         "the container `{id}` is not in `created` or `stopped` state"
                     )));

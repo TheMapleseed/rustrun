@@ -226,14 +226,13 @@ fn copy_tree_std(
         }
     };
     for ent in entries {
-        let ent =
-            ent.map_err(|e| {
-                IdmapError::Message(format!(
-                    "readdir `{}`: {}",
-                    src.display(),
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
+        let ent = ent.map_err(|e| {
+            IdmapError::Message(format!(
+                "readdir `{}`: {}",
+                src.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         let from = ent.path();
         let meta = match std::fs::symlink_metadata(&from) {
             Ok(m) => m,
@@ -251,10 +250,10 @@ fn copy_tree_std(
             copy_tree_std(&from, &to, root_dev)?;
         } else if meta.is_file() {
             let _ = std::fs::copy(&from, &to);
-        } else if meta.file_type().is_symlink() {
-            if let Ok(target) = std::fs::read_link(&from) {
-                let _ = symlink(&target, &to);
-            }
+        } else if meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::read_link(&from)
+        {
+            let _ = symlink(&target, &to);
         }
     }
     Ok(())
@@ -588,16 +587,15 @@ fn parse_option_rest_maps(
 #[cfg(target_os = "linux")]
 fn open_mount_type(fstype: &str) -> Result<std::os::fd::OwnedFd, IdmapError> {
     use libcrun_sys::{
-        FSCONFIG_CMD_CREATE, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, fsconfig, fsopen, fsmount,
+        FSCONFIG_CMD_CREATE, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, fsconfig, fsmount, fsopen,
     };
 
-    let fsfd = fsopen(fstype, FSOPEN_CLOEXEC)
-        .map_err(|e| {
-            IdmapError::Message(format!(
-                "fsopen `{fstype}`: {}",
-                crun_utils::errno_message(e.raw_os_error())
-            ))
-        })?;
+    let fsfd = fsopen(fstype, FSOPEN_CLOEXEC).map_err(|e| {
+        IdmapError::Message(format!(
+            "fsopen `{fstype}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     fsconfig(&fsfd, FSCONFIG_CMD_CREATE, None, None, 0).map_err(|e| {
         IdmapError::Message(format!(
             "fsconfig create `{fstype}`: {}",
@@ -677,15 +675,12 @@ fn resolve_idmap_userns(
         };
         let helper = create_helper_userns(uid_body.as_deref(), gid_body.as_deref())?;
         // Duplicate the userns file handle so callers can drop helper later.
-        let userns = helper
-            .userns
-            .try_clone()
-            .map_err(|e| {
-                IdmapError::Message(format!(
-                    "clone helper userns: {}",
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
+        let userns = helper.userns.try_clone().map_err(|e| {
+            IdmapError::Message(format!(
+                "clone helper userns: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         return Ok((userns, Some(helper)));
     }
 
@@ -718,13 +713,7 @@ pub fn prepare_idmapped_mount_fd(
     container_pid: Option<i32>,
 ) -> Result<std::os::fd::OwnedFd, IdmapError> {
     let (userns, helper) = resolve_idmap_userns(maps, container_pid, source)?;
-    let tree = idmap_bind_mount_fd(
-        source,
-        &userns,
-        open_recursive,
-        setattr_recursive,
-        nofollow,
-    )?;
+    let tree = idmap_bind_mount_fd(source, &userns, open_recursive, setattr_recursive, nofollow)?;
     drop(helper);
     Ok(tree)
 }
@@ -776,7 +765,6 @@ pub fn apply_idmapped_bind(
 ) -> Result<(), IdmapError> {
     Err(IdmapError::Message("idmap mounts require Linux".into()))
 }
-
 
 #[cfg(test)]
 mod tests {

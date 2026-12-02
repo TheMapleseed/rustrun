@@ -279,13 +279,16 @@ fn resctl_update(name: &str, rdt: &LinuxIntelRdt) -> Result<(), IntelRdtError> {
     let path = resctrl_path(name, Some("schemata"));
     let body = format_rdt_value(actual_l3, mb, schemata);
     // C `open `%s` for writing` / `write `%s``.
-    let mut f = fs::OpenOptions::new().write(true).open(&path).map_err(|e| {
-        IntelRdtError::Message(format!(
-            "open `{}` for writing: {}",
-            path.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
-    })?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| {
+            IntelRdtError::Message(format!(
+                "open `{}` for writing: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     f.write_all(body.as_bytes()).map_err(|e| {
         IntelRdtError::Message(format!(
             "write `{}`: {}",
@@ -305,9 +308,8 @@ fn resctl_move_task(
     let path = resctrl_path(name, Some("tasks"));
     let body = format!("{pid}");
     // C `write_file` → open-for-writing / write-to.
-    crun_utils::write_file(&path, body.as_bytes()).map_err(|e| {
-        IntelRdtError::Message(e.to_string())
-    })?;
+    crun_utils::write_file(&path, body.as_bytes())
+        .map_err(|e| IntelRdtError::Message(e.to_string()))?;
     if let Some(mon) = monitoring_name {
         let mon_path = Path::new(INTEL_RDT_MOUNT_POINT)
             .join(name.trim_start_matches('/'))
@@ -512,10 +514,7 @@ mod tests {
     #[test]
     fn cleans_mb_from_l3() {
         // Mirrors `tests/tests_libcrun_intelrdt.c` clean_l3 cases.
-        assert_eq!(
-            clean_l3_cache_schema("L3:2=2e;1=8e1;"),
-            "L3:2=2e;1=8e1;"
-        );
+        assert_eq!(clean_l3_cache_schema("L3:2=2e;1=8e1;"), "L3:2=2e;1=8e1;");
         assert_eq!(
             clean_l3_cache_schema("L3:2=2e;1=8e1;\nMB:13"),
             "L3:2=2e;1=8e1;\n"
@@ -543,10 +542,7 @@ mod tests {
             "L3=foo\nMB=bar\n"
         );
         let schemata = ["S1".into(), "S2".into()];
-        assert_eq!(
-            format_rdt_value(None, None, Some(&schemata)),
-            "S1\nS2\n"
-        );
+        assert_eq!(format_rdt_value(None, None, Some(&schemata)), "S1\nS2\n");
         assert_eq!(
             format_rdt_value(Some("L3=foo"), Some("MB=bar"), Some(&schemata)),
             "L3=foo\nMB=bar\nS1\nS2\n"
@@ -566,10 +562,7 @@ mod tests {
             "L3:0=7f0;1=01f"
         ));
         assert!(compare_rdt_configurations("MB:0=20;1=70", "MB:0=20;1=70"));
-        assert!(compare_rdt_configurations(
-            "MB:0=20;1=70;",
-            "0= 20;1= 70"
-        ));
+        assert!(compare_rdt_configurations("MB:0=20;1=70;", "0= 20;1= 70"));
         assert!(!compare_rdt_configurations(
             "L3:1=1f;0=7f0;",
             "L3:0=7f0;1=02f"

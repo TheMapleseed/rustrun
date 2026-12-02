@@ -211,9 +211,5 @@ fn annotations_from_state_config(store: &StatusStore, id: &str) -> Option<Map<St
             map.insert(k, Value::String(val));
         }
     }
-    if map.is_empty() {
-        None
-    } else {
-        Some(map)
-    }
+    if map.is_empty() { None } else { Some(map) }
 }

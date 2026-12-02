@@ -28,9 +28,7 @@ impl RuntimeContext {
         // C `libcrun_container_start`: `is_container_running` then write fifo.
         // Created = init alive waiting on fifo; Stopped → `not running`.
         if matches!(state, ContainerState::Stopped) {
-            return Err(Error::Message(format!(
-                "container `{id}` is not running"
-            )));
+            return Err(Error::Message(format!("container `{id}` is not running")));
         }
         if !matches!(state, ContainerState::Created) {
             return Err(Error::Message(format!(
@@ -52,15 +50,12 @@ impl RuntimeContext {
         // C `libcrun_status_write_exec_fifo`: open WRONLY, unlink, then write.
         // Presence of exec.fifo is what `resolve_state` uses for `created`.
         let path = fifo.display().to_string();
-        let mut f = OpenOptions::new()
-            .write(true)
-            .open(&fifo)
-            .map_err(|e| {
-                Error::Message(format!(
-                    "cannot open `{path}`: {}",
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
+        let mut f = OpenOptions::new().write(true).open(&fifo).map_err(|e| {
+            Error::Message(format!(
+                "cannot open `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
         std::fs::remove_file(&fifo).map_err(|e| {
             Error::Message(format!(
                 "unlink `{path}`: {}",

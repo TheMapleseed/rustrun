@@ -384,9 +384,7 @@ pub fn read_pid_stat(pid: i64) -> Result<PidStat, StatusError> {
         Err(e) => {
             let errno = e.raw_os_error().unwrap_or(0);
             // C: ENOENT / ESRCH → memset(st,0); return 0.
-            if e.kind() == io::ErrorKind::NotFound
-                || errno == libc_esrch()
-            {
+            if e.kind() == io::ErrorKind::NotFound || errno == libc_esrch() {
                 return Ok(PidStat {
                     state: '\0',
                     num_threads: 0,
@@ -858,10 +856,7 @@ mod tests {
 
     #[test]
     fn shared_empty_directory_under_run_dir() {
-        let dir = std::env::temp_dir().join(format!(
-            "crun-empty-dir-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-empty-dir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let empty = ensure_shared_empty_directory(&dir).expect("create");

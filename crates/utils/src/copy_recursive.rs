@@ -25,12 +25,18 @@ pub fn copy_recursive_fd_to_fd(
     // (C `fdopendir` consumes the fd into DIR*; rustix `Dir::new` does too).
     let names: Vec<OsString> = {
         let dir = Dir::read_from(&srcdirfd).map_err(|e| {
-            FileIoError::Message(format!("open directory `{srcname}`: {}", crate::errno_message(e.raw_os_error())))
+            FileIoError::Message(format!(
+                "open directory `{srcname}`: {}",
+                crate::errno_message(e.raw_os_error())
+            ))
         })?;
         let mut out = Vec::new();
         for entry in dir {
             let entry = entry.map_err(|e| {
-                FileIoError::Message(format!("readdir `{srcname}`: {}", crate::errno_message(e.raw_os_error())))
+                FileIoError::Message(format!(
+                    "readdir `{srcname}`: {}",
+                    crate::errno_message(e.raw_os_error())
+                ))
             })?;
             let name = entry.file_name();
             if name.to_bytes() == b"." || name.to_bytes() == b".." {
@@ -46,7 +52,10 @@ pub fn copy_recursive_fd_to_fd(
         let name = name.as_ref();
 
         let st = statat(&srcdirfd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
-            FileIoError::Message(format!("stat `{srcname}/{name}`: {}", crate::errno_message(e.raw_os_error())))
+            FileIoError::Message(format!(
+                "stat `{srcname}/{name}`: {}",
+                crate::errno_message(e.raw_os_error())
+            ))
         })?;
         let mode = st.st_mode;
         let file_type = FileType::from_raw_mode(mode);
@@ -64,19 +73,32 @@ pub fn copy_recursive_fd_to_fd(
                     OFlags::NONBLOCK | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                     Mode::empty(),
                 )
-                .map_err(|e| FileIoError::Message(format!("open `{srcname}/{name}`: {}", crate::errno_message(e.raw_os_error()))))?;
+                .map_err(|e| {
+                    FileIoError::Message(format!(
+                        "open `{srcname}/{name}`: {}",
+                        crate::errno_message(e.raw_os_error())
+                    ))
+                })?;
                 let destfd = openat(
                     &dfd,
                     name,
                     OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                     Mode::from_bits_truncate(0o777),
                 )
-                .map_err(|e| FileIoError::Message(format!("open `{destname}/{name}`: {}", crate::errno_message(e.raw_os_error()))))?;
+                .map_err(|e| {
+                    FileIoError::Message(format!(
+                        "open `{destname}/{name}`: {}",
+                        crate::errno_message(e.raw_os_error())
+                    ))
+                })?;
                 copy_from_fd_to_fd(&srcfd, &destfd, true)?;
             }
             FileType::Directory => {
                 mkdirat(&dfd, name, Mode::from_raw_mode(mode)).map_err(|e| {
-                    FileIoError::Message(format!("mkdir `{destname}/{name}`: {}", crate::errno_message(e.raw_os_error())))
+                    FileIoError::Message(format!(
+                        "mkdir `{destname}/{name}`: {}",
+                        crate::errno_message(e.raw_os_error())
+                    ))
                 })?;
                 let srcfd = openat(
                     &srcdirfd,
@@ -85,7 +107,10 @@ pub fn copy_recursive_fd_to_fd(
                     Mode::empty(),
                 )
                 .map_err(|e| {
-                    FileIoError::Message(format!("open directory `{srcname}/{name}`: {}", crate::errno_message(e.raw_os_error())))
+                    FileIoError::Message(format!(
+                        "open directory `{srcname}/{name}`: {}",
+                        crate::errno_message(e.raw_os_error())
+                    ))
                 })?;
                 let destfd = openat(
                     &dfd,
@@ -94,7 +119,10 @@ pub fn copy_recursive_fd_to_fd(
                     Mode::empty(),
                 )
                 .map_err(|e| {
-                    FileIoError::Message(format!("open directory `{destname}/{name}`: {}", crate::errno_message(e.raw_os_error())))
+                    FileIoError::Message(format!(
+                        "open directory `{destname}/{name}`: {}",
+                        crate::errno_message(e.raw_os_error())
+                    ))
                 })?;
                 copy_recursive_fd_to_fd(srcfd, destfd, name, name)?;
             }
@@ -121,7 +149,10 @@ pub fn copy_recursive_fd_to_fd(
             | FileType::Socket => {
                 use libcrun_sys::rustix::fs::mknodat;
                 mknodat(&dfd, name, file_type, Mode::from_raw_mode(mode), rdev).map_err(|e| {
-                    FileIoError::Message(format!("mknodat `{destname}/{name}`: {}", crate::errno_message(e.raw_os_error())))
+                    FileIoError::Message(format!(
+                        "mknodat `{destname}/{name}`: {}",
+                        crate::errno_message(e.raw_os_error())
+                    ))
                 })?;
             }
             _ => {}
@@ -134,7 +165,12 @@ pub fn copy_recursive_fd_to_fd(
             Some(Gid::from_raw(gid)),
             AtFlags::SYMLINK_NOFOLLOW,
         )
-        .map_err(|e| FileIoError::Message(format!("fchownat `{destname}/{name}`: {}", crate::errno_message(e.raw_os_error()))))?;
+        .map_err(|e| {
+            FileIoError::Message(format!(
+                "fchownat `{destname}/{name}`: {}",
+                crate::errno_message(e.raw_os_error())
+            ))
+        })?;
 
         match chmodat(
             &dfd,
@@ -146,7 +182,8 @@ pub fn copy_recursive_fd_to_fd(
             Err(e) if e == libcrun_sys::rustix::io::Errno::NOTSUP => {}
             Err(e) => {
                 return Err(FileIoError::Message(format!(
-                    "fchmodat `{destname}/{name}`: {}", crate::errno_message(e.raw_os_error())
+                    "fchmodat `{destname}/{name}`: {}",
+                    crate::errno_message(e.raw_os_error())
                 )));
             }
         }
@@ -162,10 +199,7 @@ mod tests {
 
     #[test]
     fn copies_tree_with_file_and_subdir() {
-        let base = std::env::temp_dir().join(format!(
-            "crun-copy-rec-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("crun-copy-rec-{}", std::process::id()));
         let src = base.join("src");
         let dst = base.join("dst");
         let _ = fs::remove_dir_all(&base);

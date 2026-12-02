@@ -189,10 +189,7 @@ mod tests {
 
     #[test]
     fn finds_absolute_executable() {
-        let dir = std::env::temp_dir().join(format!(
-            "crun-find-exec-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-find-exec-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("tool");
@@ -207,10 +204,7 @@ mod tests {
 
     #[test]
     fn finds_via_path_env() {
-        let dir = std::env::temp_dir().join(format!(
-            "crun-find-path-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-find-path-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("crun-test-bin");
@@ -226,10 +220,7 @@ mod tests {
 
     #[test]
     fn rejects_non_executable() {
-        let dir = std::env::temp_dir().join(format!(
-            "crun-find-nx-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-find-nx-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("noexec");
@@ -248,10 +239,7 @@ mod tests {
 
     #[test]
     fn relative_with_slash_uses_cwd() {
-        let dir = std::env::temp_dir().join(format!(
-            "crun-find-rel-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("crun-find-rel-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
         let bin = dir.join("bin").join("tool");

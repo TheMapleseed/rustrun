@@ -27,8 +27,6 @@ pub use chroot_realpath::chroot_realpath;
 pub use copy_recursive::copy_recursive_fd_to_fd;
 pub use errno_str::{errno_message, errno_message_matches};
 pub use executable::{ExecutableError, find_executable, find_executable_in_dirs};
-pub use log::{LogFormat, init_logging, log_error};
-pub use overflow::{get_overflow_gid, get_overflow_uid};
 pub use fileio::{
     FileIoError, copy_from_fd_to_fd, read_all_fd_with_max_size, read_all_file, read_all_file_at,
     safe_write, set_blocking_fd, write_file, write_file_at_with_flags,
@@ -38,6 +36,8 @@ pub use fsutil::{
     get_file_type, get_file_type_at, get_file_type_fd, get_realpath_to_file, path_exists,
     read_dir_entries,
 };
+pub use log::{LogFormat, init_logging, log_error, log_warning, set_warnings_enabled};
+pub use overflow::{get_overflow_gid, get_overflow_uid};
 pub use passwd::{get_user_name, home_for_uid};
 pub use path::{
     PathError, consume_slashes, consume_trailing_slashes, join_under, open_cwd, openat_beneath,

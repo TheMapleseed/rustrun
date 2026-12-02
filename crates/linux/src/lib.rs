@@ -53,8 +53,8 @@ pub use devices::{
     prepare_needed_dev_fds, prepare_oci_dev_fds, setup_devices,
 };
 pub use exec::{
-    ExecError, ExecProcessOptions, close_preserved_fds, exec_process, exec_process_with_annotations,
-    exec_process_with_options, setup_environment,
+    ExecError, ExecProcessOptions, close_preserved_fds, exec_process,
+    exec_process_with_annotations, exec_process_with_options, setup_environment,
 };
 pub use groups::{GroupsError, set_container_groups};
 #[cfg(target_os = "linux")]
@@ -81,9 +81,9 @@ pub use mount::{
     MountError, apply_propagation_flags, cache_copy_symlink_targets, can_use_open_tree_namespace,
     do_bind_mount, get_bind_mount, get_old_root_fd, get_path_in_rootfs, has_early_open_tree_hooks,
     make_parent_mount_private, maybe_open_tree_namespace, mount_bind, mount_bind_with_remounts,
-    mount_fs, mount_id_of, mounts_hit_pinned_mount_namespace, mount_remount,
-    mount_set_propagation, path_relative_to_rootfs, path_under_rootfs,
-    prepare_userns_bind_mount_fds, remount_path_readonly, unmount_host_mntns_rootfs,
+    mount_fs, mount_id_of, mount_remount, mount_set_propagation, mounts_hit_pinned_mount_namespace,
+    path_relative_to_rootfs, path_under_rootfs, prepare_userns_bind_mount_fds,
+    remount_path_readonly, unmount_host_mntns_rootfs,
 };
 pub use mount_flags::{
     ExtraMountFlags, ParsedMountOptions, cleared_mount_flags, get_bind_mount_locked_flags,
@@ -100,8 +100,7 @@ pub use notify::{
 };
 pub use paths::{
     MaskDirState, PathsError, apply_masked_and_readonly_paths,
-    apply_masked_and_readonly_paths_with_state, mask_path, mask_path_with_state,
-    readonly_path,
+    apply_masked_and_readonly_paths_with_state, mask_path, mask_path_with_state, readonly_path,
 };
 pub use personality::{PersonalityError, set_personality};
 pub use pidfd::{PidfdError, handle_pidfd_receiver};
@@ -112,14 +111,13 @@ pub use rootfs::{
     ApplyMountsOpts, DeferredMounts, OpenProcMountsInPidns, RootfsError,
     apply_deferred_cgroup_mounts, apply_deferred_proc_mounts, apply_mount, apply_mount_with_opts,
     apply_mounts, apply_mounts_with_opts, close_old_root_fd, is_cgroup_mount, is_proc_mount,
-    open_proc_mounts_in_pidns, mount_inherits_mountpoint_mode, partition_deferred_mounts,
+    mount_inherits_mountpoint_mode, open_proc_mounts_in_pidns, partition_deferred_mounts,
     partition_proc_mounts, premount_bind_fds, premount_fill_fds, premount_fs_fds,
     premount_join_ns_fds, premount_proc_fds,
 };
 pub use runtime_mounts::{
     RuntimeMountError, RuntimeMountSpec, RuntimeUsernsInfo, destroy_runtime_mounts,
-    make_runtime_mounts,
-    restrict_mounts_in_container,
+    make_runtime_mounts, restrict_mounts_in_container,
 };
 pub use scheduler::{
     SchedulerError, apply_exec_cpu_affinity_final, apply_exec_cpu_affinity_initial,

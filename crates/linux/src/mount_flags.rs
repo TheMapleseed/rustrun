@@ -356,19 +356,27 @@ mod tests {
 
     #[test]
     fn recursive_options_feed_rec_clear_set() {
+        // C `get_mount_flags` only ORs into `rec_set` / `rec_clear`; a later
+        // `rrw` does not retract the bit an earlier `rro` put in `rec_set`.
         let opts = parse_mount_options(&["rbind".into(), "rro".into(), "rrw".into()]);
-        assert_eq!(opts.rec_set & ms::RDONLY, 0);
+        assert_eq!(opts.rec_set & ms::RDONLY, ms::RDONLY);
         assert_eq!(opts.rec_clear & ms::RDONLY, ms::RDONLY);
         assert_eq!(opts.flags & ms::RDONLY, 0);
         let set_only = parse_mount_options(&["rro".into(), "rnosuid".into()]);
-        assert_eq!(set_only.rec_set & (ms::RDONLY | ms::NOSUID), ms::RDONLY | ms::NOSUID);
+        assert_eq!(
+            set_only.rec_set & (ms::RDONLY | ms::NOSUID),
+            ms::RDONLY | ms::NOSUID
+        );
         assert_eq!(set_only.rec_clear, 0);
     }
 
     #[test]
     fn default_flags_dev_shm_and_pts() {
         let (flags, data) = get_default_flags("/dev/shm", 0);
-        assert_eq!(flags & (ms::NOEXEC | ms::NOSUID | ms::NODEV), ms::NOEXEC | ms::NOSUID | ms::NODEV);
+        assert_eq!(
+            flags & (ms::NOEXEC | ms::NOSUID | ms::NODEV),
+            ms::NOEXEC | ms::NOSUID | ms::NODEV
+        );
         assert_eq!(data, vec!["mode=1777,size=65536k".to_string()]);
         let (_, pts_root) = get_default_flags("/dev/pts", 0);
         assert!(pts_root[0].contains("gid=5"));

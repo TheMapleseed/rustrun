@@ -91,12 +91,13 @@ pub fn move_network_devices(
             ))
         })?;
 
-        let addrs = libcrun_sys::get_permanent_global_addrs(sock.as_fd(), ifindex).map_err(|e| {
-            NetworkError::Message(format!(
-                "get addresses `{host_name}`: {}",
-                crun_utils::errno_message(e.raw_os_error())
-            ))
-        })?;
+        let addrs =
+            libcrun_sys::get_permanent_global_addrs(sock.as_fd(), ifindex).map_err(|e| {
+                NetworkError::Message(format!(
+                    "get addresses `{host_name}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
 
         libcrun_sys::move_link_to_netns(sock.as_fd(), ifindex, netns_fd, new_name).map_err(
             |e| {

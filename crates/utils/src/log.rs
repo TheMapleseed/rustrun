@@ -6,6 +6,7 @@
 
 use std::io::Write;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFormat {
@@ -20,6 +21,20 @@ struct LogConfig {
 }
 
 static LOG_CONFIG: OnceLock<LogConfig> = OnceLock::new();
+static WARNINGS_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// C `libcrun_set_verbosity`: warnings are shown only at `warning` or `debug`
+/// (the default, `error`, hides them).
+pub fn set_warnings_enabled(enabled: bool) {
+    WARNINGS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// C `libcrun_warning`: written to stderr only when warnings are enabled.
+pub fn log_warning(msg: &str) {
+    if WARNINGS_ENABLED.load(Ordering::Relaxed) {
+        eprintln!("{msg}");
+    }
+}
 
 /// Install the process-wide log destination (C `libcrun_init_logging`).
 ///

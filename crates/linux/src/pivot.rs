@@ -24,8 +24,13 @@ pub enum PivotMode {
     Pivot,
     /// C `--no-pivot`: `MS_MOVE` + `chroot` (requires a private mount namespace).
     MoveRoot,
-    /// Plain `chroot` (no mount ns, or userns under nested Docker/OrbStack).
+    /// Plain `chroot` (no mount ns, or `--no-pivot` inside a user namespace).
     Chroot,
+    /// `pivot_root` like C, falling back to `chroot` only when the kernel
+    /// refuses the pivot (`EINVAL` / `EPERM`, e.g. nested Docker or OrbStack
+    /// where the rootfs is not a movable mount). A chrooted process cannot
+    /// create a user namespace later, so the pivot is preferred.
+    PivotOrChroot,
     /// OPEN_TREE_NAMESPACE `setns` already made rootfs `/` — only `chdir("/")`.
     None,
 }
@@ -82,7 +87,7 @@ pub fn do_pivot_root_with_mode(rootfs: &Path, mode: PivotMode) -> Result<(), Piv
             return Ok(());
         }
         PivotMode::MoveRoot => return move_root(rootfs),
-        PivotMode::Pivot => {}
+        PivotMode::Pivot | PivotMode::PivotOrChroot => {}
     }
 
     let oldroot = open(
@@ -115,12 +120,31 @@ pub fn do_pivot_root_with_mode(rootfs: &Path, mode: PivotMode) -> Result<(), Piv
             crun_utils::errno_message(e.raw_os_error())
         ))
     })?;
-    pivot_root(".", ".").map_err(|e| {
-        PivotError::Message(format!(
+    if let Err(e) = pivot_root(".", ".") {
+        use libcrun_sys::rustix::io::Errno;
+        // A refused pivot changed nothing yet except the cwd, which is already
+        // the new root, so `chroot(".")` is a safe fallback.
+        if mode == PivotMode::PivotOrChroot && (e == Errno::INVAL || e == Errno::PERM) {
+            chroot(".").map_err(|e| {
+                PivotError::Message(format!(
+                    "chroot to `{rootfs_s}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+            chdir("/").map_err(|e| {
+                PivotError::Message(format!(
+                    "chdir to `{rootfs_s}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+            reopen_dev_null()?;
+            return Ok(());
+        }
+        return Err(PivotError::Message(format!(
             "pivot_root: {}",
             crun_utils::errno_message(e.raw_os_error())
-        ))
-    })?;
+        )));
+    }
     fchdir(oldroot.as_fd()).map_err(|e| {
         PivotError::Message(format!(
             "fchdir `{rootfs_s}`: {}",

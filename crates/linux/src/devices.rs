@@ -187,7 +187,7 @@ pub const NEEDED_DEVS_LEN: usize = 6;
 /// Failures ignored (C `preopen_needed_devs_and_notify`).
 #[cfg(target_os = "linux")]
 pub fn fill_needed_dev_holes(fds: &mut [Option<OwnedFd>]) {
-    use libcrun_sys::{OPEN_TREE_CLONE, OPEN_TREE_CLOEXEC, open_tree};
+    use libcrun_sys::{OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, open_tree};
 
     for (i, d) in NEEDED.iter().enumerate() {
         if i >= fds.len() || fds[i].is_some() {
@@ -251,17 +251,12 @@ pub fn prepare_oci_dev_fds(
     use crate::lsm::{MountLabelHow, get_mount_label_how, is_selinux_enabled};
     use crate::mount_flags::ms;
     use libcrun_sys::rustix::fs::{self as rfs, AtFlags, Gid, Mode, OFlags, Uid};
-    use libcrun_sys::{
-        OPEN_TREE_CLONE, OPEN_TREE_CLOEXEC, open_tree, setns_flags,
-    };
+    use libcrun_sys::{OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, open_tree, setns_flags};
 
     let n_devices = devices.len();
     let mut out = Vec::with_capacity(n_devices);
     out.resize_with(n_devices, || None);
-    if n_devices == 0
-        || !has_userns
-        || libcrun_sys::rustix::process::geteuid().as_raw() > 0
-    {
+    if n_devices == 0 || !has_userns || libcrun_sys::rustix::process::geteuid().as_raw() > 0 {
         return out;
     }
     let Some(dir) = staging_dir else {
@@ -321,8 +316,11 @@ pub fn prepare_oci_dev_fds(
         return out;
     }
 
-    let Ok(devs_fd) = rfs::open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-    else {
+    let Ok(devs_fd) = rfs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
         restore();
         return out;
     };
@@ -819,8 +817,13 @@ pub fn precreate_oci_devices_to_dir(
             gid: Some(host_gid),
             prefer_bind: false,
         };
-        let node = precreate_host_device_at(&dir.join(i.to_string()), &spec)?;
-        let _ = node;
+        // C `precreate_device` failures are ignored per device (`continue`): a
+        // rootless runtime cannot mknod, and the later setup falls back to
+        // bind-mounting the host node.
+        let node_path = dir.join(i.to_string());
+        if precreate_host_device_at(&node_path, &spec).is_err() {
+            let _ = fs::remove_file(&node_path);
+        }
     }
     Ok(())
 }
@@ -926,6 +929,7 @@ pub fn path_is_slash_dev(destination: &str) -> bool {
 /// nodes — matching C `create_missing_devs` gated on `mount_dev_from_host`.
 /// `needed_fds` / `oci_fds` are optional host `open_tree` fds (needed defaults
 /// and OCI `linux.devices` SCM).
+#[allow(clippy::too_many_arguments)]
 pub fn setup_devices(
     rootfs: &Path,
     oci_devices: Option<&[LinuxDevice]>,

@@ -219,9 +219,7 @@ fn write_map_file(proc: &Path, name: &str, body: &str) -> Result<(), UsernsError
         .unwrap_or_else(|_| {
             format!(
                 "{}/{}",
-                proc.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("?"),
+                proc.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
                 name
             )
         });
@@ -257,6 +255,7 @@ fn is_single_mapping(maps: &[IdMapping], host_id: u32, container_id: u32) -> boo
 
 /// C `write_id_map` `/proc` half: try full map; fallback to single mapping only
 /// when OCI maps are empty or already a single host↔container entry.
+#[allow(clippy::too_many_arguments)]
 fn write_one_map(
     proc: &Path,
     name: &str,

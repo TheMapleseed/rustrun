@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crun_cgroup::CgroupMode;
 use crun_criu::{
-    self, CheckpointRequest, CheckpointRestoreOptions, CriuError, RestoreMount, RestoreRequest,
+    self, CheckpointRequest, CheckpointRestoreOptions, CriuError, PostRestoreHook, RestoreMount,
+    RestoreRequest,
 };
 use crun_linux::is_bind_mount;
 
@@ -44,7 +45,8 @@ impl RuntimeContext {
         let config_path = bundle.join("config.json");
         let container = Container::from_file(&config_path).ok();
         let (external_mounts, externals, config_file) = if let Some(ref c) = container {
-            let mut mounts = collect_dump_external_mounts(c, &rootfs);
+            let mut mounts = cgroup_v1_external_mounts(c, false)?;
+            mounts.extend(collect_dump_external_mounts(c, &rootfs));
             let store = self.store();
             append_masked_path_mounts_for_dump(c, &store, &mut mounts)?;
             let externals = collect_dump_externals(c)?;
@@ -160,8 +162,10 @@ impl RuntimeContext {
             .and_then(|l| l.resources.as_ref());
 
         let mut external_mounts = collect_external_mounts(&container, &bundle);
+        external_mounts.extend(cgroup_v1_external_mounts(&container, true)?);
         append_masked_path_mounts(&container, &store, &mut external_mounts)?;
         let prepare_mounts = collect_prepare_mounts(&container, &bundle);
+        let post_restore = restrict_mounts_hook(&container);
         let inherit_fds = collect_namespace_inherit_fds(&container)?;
         let join_ns = collect_join_ns(&container)?;
         let config_file = resolve_criu_config_file(&container);
@@ -180,6 +184,7 @@ impl RuntimeContext {
                 join_ns,
                 config_file,
                 prepare_mounts,
+                post_restore: post_restore.clone(),
                 opts: opts.clone(),
             };
             match crun_criu::restore(&req) {
@@ -204,10 +209,11 @@ impl RuntimeContext {
                 join_ns,
                 config_file,
                 prepare_mounts,
+                post_restore,
                 &opts,
             )?
         } else {
-            let (cgroup_rel, _cgroup_abs, _created) =
+            let (cgroup_rel, _cgroup_abs, cgroup_created) =
                 crun_cgroup::precreate_cgroup(id, cgroups_path).unwrap_or_else(|_| {
                     (
                         crun_cgroup::make_cgroup_path(cgroups_path, id),
@@ -225,11 +231,17 @@ impl RuntimeContext {
                 join_ns,
                 config_file,
                 prepare_mounts,
+                post_restore: post_restore.clone(),
                 opts: opts.clone(),
             };
             let pid = match crun_criu::restore(&req) {
                 Ok(pid) => pid,
                 Err(e) => {
+                    // A failed restore leaves no status, so nothing could
+                    // destroy the cgroup created for it later (C `fail:`).
+                    if cgroup_created {
+                        let _ = crun_cgroup::destroy_cgroup_path(&cgroup_rel);
+                    }
                     let _ = store.delete_status(id);
                     return Err(e.into());
                 }
@@ -315,6 +327,7 @@ fn restore_with_systemd_proxy(
     join_ns: Vec<(String, String)>,
     config_file: Option<String>,
     prepare_mounts: Vec<RestoreMount>,
+    post_restore: Option<PostRestoreHook>,
     opts: &CheckpointRestoreOptions,
 ) -> Result<(String, String, i32)> {
     use libcrun_sys::{ForkResult, fork};
@@ -381,6 +394,7 @@ fn restore_with_systemd_proxy(
         join_ns,
         config_file,
         prepare_mounts,
+        post_restore,
         opts: opts.clone(),
     };
     let pid = match crun_criu::restore(&req) {
@@ -417,6 +431,7 @@ fn restore_with_systemd_proxy(
     _join_ns: Vec<(String, String)>,
     _config_file: Option<String>,
     _prepare_mounts: Vec<RestoreMount>,
+    _post_restore: Option<PostRestoreHook>,
     _opts: &CheckpointRestoreOptions,
 ) -> Result<(String, String, i32)> {
     Err(Error::Message(
@@ -498,6 +513,120 @@ fn collect_prepare_mounts(container: &Container, bundle: &Path) -> Vec<RestoreMo
     out
 }
 
+/// Mounts whose restrictions are re-applied once CRIU has restored them
+/// (C `add_restored_ext_mount`): the configured bind mounts with their
+/// options, and the masked paths, which must stay read-only.
+///
+/// CRIU takes the source of an external mount from us but its flags from the
+/// image, i.e. from whatever was mounted at that path when the container was
+/// checkpointed. The container can move its mount points around.
+fn collect_restrict_mounts(container: &Container) -> Vec<crun_oci_spec::Mount> {
+    let mut out = Vec::new();
+    for m in container.spec.mounts.as_deref().unwrap_or_default() {
+        let (is_bind, _, nofollow) = is_bind_mount(m.options.as_deref());
+        if !is_bind || nofollow {
+            continue;
+        }
+        let Some(dest) = m.destination.as_deref() else {
+            continue;
+        };
+        out.push(crun_oci_spec::Mount {
+            destination: Some(format!("/{}", dest.trim_start_matches('/'))),
+            options: m.options.clone(),
+            ..Default::default()
+        });
+    }
+    for path in container
+        .spec
+        .linux
+        .as_ref()
+        .and_then(|l| l.masked_paths.as_deref())
+        .unwrap_or_default()
+    {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() || meta.is_file() => out.push(crun_oci_spec::Mount {
+                destination: Some(path.clone()),
+                options: Some(vec!["ro".to_string()]),
+                ..Default::default()
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `post-restore` hook applying [`collect_restrict_mounts`] to the restored
+/// container before it is resumed.
+fn restrict_mounts_hook(container: &Container) -> Option<PostRestoreHook> {
+    let mounts = collect_restrict_mounts(container);
+    if mounts.is_empty() {
+        return None;
+    }
+    Some(PostRestoreHook::new(move |pid| {
+        crun_linux::restrict_mounts_in_container(pid, &mounts).map_err(|e| e.to_string())
+    }))
+}
+
+/// C `checkpoint_cgroup_v1_mount` / `restore_cgroup_v1_mount`: on cgroup v1 or
+/// hybrid hosts every hierarchy of `/proc/self/cgroup` is an external mount
+/// for CRIU (dump: `source -> source`; restore: `source -> source+subpath`).
+fn cgroup_v1_external_mounts(
+    container: &Container,
+    restore: bool,
+) -> Result<Vec<(String, String)>> {
+    if crun_cgroup::cgroup_mode().map_err(|e| Error::Message(e.to_string()))? == CgroupMode::Unified
+    {
+        return Ok(Vec::new());
+    }
+    let has_cgroup_mount = container
+        .spec
+        .mounts
+        .as_ref()
+        .is_some_and(|mounts| mounts.iter().any(|m| m.r#type.as_deref() == Some("cgroup")));
+    if !has_cgroup_mount {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string("/proc/self/cgroup").map_err(|e| {
+        Error::Message(format!(
+            "read from file `self/cgroup`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    if content.is_empty() {
+        return Err(Error::Message(
+            "invalid content from `/proc/self/cgroup`".into(),
+        ));
+    }
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let Some((_id, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((subsystem, subpath)) = rest.split_once(':') else {
+            continue;
+        };
+        if subsystem.is_empty() {
+            continue;
+        }
+        let subsystem = subsystem.strip_prefix("name=").unwrap_or(subsystem);
+        let subsystem = match subsystem {
+            "net_prio,net_cls" => "net_cls,net_prio",
+            "cpuacct,cpu" => "cpu,cpuacct",
+            other => other,
+        };
+        let source = format!("{}/{subsystem}", crun_cgroup::CGROUP_ROOT);
+        let destination = if restore {
+            format!("{source}/{}", subpath.trim_start_matches('/'))
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            source.clone()
+        };
+        out.push((source, destination));
+    }
+    Ok(out)
+}
+
 /// Dump-side external bind mounts (C `criu_add_ext_mount(dest, dest)`).
 fn collect_dump_external_mounts(container: &Container, rootfs: &Path) -> Vec<(String, String)> {
     let Some(mounts) = container.spec.mounts.as_ref() else {
@@ -560,9 +689,9 @@ fn append_masked_path_mounts_for_dump(
         };
         if meta.is_dir() {
             if empty_dir.is_none() {
-                let dir = store.ensure_shared_empty_directory().map_err(|e| {
-                    Error::Message(format!("create shared empty directory: {e}"))
-                })?;
+                let dir = store
+                    .ensure_shared_empty_directory()
+                    .map_err(|e| Error::Message(format!("create shared empty directory: {e}")))?;
                 let s = dir.to_string_lossy().into_owned();
                 out.push((s.clone(), s.clone()));
                 empty_dir = Some(s);
@@ -668,9 +797,9 @@ fn append_masked_path_mounts(
         };
         if meta.is_dir() {
             if empty_dir.is_none() {
-                let dir = store.ensure_shared_empty_directory().map_err(|e| {
-                    Error::Message(format!("create shared empty directory: {e}"))
-                })?;
+                let dir = store
+                    .ensure_shared_empty_directory()
+                    .map_err(|e| Error::Message(format!("create shared empty directory: {e}")))?;
                 let s = dir.to_string_lossy().into_owned();
                 // Register the empty dir as its own external mount once (C).
                 out.push((s.clone(), s.clone()));
@@ -706,18 +835,23 @@ fn collect_namespace_inherit_fds(container: &Container) -> Result<Vec<(i32, Stri
             Some("pid") => "extRootPidNS",
             _ => continue,
         };
-        let file = OpenOptions::new()
-            .read(true)
-            .open(path)
+        let file = OpenOptions::new().read(true).open(path).map_err(|e| {
+            Error::Message(format!(
+                "unable to open(): `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        // `criu swrk` must inherit this fd across exec. `std` always opens
+        // with O_CLOEXEC, so clear it explicitly (C opens with plain O_RDONLY).
+        let owned = std::os::fd::OwnedFd::from(file);
+        libcrun_sys::rustix::io::fcntl_setfd(&owned, libcrun_sys::rustix::io::FdFlags::empty())
             .map_err(|e| {
                 Error::Message(format!(
-                    "unable to open(): `{path}`: {}",
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                    "clear close-on-exec on `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
                 ))
             })?;
-        // Must not be CLOEXEC so criu swrk inherits it (rust-criu docs).
-        let fd = file.into_raw_fd();
-        out.push((fd, key.to_string()));
+        out.push((owned.into_raw_fd(), key.to_string()));
     }
     Ok(out)
 }
@@ -866,10 +1000,10 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
                     )));
                 }
             }
-        } else if sig != Signal::WINCH {
-            if let Some(target) = main {
-                let _ = kill_process(target, sig);
-            }
+        } else if sig != Signal::WINCH
+            && let Some(target) = main
+        {
+            let _ = kill_process(target, sig);
         }
     }
 }

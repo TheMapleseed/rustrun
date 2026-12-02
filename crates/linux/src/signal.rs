@@ -18,11 +18,9 @@ impl std::fmt::Display for SignalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SignalError::Unknown(s) => write!(f, "unknown signal `{s}`"),
-            SignalError::Kill(e) => write!(
-                f,
-                "kill: {}",
-                crun_utils::errno_message(e.raw_os_error())
-            ),
+            SignalError::Kill(e) => {
+                write!(f, "kill: {}", crun_utils::errno_message(e.raw_os_error()))
+            }
             SignalError::Message(m) => write!(f, "{m}"),
         }
     }
@@ -210,21 +208,19 @@ pub fn kill_linux(status: &StatusFile, sig: Signal) -> Result<(), SignalError> {
         }
         let pid = status.pid as i32;
         match libcrun_sys::pidfd_open(pid, 0) {
-            Err(e) if e == Errno::NOSYS => return kill_linux_no_pidfd(status, true, sig),
+            Err(e) if e == Errno::NOSYS => kill_linux_no_pidfd(status, true, sig),
             // Kernels < 6.16 return EINVAL, newer ENOENT, when pid is not a
             // thread-group leader (reused). Map to ESRCH like C.
             Err(e) if e == Errno::SRCH || e == Errno::NOENT || e == Errno::INVAL => {
-                return Err(SignalError::Message(format!(
+                Err(SignalError::Message(format!(
                     "process not running: {}",
                     crun_utils::errno_message(Errno::SRCH.raw_os_error())
-                )));
+                )))
             }
-            Err(e) => {
-                return Err(SignalError::Message(format!(
-                    "open pidfd: {}",
-                    crun_utils::errno_message(e.raw_os_error())
-                )));
-            }
+            Err(e) => Err(SignalError::Message(format!(
+                "open pidfd: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))),
             Ok(pidfd) => {
                 match check_pid_valid_result(status) {
                     Ok(true) => {}
@@ -237,16 +233,12 @@ pub fn kill_linux(status: &StatusFile, sig: Signal) -> Result<(), SignalError> {
                     Err(e) => return Err(SignalError::Message(e.to_string())),
                 }
                 match libcrun_sys::pidfd_send_signal(&pidfd, sig.as_raw()) {
-                    Ok(()) => return Ok(()),
-                    Err(e) if e == Errno::NOSYS => {
-                        return kill_linux_no_pidfd(status, false, sig);
-                    }
-                    Err(e) => {
-                        return Err(SignalError::Message(format!(
-                            "send signal to pidfd: {}",
-                            crun_utils::errno_message(e.raw_os_error())
-                        )));
-                    }
+                    Ok(()) => Ok(()),
+                    Err(e) if e == Errno::NOSYS => kill_linux_no_pidfd(status, false, sig),
+                    Err(e) => Err(SignalError::Message(format!(
+                        "send signal to pidfd: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))),
                 }
             }
         }

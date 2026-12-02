@@ -193,16 +193,7 @@ impl Criu {
         request_type: rpc::Criu_req_type,
         criu_opts: Option<rpc::Criu_opts>,
     ) -> Result<rpc::Criu_resp, CriuError> {
-        if unsafe {
-            libc::socketpair(
-                libc::AF_LOCAL,
-                libc::SOCK_SEQPACKET,
-                0,
-                self.sv.as_mut_ptr(),
-            ) != 0
-        } {
-            return Err(CriuError::SocketPair(std::io::Error::last_os_error()));
-        }
+        self.open_swrk_socketpair()?;
 
         let mut cmd = Command::new(self.criu_path.clone());
         cmd.arg("swrk").arg(format!("{}", self.sv[1]));
@@ -229,16 +220,7 @@ impl Criu {
         request_type: rpc::Criu_req_type,
         features: rpc::Criu_features,
     ) -> Result<rpc::Criu_resp, CriuError> {
-        if unsafe {
-            libc::socketpair(
-                libc::AF_LOCAL,
-                libc::SOCK_SEQPACKET,
-                0,
-                self.sv.as_mut_ptr(),
-            ) != 0
-        } {
-            return Err(CriuError::SocketPair(std::io::Error::last_os_error()));
-        }
+        self.open_swrk_socketpair()?;
 
         let mut cmd = Command::new(self.criu_path.clone());
         cmd.arg("swrk").arg(format!("{}", self.sv[1]));
@@ -287,8 +269,38 @@ impl Criu {
         // Reference: https://github.com/opencontainers/runc/blob/main/libcontainer/criu_linux.go
         let response = self.handle_criu_response_loop(&mut f, criu, request_type)?;
 
+        // `criu swrk` keeps serving after a PRE_DUMP (a DUMP normally follows)
+        // and only exits once its socket reaches EOF, so our end must be
+        // closed before waiting (libcriu does `close(sk)` then `waitpid`).
+        drop(f);
         let _ = criu.wait();
         Result::Ok(response)
+    }
+
+    /// Create the `criu swrk` socket pair. Only `sv[1]` (the child's end) may
+    /// cross `exec`; `sv[0]` stays close-on-exec so the child does not keep a
+    /// copy of the parent's end, which would prevent it from ever seeing EOF.
+    fn open_swrk_socketpair(&mut self) -> Result<(), CriuError> {
+        if unsafe {
+            libc::socketpair(
+                libc::AF_LOCAL,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                self.sv.as_mut_ptr(),
+            ) != 0
+        } {
+            return Err(CriuError::SocketPair(std::io::Error::last_os_error()));
+        }
+        if unsafe { libc::fcntl(self.sv[1], libc::F_SETFD, 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(self.sv[0]);
+                libc::close(self.sv[1]);
+            }
+            self.sv = [-1, -1];
+            return Err(CriuError::SocketPair(err));
+        }
+        Ok(())
     }
 
     fn send_request(&self, fd: RawFd, data: &[u8]) -> std::io::Result<()> {

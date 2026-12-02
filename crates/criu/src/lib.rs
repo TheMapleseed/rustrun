@@ -22,6 +22,26 @@ use std::sync::atomic::{AtomicI32, Ordering};
 #[cfg(all(feature = "native", target_os = "linux"))]
 static RESTORE_PID: AtomicI32 = AtomicI32::new(0);
 
+/// Hook for the restore in progress; the notify callback is a plain `fn`.
+#[cfg(all(feature = "native", target_os = "linux"))]
+static POST_RESTORE_HOOK: std::sync::Mutex<Option<PostRestoreHook>> = std::sync::Mutex::new(None);
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn set_post_restore_hook(hook: Option<PostRestoreHook>) {
+    match POST_RESTORE_HOOK.lock() {
+        Ok(mut g) => *g = hook,
+        Err(p) => *p.into_inner() = hook,
+    }
+}
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn current_post_restore_hook() -> Option<PostRestoreHook> {
+    match POST_RESTORE_HOOK.lock() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
+    }
+}
+
 /// C `enum libcrun_cr_cgroups_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CgroupsMode {
@@ -102,6 +122,29 @@ pub struct RestoreMount {
     pub nofollow: bool,
 }
 
+/// Called with the restored init pid at CRIU's `post-restore` notification,
+/// before the container is resumed. An `Err` aborts the restore.
+#[derive(Clone)]
+pub struct PostRestoreHook(
+    std::sync::Arc<dyn Fn(i32) -> std::result::Result<(), String> + Send + Sync>,
+);
+
+impl PostRestoreHook {
+    pub fn new(f: impl Fn(i32) -> std::result::Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    pub fn call(&self, pid: i32) -> std::result::Result<(), String> {
+        (self.0)(pid)
+    }
+}
+
+impl fmt::Debug for PostRestoreHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PostRestoreHook")
+    }
+}
+
 /// Inputs for a CRIU restore beyond CLI options.
 #[derive(Debug, Clone)]
 pub struct RestoreRequest {
@@ -120,6 +163,8 @@ pub struct RestoreRequest {
     pub config_file: Option<String>,
     /// Mounts used only to ensure destinations exist under the restore root.
     pub prepare_mounts: Vec<RestoreMount>,
+    /// Runs at `post-restore` (C `criu_notify` → `libcrun_restrict_mounts_in_container`).
+    pub post_restore: Option<PostRestoreHook>,
     pub opts: CheckpointRestoreOptions,
 }
 
@@ -207,14 +252,13 @@ pub fn parse_page_server(arg: &str) -> Result<(String, u16)> {
 
 /// Default image directory: `$cwd/checkpoint` (C CLI behaviour).
 pub fn default_image_path() -> Result<PathBuf> {
-    let cwd =
-        std::env::current_dir().map_err(|e| {
-            // C CLI `libcrun_fail_with_error (errno, "getcwd failed")`.
-            CriuError::Message(format!(
-                "getcwd failed: {}",
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
+    let cwd = std::env::current_dir().map_err(|e| {
+        // C CLI `libcrun_fail_with_error (errno, "getcwd failed")`.
+        CriuError::Message(format!(
+            "getcwd failed: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
     Ok(cwd.join("checkpoint"))
 }
 
@@ -289,33 +333,41 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
         .open(&image_path)
         .map_err(|e| {
             CriuError::Message(format!(
-            "error opening checkpoint directory `{}`: {}",
-            image_path.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
+                "error opening checkpoint directory `{}`: {}",
+                image_path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
         })?;
 
-    if let Some(ref descriptors) = req.external_descriptors {
+    // C writes `descriptors.json` only for a real dump (restore needs it to
+    // reconnect stdio); a pre-dump returns before that step.
+    if !req.opts.pre_dump
+        && let Some(ref descriptors) = req.external_descriptors
+    {
         let path = image_path.join("descriptors.json");
-        fs::write(&path, descriptors)
-            .map_err(|e| CriuError::Message(format!("error saving CRIU descriptors file: {}", crun_utils::errno_message(e.raw_os_error().unwrap_or(0)))))?;
+        fs::write(&path, descriptors).map_err(|e| {
+            CriuError::Message(format!(
+                "error saving CRIU descriptors file: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
     }
 
     let work_dir = match &req.opts.work_path {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
                 CriuError::Message(format!(
-            "error creating CRIU work directory `{}`: {}",
-            p.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
+                    "error creating CRIU work directory `{}`: {}",
+                    p.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?;
             Some(OpenOptions::new().read(true).open(p).map_err(|e| {
                 CriuError::Message(format!(
-            "error opening CRIU work directory `{}`: {}",
-            p.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
+                    "error opening CRIU work directory `{}`: {}",
+                    p.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?)
         }
         None => None,
@@ -350,15 +402,47 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     if let Some(ref work) = work_dir {
         criu.set_work_dir_fd(work.as_raw_fd());
     }
-    if let Some(ref freezer) = req.freezer_cgroup {
-        if !freezer.is_empty() {
-            criu.set_freeze_cgroup(freezer.clone());
-        }
+    if let Some(ref freezer) = req.freezer_cgroup
+        && !freezer.is_empty()
+    {
+        criu.set_freeze_cgroup(freezer.clone());
     }
+    let mut mem_track_checked = false;
+    // C: a parent path (second pre-dump, or the final dump after a pre-dump)
+    // needs memory tracking so CRIU can tell which pages changed since then.
     if let Some(ref parent) = req.opts.parent_path {
+        let supported = criu
+            .check_mem_track()
+            .map_err(|e| CriuError::Message(format!("CRIU feature checking failed: {e}")))?;
+        if !supported {
+            return Err(CriuError::Message(
+                "CRIU memory tracking not supported".into(),
+            ));
+        }
+        mem_track_checked = true;
+        criu.set_track_mem(true);
+
         let s = parent.to_string_lossy();
+        // Relative to the image path (something like `../previous-dump`).
         if s.starts_with('/') {
             return Err(CriuError::Message("--parent-path must be relative".into()));
+        }
+        match fs::metadata(image_path.join(parent)) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(CriuError::Message(format!(
+                    "invalid --parent-path: {}",
+                    crun_utils::errno_message(
+                        libcrun_sys::rustix::io::Errno::NOTDIR.raw_os_error()
+                    )
+                )));
+            }
+            Err(e) => {
+                return Err(CriuError::Message(format!(
+                    "invalid --parent-path: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                )));
+            }
         }
         criu.set_parent_img(s.into_owned());
     }
@@ -393,13 +477,15 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     if req.opts.pre_dump {
         // C: criu_check_mem_track() then criu_set_track_mem(true) before pre_dump.
         // Feature-check uses a separate swrk session and does not clear dump opts.
-        let supported = criu
-            .check_mem_track()
-            .map_err(|e| CriuError::Message(format!("CRIU feature checking failed: {e}")))?;
-        if !supported {
-            return Err(CriuError::Message(
-                "CRIU memory tracking not supported".into(),
-            ));
+        if !mem_track_checked {
+            let supported = criu
+                .check_mem_track()
+                .map_err(|e| CriuError::Message(format!("CRIU feature checking failed: {e}")))?;
+            if !supported {
+                return Err(CriuError::Message(
+                    "CRIU memory tracking not supported".into(),
+                ));
+            }
         }
         criu.set_track_mem(true);
         criu.pre_dump()
@@ -430,6 +516,15 @@ fn restore_notify_cb(
     {
         RESTORE_PID.store(notify.pid(), Ordering::SeqCst);
     }
+    if script == "post-restore"
+        && let Some(hook) = current_post_restore_hook()
+    {
+        // The container is not resumed until we acknowledge this notification.
+        if let Err(e) = hook.call(notify.pid()) {
+            eprintln!("cannot set the flags of the restored mounts: {e}");
+            return -1;
+        }
+    }
     0
 }
 
@@ -450,27 +545,27 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         .open(&image_path)
         .map_err(|e| {
             CriuError::Message(format!(
-            "error opening checkpoint directory `{}`: {}",
-            image_path.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
+                "error opening checkpoint directory `{}`: {}",
+                image_path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
         })?;
 
     let work_dir = match &req.opts.work_path {
         Some(p) => {
             fs::create_dir_all(p).map_err(|e| {
                 CriuError::Message(format!(
-            "error creating CRIU work directory `{}`: {}",
-            p.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
+                    "error creating CRIU work directory `{}`: {}",
+                    p.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?;
             Some(OpenOptions::new().read(true).open(p).map_err(|e| {
                 CriuError::Message(format!(
-            "error opening CRIU work directory `{}`: {}",
-            p.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
+                    "error opening CRIU work directory `{}`: {}",
+                    p.display(),
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
             })?)
         }
         None => None,
@@ -536,10 +631,10 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         if let Some(ref work) = work_dir {
             criu.set_work_dir_fd(work.as_raw_fd());
         }
-        if let Some(ref freezer) = req.freezer_cgroup {
-            if !freezer.is_empty() {
-                criu.set_freeze_cgroup(freezer.clone());
-            }
+        if let Some(ref freezer) = req.freezer_cgroup
+            && !freezer.is_empty()
+        {
+            criu.set_freeze_cgroup(freezer.clone());
         }
         if req.opts.lazy_pages {
             let supported = criu
@@ -563,11 +658,10 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
             criu.set_external_mount(key.clone(), source.clone());
         }
         for (fd, key) in &req.inherit_fds {
-            criu.add_inherit_fd(*fd, key.clone())
-                .map_err(|e| {
-                    // C `CRIU: failed adding fd` with libcriu `-ret` errno.
-                    CriuError::Message(format!("CRIU: failed adding fd: {e}"))
-                })?;
+            criu.add_inherit_fd(*fd, key.clone()).map_err(|e| {
+                // C `CRIU: failed adding fd` with libcriu `-ret` errno.
+                CriuError::Message(format!("CRIU: failed adding fd: {e}"))
+            })?;
         }
         for (ns, ns_file) in &req.join_ns {
             criu.join_ns_add(ns.clone(), ns_file.clone(), None);
@@ -582,8 +676,10 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         let _image_dir = image_dir;
         let _work_dir = work_dir;
 
-        criu.restore()
-            .map_err(|e| CriuError::Message(format!("CRIU restoring failed: {e}")))?;
+        set_post_restore_hook(req.post_restore.clone());
+        let restored = criu.restore();
+        set_post_restore_hook(None);
+        restored.map_err(|e| CriuError::Message(format!("CRIU restoring failed: {e}")))?;
 
         let pid = RESTORE_PID.load(Ordering::SeqCst);
         if pid <= 0 {
@@ -747,11 +843,10 @@ fn apply_descriptors_inherit(image_path: &Path, criu: &mut rust_criu::Criu) -> R
         if fd > 2 {
             continue;
         }
-        criu.add_inherit_fd(fd, target.clone())
-            .map_err(|e| {
-                    // C `CRIU: failed adding fd` with libcriu `-ret` errno.
-                    CriuError::Message(format!("CRIU: failed adding fd: {e}"))
-                })?;
+        criu.add_inherit_fd(fd, target.clone()).map_err(|e| {
+            // C `CRIU: failed adding fd` with libcriu `-ret` errno.
+            CriuError::Message(format!("CRIU: failed adding fd: {e}"))
+        })?;
     }
     Ok(())
 }
@@ -858,6 +953,7 @@ mod tests {
                 join_ns: Vec::new(),
                 config_file: None,
                 prepare_mounts: Vec::new(),
+                post_restore: None,
                 opts: req.opts.clone(),
             };
             let err = restore(&restore_req).unwrap_err();

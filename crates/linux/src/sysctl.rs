@@ -154,9 +154,7 @@ pub fn set_sysctl(
     for (key, value) in sysctl {
         // C: null key/value in the document → EINVAL.
         if key.is_empty() {
-            return Err(SysctlError::Message(
-                "sysctl value is not specified".into(),
-            ));
+            return Err(SysctlError::Message("sysctl value is not specified".into()));
         }
         let rel = sysctl_to_rel_path(key)?;
         validate_sysctl(key, value, &rel, namespaces_created, hostname, domainname)?;
@@ -223,15 +221,7 @@ mod tests {
         for (key, path) in cases {
             assert_eq!(sysctl_key_to_proc_path(key), path, "key={key}");
         }
-        assert!(validate_sysctl(
-            "kernel.msgmax",
-            "8192",
-            "kernel/msgmax",
-            0,
-            None,
-            None
-        )
-        .is_err());
+        assert!(validate_sysctl("kernel.msgmax", "8192", "kernel/msgmax", 0, None, None).is_err());
         assert!(
             validate_sysctl(
                 "kernel.msgmax",

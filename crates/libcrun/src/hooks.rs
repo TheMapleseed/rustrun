@@ -5,9 +5,9 @@ use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use serde_json::json;
 

@@ -40,10 +40,7 @@ impl RuntimeContext {
 fn load_mount_context(
     ctx: &RuntimeContext,
     id: &str,
-) -> Result<(
-    crun_linux::RuntimeUsernsInfo,
-    OwnedMountSpec,
-)> {
+) -> Result<(crun_linux::RuntimeUsernsInfo, OwnedMountSpec)> {
     let config_path = ctx.store().state_dir(id)?.join("config.json");
     let Ok(json) = fs::read_to_string(&config_path) else {
         return Ok((
@@ -75,8 +72,8 @@ fn load_mount_context(
             break;
         }
     }
-    let context_type = crate::annotations::mount_context_type(spec.annotations.as_ref())
-        .map(str::to_string);
+    let context_type =
+        crate::annotations::mount_context_type(spec.annotations.as_ref()).map(str::to_string);
     Ok((
         info,
         OwnedMountSpec {
@@ -114,9 +111,8 @@ fn load_mounts_file(file: &str) -> Result<Vec<Mount>> {
             crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))
     })?;
-    let mounts: Vec<Mount> = serde_json::from_str(&text).map_err(|e| {
-        Error::Message(format!("parse mounts file `{}`: {e}", path.display()))
-    })?;
+    let mounts: Vec<Mount> = serde_json::from_str(&text)
+        .map_err(|e| Error::Message(format!("parse mounts file `{}`: {e}", path.display())))?;
     if mounts.is_empty() {
         return Err(Error::Message(
             "mounts file must contain a non-empty JSON array".into(),

@@ -72,10 +72,9 @@ pub fn setup_environment(
         }
     }
 
-    let home_missing = !env.iter().any(|e| {
-        e.strip_prefix("HOME=")
-            .is_some_and(|v| !v.is_empty())
-    });
+    let home_missing = !env
+        .iter()
+        .any(|e| e.strip_prefix("HOME=").is_some_and(|v| !v.is_empty()));
     if home_missing {
         env.retain(|e| !e.starts_with("HOME="));
         let home = match crun_utils::home_for_uid(container_uid) {
@@ -192,7 +191,11 @@ pub fn exec_process_with_options(
     if let Some(ref rlimits) = process.rlimits {
         crate::rlimits::set_rlimits(rlimits).map_err(|e| ExecError::Message(e.to_string()))?;
     }
-    if let Some(score) = process.oom_score_adj {
+    // C `libcrun_set_oom` runs once, before entering the userns; a rewrite here
+    // fails with EACCES once the process is dumpable-reset in a rootless userns.
+    if !opts.security_already_applied
+        && let Some(score) = process.oom_score_adj
+    {
         crate::sysctl::set_oom_score_adj(score).map_err(|e| ExecError::Message(e.to_string()))?;
     }
     // C: umask only when `process.user` is set; default 0022 when umask omitted.
@@ -215,9 +218,10 @@ pub fn exec_process_with_options(
     // C `setup_executable_path`: early lookup; soft-fail non-ENOENT for post-setuid retry.
     let mut exec_path_early: Option<String> = None;
     if !opts.security_already_applied {
-        let path_env = process.env.as_ref().and_then(|env| {
-            env.iter().find_map(|kv| kv.strip_prefix("PATH="))
-        });
+        let path_env = process
+            .env
+            .as_ref()
+            .and_then(|env| env.iter().find_map(|kv| kv.strip_prefix("PATH=")));
         match crun_utils::find_executable(&args[0], cwd_opt, path_env) {
             Ok(p) => exec_path_early = Some(p),
             Err(e)
@@ -327,7 +331,9 @@ pub fn exec_process_with_options(
         }
     } else {
         // C `libcrun_fail_with_error`: log `exec \`path\`: strerror`.
-        Err(ExecError::Message(format!("exec `{exec_path}`: {strerror}")))
+        Err(ExecError::Message(format!(
+            "exec `{exec_path}`: {strerror}"
+        )))
     }
 }
 

@@ -106,6 +106,10 @@ pub fn enter_namespace_paths(specs: &[NamespaceSpec]) -> Result<(), NamespaceErr
 
     use libcrun_sys::rustix::thread::move_into_link_name_space;
 
+    // C opens every target first, then joins the user namespace before any
+    // other one (the other namespaces are owned by it, so a rootless process
+    // only has the privilege to enter them once it is inside the userns).
+    let mut opened: Vec<(&NamespaceSpec, &str, File)> = Vec::new();
     for ns in specs {
         let Some(ref path) = ns.path else {
             continue;
@@ -116,6 +120,10 @@ pub fn enter_namespace_paths(specs: &[NamespaceSpec]) -> Result<(), NamespaceErr
                 crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             ))
         })?;
+        opened.push((ns, path.as_str(), file));
+    }
+    opened.sort_by_key(|(ns, _, _)| ns.type_name != "user");
+    for (ns, path, file) in &opened {
         let kind = link_ns_type(&ns.type_name)?;
         // C join-by-path: `setns `<path>``.
         move_into_link_name_space(file.as_fd(), Some(kind)).map_err(|e| {

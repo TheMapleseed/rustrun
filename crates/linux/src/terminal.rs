@@ -146,8 +146,8 @@ pub fn flush_fd_to_err(_fd: impl AsFd) {}
 pub fn new_terminal() -> Result<(OwnedFd, String), TerminalError> {
     use libcrun_sys::rustix::pty::{OpenptFlags, openpt, ptsname, unlockpt};
 
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-        .map_err(|e| {
+    let master =
+        openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).map_err(|e| {
             TerminalError::Message(format!(
                 "open `/dev/ptmx`: {}",
                 crun_utils::errno_message(e.raw_os_error())
@@ -283,9 +283,7 @@ pub fn open_terminal(process: &Process) -> Result<Option<OwnedFd>, TerminalError
 }
 
 #[cfg(target_os = "linux")]
-fn open_terminal_with_slave(
-    process: &Process,
-) -> Result<Option<(OwnedFd, String)>, TerminalError> {
+fn open_terminal_with_slave(process: &Process) -> Result<Option<(OwnedFd, String)>, TerminalError> {
     use std::os::fd::{AsFd, AsRawFd};
 
     if process.terminal != Some(true) {

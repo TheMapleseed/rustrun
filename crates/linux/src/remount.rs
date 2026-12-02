@@ -7,8 +7,7 @@ use crate::mount_flags::ms;
 
 /// Flags cleared then re-applied on remount (C `REMOUNT_CLEAR_FLAGS`).
 #[cfg(target_os = "linux")]
-const REMOUNT_CLEAR_FLAGS: u64 =
-    ms::RDONLY | ms::NOSUID | ms::NODEV | ms::NOEXEC | 256; /* MS_NOSYMFOLLOW */
+const REMOUNT_CLEAR_FLAGS: u64 = ms::RDONLY | ms::NOSUID | ms::NODEV | ms::NOEXEC | 256; /* MS_NOSYMFOLLOW */
 
 /// One queued remount (C `struct remount_s`).
 #[derive(Debug)]
@@ -41,8 +40,8 @@ impl RemountQueue {
         remount_flags: u64,
         defer_readonly: bool,
     ) -> Result<(), MountError> {
-        let flags =
-            (remount_flags | ms::REMOUNT) & !(ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE);
+        let flags = (remount_flags | ms::REMOUNT)
+            & !(ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE);
         if flags & ms::RDONLY == 0 || !defer_readonly {
             return do_remount(None, target, flags);
         }
@@ -155,12 +154,8 @@ pub fn do_mount_setattr(
         attr.attr_clr |= MOUNT_ATTR_ATIME;
     }
 
-    mount_setattr(target_fd.as_fd(), recursive, &attr).map_err(|e| {
-        MountError::syscall(
-            format!("mount_setattr `/{target}`"),
-            e.raw_os_error(),
-        )
-    })
+    mount_setattr(target_fd.as_fd(), recursive, &attr)
+        .map_err(|e| MountError::syscall(format!("mount_setattr `/{target}`"), e.raw_os_error()))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -177,11 +172,7 @@ pub fn do_mount_setattr(
 }
 
 /// C `do_remount` — `mount_setattr` when an fd is available, else `mount(2)`.
-pub fn do_remount(
-    target_fd: Option<&OwnedFd>,
-    target: &str,
-    flags: u64,
-) -> Result<(), MountError> {
+pub fn do_remount(target_fd: Option<&OwnedFd>, target: &str, flags: u64) -> Result<(), MountError> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::{AsFd, AsRawFd};
@@ -220,7 +211,7 @@ fn remount_path(target: &str, flags: u64) -> Result<(), MountError> {
         return Err(MountError::Message(format!("remount `{target}` failed")));
     };
     let current = crate::mount_flags::mount_flags_from_statfs(sfs.f_flags as u64);
-    let mut remount_flags = current & (ms::NOSUID | ms::NODEV | ms::NOEXEC | 256 /* NOSYMFOLLOW */);
+    let mut remount_flags = current & (ms::NOSUID | ms::NODEV | ms::NOEXEC | 256/* NOSYMFOLLOW */);
     let atime = ms::NOATIME | ms::NODIRATIME | ms::RELATIME | ms::STRICTATIME;
     if flags & atime == 0 {
         remount_flags |= current & atime;

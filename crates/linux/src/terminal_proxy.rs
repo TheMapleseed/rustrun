@@ -370,14 +370,13 @@ pub fn wait_with_terminal_proxy_full(
             } else if Some(id) == to_in || Some(id) == to_out {
                 if let Some(ref mut to) = to_terminal {
                     // C `crun_error_wrap (err, "copy to terminal fd")`.
-                    to.process(Some(&epoll_fd)).map_err(|e| {
-                        ProxyError::Message(format!("copy to terminal fd: {e}"))
-                    })?;
+                    to.process(Some(&epoll_fd))
+                        .map_err(|e| ProxyError::Message(format!("copy to terminal fd: {e}")))?;
                 }
             } else if id == from_in || id == from_out {
-                from_terminal.process(Some(&epoll_fd)).map_err(|e| {
-                    ProxyError::Message(format!("copy from terminal fd: {e}"))
-                })?;
+                from_terminal
+                    .process(Some(&epoll_fd))
+                    .map_err(|e| ProxyError::Message(format!("copy from terminal fd: {e}")))?;
             }
         }
     }

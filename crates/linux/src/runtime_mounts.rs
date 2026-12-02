@@ -99,12 +99,7 @@ pub fn make_runtime_mounts(
                         m.destination.as_deref().unwrap_or("/")
                     )));
                 }
-                crate::idmap::prepare_idmapped_fs_mount_fd(
-                    fstype,
-                    setattr_rec,
-                    &maps,
-                    Some(pid),
-                )
+                crate::idmap::prepare_idmapped_fs_mount_fd(fstype, setattr_rec, &maps, Some(pid))
             }
             .map_err(|e| RuntimeMountError::Message(e.to_string()))?;
             prepared.push(Some(fd));
@@ -174,7 +169,12 @@ pub fn make_runtime_mounts(
             | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
         libcrun_sys::rustix::fs::Mode::empty(),
     )
-    .map_err(|e| RuntimeMountError::Message(format!("open `{root_path}`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    .map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "open `{root_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     // Join owner userns before mntns so CAP_SYS_ADMIN is in the owning userns.
     run_in_owner_and_mntns(&owner_fd, &mntns_fd, true, || {
@@ -226,7 +226,12 @@ pub fn destroy_runtime_mounts(
             | libcrun_sys::rustix::fs::OFlags::CLOEXEC,
         libcrun_sys::rustix::fs::Mode::empty(),
     )
-    .map_err(|e| RuntimeMountError::Message(format!("open `{root_path}`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    .map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "open `{root_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     run_in_owner_and_mntns(&owner_fd, &mntns_fd, false, || {
         chroot_to_rootfd(&root_fd)?;
         for m in mounts {
@@ -253,7 +258,12 @@ pub fn restrict_mounts_in_container(pid: i32, mounts: &[Mount]) -> Result<(), Ru
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| RuntimeMountError::Message(format!("open `{ns_path}`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    .map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "open `{ns_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     // Open container root before setns(mnt) — `/proc/<pid>/root` is a host
     // path (C `libcrun_restrict_mounts_in_container`).
@@ -263,11 +273,19 @@ pub fn restrict_mounts_in_container(pid: i32, mounts: &[Mount]) -> Result<(), Ru
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| RuntimeMountError::Message(format!("open `{root_path}`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    .map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "open `{root_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     // Re-open owner of mntns so we join userns before mntns (same as add).
     let owner_fd = libcrun_sys::ns_get_userns(mntns.as_fd()).map_err(|e| {
-        RuntimeMountError::Message(format!("get the owner of the mount namespace: {}", crun_utils::errno_message(e.raw_os_error())))
+        RuntimeMountError::Message(format!(
+            "get the owner of the mount namespace: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
     })?;
 
     run_in_owner_and_mntns(&owner_fd, &mntns, false, || {
@@ -368,21 +386,27 @@ fn open_container_mntns(
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| RuntimeMountError::Message(format!("open `{ns_path}`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    .map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "open `{ns_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     // C: re-check running after opening the namespace (PID reuse window).
     match is_container_running(status) {
         Ok(true) => {}
         Ok(false) => {
-            return Err(RuntimeMountError::Message(
-                "container not running".into(),
-            ));
+            return Err(RuntimeMountError::Message("container not running".into()));
         }
         Err(e) => return Err(RuntimeMountError::Message(e.to_string())),
     }
 
     let owner = ns_get_userns(mntns.as_fd()).map_err(|e| {
-        RuntimeMountError::Message(format!("get the owner of the mount namespace: {}", crun_utils::errno_message(e.raw_os_error())))
+        RuntimeMountError::Message(format!(
+            "get the owner of the mount namespace: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
     })?;
 
     check_container_userns(userns, owner.as_fd())?;
@@ -405,28 +429,53 @@ fn check_container_userns(
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| RuntimeMountError::Message(format!("open `{path}`: {}", crun_utils::errno_message(e.raw_os_error()))))?
+        .map_err(|e| {
+            RuntimeMountError::Message(format!(
+                "open `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?
     } else {
         open(
             "/proc/self/ns/user",
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| RuntimeMountError::Message(format!("open `/proc/self/ns/user`: {}", crun_utils::errno_message(e.raw_os_error()))))?
+        .map_err(|e| {
+            RuntimeMountError::Message(format!(
+                "open `/proc/self/ns/user`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?
     };
 
     let st_owner = if userns.new_userns {
         let parent = ns_get_parent(owner).map_err(|e| {
-            RuntimeMountError::Message(format!("get the parent of the user namespace: {}", crun_utils::errno_message(e.raw_os_error())))
+            RuntimeMountError::Message(format!(
+                "get the parent of the user namespace: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
         })?;
-        fstat(parent.as_fd())
-            .map_err(|e| RuntimeMountError::Message(format!("fstat user namespace: {}", crun_utils::errno_message(e.raw_os_error()))))?
+        fstat(parent.as_fd()).map_err(|e| {
+            RuntimeMountError::Message(format!(
+                "fstat user namespace: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?
     } else {
-        fstat(owner)
-            .map_err(|e| RuntimeMountError::Message(format!("fstat user namespace: {}", crun_utils::errno_message(e.raw_os_error()))))?
+        fstat(owner).map_err(|e| {
+            RuntimeMountError::Message(format!(
+                "fstat user namespace: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?
     };
-    let st_expected = fstat(expected.as_fd())
-        .map_err(|e| RuntimeMountError::Message(format!("fstat user namespace: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    let st_expected = fstat(expected.as_fd()).map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "fstat user namespace: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     if st_owner.st_dev != st_expected.st_dev || st_owner.st_ino != st_expected.st_ino {
         return Err(RuntimeMountError::Message(
             "the container process is not using the user namespace of the container".into(),
@@ -463,14 +512,16 @@ fn open_nonbind_mounts(
 
     // C `open_mounts_in_container_namespaces`: pin pidfd then re-check running.
     // Keep the pidfd for the child `setns(pidfd, flags)` join path.
-    let pidfd = libcrun_sys::pidfd_open(pid, 0)
-        .map_err(|e| RuntimeMountError::Message(format!("pidfd_open: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    let pidfd = libcrun_sys::pidfd_open(pid, 0).map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "pidfd_open: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
     match is_container_running(status) {
         Ok(true) => {}
         Ok(false) => {
-            return Err(RuntimeMountError::Message(
-                "container not running".into(),
-            ));
+            return Err(RuntimeMountError::Message("container not running".into()));
         }
         Err(e) => return Err(RuntimeMountError::Message(e.to_string())),
     }
@@ -490,7 +541,12 @@ fn open_nonbind_mounts(
         ))
     })?;
 
-    match fork().map_err(|e| RuntimeMountError::Message(format!("fork: {}", crun_utils::errno_message(e.raw_os_error()))))? {
+    match fork().map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "fork: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })? {
         ForkResult::Parent(child) => {
             drop(child_sock);
             drop(pidfd);
@@ -510,7 +566,10 @@ fn open_nonbind_mounts(
                     Ok(None) => continue,
                     Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
                     Err(e) => {
-                        return Err(RuntimeMountError::Message(format!("waitpid: {}", crun_utils::errno_message(e.raw_os_error()))));
+                        return Err(RuntimeMountError::Message(format!(
+                            "waitpid: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        )));
                     }
                 }
             }
@@ -521,11 +580,17 @@ fn open_nonbind_mounts(
             let result = (|| -> Result<(), RuntimeMountError> {
                 // C `send_mounts_from_container_namespaces`.
                 libcrun_sys::set_dumpable(false).map_err(|e| {
-                    RuntimeMountError::Message(format!("prctl (PR_SET_DUMPABLE): {}", crun_utils::errno_message(e.raw_os_error())))
+                    RuntimeMountError::Message(format!(
+                        "prctl (PR_SET_DUMPABLE): {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
                 })?;
                 if join_flags != 0 {
                     libcrun_sys::setns_flags(&pidfd, join_flags).map_err(|e| {
-                        RuntimeMountError::Message(format!("setns to target pid: {}", crun_utils::errno_message(e.raw_os_error())))
+                        RuntimeMountError::Message(format!(
+                            "setns to target pid: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        ))
                     })?;
                 }
 
@@ -539,12 +604,18 @@ fn open_nonbind_mounts(
                     Err(e) if e == libcrun_sys::rustix::io::Errno::INVAL => {}
                     Err(e) => {
                         return Err(RuntimeMountError::Message(format!(
-                            "setns to the user namespace of the container: {}", crun_utils::errno_message(e.raw_os_error())
+                            "setns to the user namespace of the container: {}",
+                            crun_utils::errno_message(e.raw_os_error())
                         )));
                     }
                 }
 
-                match fork().map_err(|e| RuntimeMountError::Message(format!("fork: {}", crun_utils::errno_message(e.raw_os_error()))))? {
+                match fork().map_err(|e| {
+                    RuntimeMountError::Message(format!(
+                        "fork: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })? {
                     ForkResult::Parent(grand) => {
                         // C: WUNTRACED so a stopped grandchild is not hung forever.
                         loop {
@@ -566,7 +637,8 @@ fn open_nonbind_mounts(
                                 Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
                                 Err(e) => {
                                     return Err(RuntimeMountError::Message(format!(
-                                        "waitpid: {}", crun_utils::errno_message(e.raw_os_error())
+                                        "waitpid: {}",
+                                        crun_utils::errno_message(e.raw_os_error())
                                     )));
                                 }
                             }
@@ -576,18 +648,21 @@ fn open_nonbind_mounts(
                     ForkResult::Child => {
                         let inner = (|| -> Result<(), RuntimeMountError> {
                             // C: `set_id_init` then dumpable again (setresuid resets it).
-                            crate::userns::set_id_init(spec.linux, spec.process).map_err(|e| {
-                                RuntimeMountError::Message(e.to_string())
-                            })?;
+                            crate::userns::set_id_init(spec.linux, spec.process)
+                                .map_err(|e| RuntimeMountError::Message(e.to_string()))?;
                             libcrun_sys::set_dumpable(false).map_err(|e| {
                                 RuntimeMountError::Message(format!(
-                                    "prctl (PR_SET_DUMPABLE): {}", crun_utils::errno_message(e.raw_os_error())
+                                    "prctl (PR_SET_DUMPABLE): {}",
+                                    crun_utils::errno_message(e.raw_os_error())
                                 ))
                             })?;
                             for &i in &need {
                                 let fd = open_mount_of_type(&mounts[i], spec)?;
                                 send_fd(child_sock.as_fd(), fd.as_raw_fd(), &[]).map_err(|e| {
-                                    RuntimeMountError::Message(format!("send mount fd: {}", crun_utils::errno_message(e.raw_os_error())))
+                                    RuntimeMountError::Message(format!(
+                                        "send mount fd: {}",
+                                        crun_utils::errno_message(e.raw_os_error())
+                                    ))
                                 })?;
                                 drop(fd);
                             }
@@ -638,13 +713,23 @@ fn namespaces_to_join_mask(pid: i32) -> Result<u64, RuntimeMountError> {
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| RuntimeMountError::Message(format!("open `{self_p}`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+        .map_err(|e| {
+            RuntimeMountError::Message(format!(
+                "open `{self_p}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         let target_fd = open(
             target_p.as_str(),
             OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| RuntimeMountError::Message(format!("open `{target_p}`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+        .map_err(|e| {
+            RuntimeMountError::Message(format!(
+                "open `{target_p}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         // C `get_namespaces_to_join` → `fstat `ns/<name>``.
         let a = fstat(self_fd.as_fd()).map_err(|e| {
             RuntimeMountError::Message(format!(
@@ -700,10 +785,7 @@ fn open_mount_of_type(
         && is_selinux_enabled()
         && get_mount_label_how(&fstype) == MountLabelHow::Mount
     {
-        (
-            Some(spec.context_type.unwrap_or("context")),
-            mount_label,
-        )
+        (Some(spec.context_type.unwrap_or("context")), mount_label)
     } else {
         (None, None)
     };
@@ -767,15 +849,24 @@ fn enter_owner_userns_as_root(owner_fd: &std::os::fd::OwnedFd) -> Result<(), Run
         Ok(()) => {
             let z = Uid::from_raw(0);
             let g = Gid::from_raw(0);
-            set_thread_res_gid(g, g, g)
-                .map_err(|e| RuntimeMountError::Message(format!("setresgid to `0`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
-            set_thread_res_uid(z, z, z)
-                .map_err(|e| RuntimeMountError::Message(format!("setresuid to `0`: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+            set_thread_res_gid(g, g, g).map_err(|e| {
+                RuntimeMountError::Message(format!(
+                    "setresgid to `0`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+            set_thread_res_uid(z, z, z).map_err(|e| {
+                RuntimeMountError::Message(format!(
+                    "setresuid to `0`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
             Ok(())
         }
         Err(e) if e == libcrun_sys::rustix::io::Errno::INVAL => Ok(()),
         Err(e) => Err(RuntimeMountError::Message(format!(
-            "setns to the user namespace of the container: {}", crun_utils::errno_message(e.raw_os_error())
+            "setns to the user namespace of the container: {}",
+            crun_utils::errno_message(e.raw_os_error())
         ))),
     }
 }
@@ -797,7 +888,12 @@ where
     use libcrun_sys::rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
     use libcrun_sys::{ForkResult, fork};
 
-    match fork().map_err(|e| RuntimeMountError::Message(format!("fork: {}", crun_utils::errno_message(e.raw_os_error()))))? {
+    match fork().map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "fork: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })? {
         ForkResult::Parent(child) => loop {
             match waitpid(Some(child), WaitOptions::empty()) {
                 Ok(Some((_pid, status))) => {
@@ -819,7 +915,10 @@ where
                 Ok(None) => continue,
                 Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => continue,
                 Err(e) => {
-                    return Err(RuntimeMountError::Message(format!("waitpid: {}", crun_utils::errno_message(e.raw_os_error()))));
+                    return Err(RuntimeMountError::Message(format!(
+                        "waitpid: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    )));
                 }
             }
         },
@@ -836,14 +935,18 @@ where
                         Err(e) if e == libcrun_sys::rustix::io::Errno::INVAL => {}
                         Err(e) => {
                             return Err(RuntimeMountError::Message(format!(
-                                "setns to the user namespace of the container: {}", crun_utils::errno_message(e.raw_os_error())
+                                "setns to the user namespace of the container: {}",
+                                crun_utils::errno_message(e.raw_os_error())
                             )));
                         }
                     }
                 }
                 move_into_link_name_space(mntns_fd.as_fd(), Some(LinkNameSpaceType::Mount))
                     .map_err(|e| {
-                        RuntimeMountError::Message(format!("setns mount namespace: {}", crun_utils::errno_message(e.raw_os_error())))
+                        RuntimeMountError::Message(format!(
+                            "setns mount namespace: {}",
+                            crun_utils::errno_message(e.raw_os_error())
+                        ))
                     })?;
                 f()
             })();
@@ -873,14 +976,19 @@ fn open_destination_nofollow(
         Err(e) if e == libcrun_sys::rustix::io::Errno::NOENT => {}
         Err(e) => {
             return Err(RuntimeMountError::Message(format!(
-                "open `{destination}`: {}", crun_utils::errno_message(e.raw_os_error())
+                "open `{destination}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
             )));
         }
     }
 
     ensure_nofollow(destination, dir)?;
-    openat2(None, destination, flags, 0, resolve)
-        .map_err(|e| RuntimeMountError::Message(format!("open `{destination}`: {}", crun_utils::errno_message(e.raw_os_error()))))
+    openat2(None, destination, flags, 0, resolve).map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "open `{destination}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -941,7 +1049,12 @@ fn move_mount_to_dest_fd(
         "",
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
     )
-    .map_err(|e| RuntimeMountError::Message(format!("move mount to `{dest_path}`: {}", crun_utils::errno_message(e.raw_os_error()))))
+    .map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "move mount to `{dest_path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -976,7 +1089,10 @@ fn umount_nofollow(destination: &str) -> Result<(), RuntimeMountError> {
         RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
     )
     .map_err(|e| {
-        RuntimeMountError::Message(format!("open parent directory of `{destination}`: {}", crun_utils::errno_message(e.raw_os_error())))
+        RuntimeMountError::Message(format!(
+            "open parent directory of `{destination}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
     })?;
 
     let cwdfd = open(
@@ -984,16 +1100,27 @@ fn umount_nofollow(destination: &str) -> Result<(), RuntimeMountError> {
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| RuntimeMountError::Message(format!("open current directory: {}", crun_utils::errno_message(e.raw_os_error()))))?;
+    .map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "open current directory: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     fchdir(parentfd.as_fd()).map_err(|e| {
         RuntimeMountError::Message(format!(
-            "fchdir to parent directory of `{destination}`: {}", crun_utils::errno_message(e.raw_os_error())
+            "fchdir to parent directory of `{destination}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
         ))
     })?;
 
     let flags = UnmountFlags::DETACH | UnmountFlags::from_bits_retain(0x8);
     let umount_res = unmount(name, flags);
     let _ = fchdir(cwdfd.as_fd());
-    umount_res.map_err(|e| RuntimeMountError::Message(format!("umount `{destination}`: {}", crun_utils::errno_message(e.raw_os_error()))))
+    umount_res.map_err(|e| {
+        RuntimeMountError::Message(format!(
+            "umount `{destination}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
 }

@@ -15,10 +15,7 @@ pub fn detach_process() -> Result<(), PathError> {
         ))
     })?;
     match fork().map_err(|e| {
-        PathError::Message(format!(
-            "fork: {}",
-            crate::errno_message(e.raw_os_error())
-        ))
+        PathError::Message(format!("fork: {}", crate::errno_message(e.raw_os_error())))
     })? {
         ForkResult::Parent(_) => {
             // C `_safe_exit(EXIT_SUCCESS)` — no Drop/atexit after fork.
@@ -30,9 +27,7 @@ pub fn detach_process() -> Result<(), PathError> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn detach_process() -> Result<(), PathError> {
-    Err(PathError::Message(
-        "detach_process requires Linux".into(),
-    ))
+    Err(PathError::Message("detach_process requires Linux".into()))
 }
 
 #[cfg(test)]
