@@ -115,7 +115,7 @@ fn is_escaped_trailing_backslash(s: &str) -> bool {
             break;
         }
     }
-    n > 0 && n % 2 == 0
+    n > 0 && n.is_multiple_of(2)
 }
 
 fn strip_line_comment_for_cont(line: &str) -> &str {
@@ -239,7 +239,8 @@ fn parse_copy_like(line: usize, rest: &str, is_copy: bool) -> Result<Instruction
             tokens.push(tok);
         }
     }
-    if tokens.len() < 2 {
+    // At least one source must remain after taking the destination off the end.
+    let Some(dest) = tokens.pop().filter(|_| !tokens.is_empty()) else {
         return Err(ParseError::Line {
             line,
             message: format!(
@@ -247,8 +248,7 @@ fn parse_copy_like(line: usize, rest: &str, is_copy: bool) -> Result<Instruction
                 if is_copy { "COPY" } else { "ADD" }
             ),
         });
-    }
-    let dest = tokens.pop().expect("len>=2");
+    };
     if is_copy {
         Ok(Instruction::Copy {
             sources: tokens,
@@ -310,10 +310,10 @@ fn parse_env(rest: &str) -> Result<Vec<(String, String)>, ParseError> {
 
 fn parse_json_or_shell(rest: &str) -> Vec<String> {
     let rest = rest.trim();
-    if rest.starts_with('[') {
-        if let Ok(v) = serde_json::from_str::<Vec<String>>(rest) {
-            return v;
-        }
+    if rest.starts_with('[')
+        && let Ok(v) = serde_json::from_str::<Vec<String>>(rest)
+    {
+        return v;
     }
     // shell form → `/bin/sh -c …`
     vec!["/bin/sh".into(), "-c".into(), rest.to_string()]

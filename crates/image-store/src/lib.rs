@@ -33,18 +33,18 @@ const ENV_STORE_ROOT: &str = "RUSTRUN_STORE";
 /// Order: `$RUSTRUN_STORE`, else rootful `/var/lib/rustrun`, else
 /// `$XDG_DATA_HOME/rustrun` or `~/.local/share/rustrun`.
 pub fn default_store_root() -> PathBuf {
-    if let Ok(p) = env::var(ENV_STORE_ROOT) {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = env::var(ENV_STORE_ROOT)
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     if local_is_root() {
         return PathBuf::from("/var/lib/rustrun");
     }
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("rustrun");
-        }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("rustrun");
     }
     if let Ok(home) = env::var("HOME") {
         return PathBuf::from(home).join(".local/share/rustrun");
@@ -158,14 +158,14 @@ impl ImageStore {
         let (file, actual) = hasher.finalize();
         drop(file);
 
-        if let Some(exp) = expected {
-            if &actual != exp {
-                let _ = fs::remove_file(&tmp);
-                return Err(StoreError::DigestMismatch {
-                    expected: exp.as_str(),
-                    actual: actual.as_str(),
-                });
-            }
+        if let Some(exp) = expected
+            && &actual != exp
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(StoreError::DigestMismatch {
+                expected: exp.as_str(),
+                actual: actual.as_str(),
+            });
         }
 
         let dest = self.blob_path(&actual);

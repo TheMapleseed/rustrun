@@ -167,7 +167,7 @@ impl ContainerStore {
                 out.push(rec);
             }
         }
-        out.sort_by(|a, b| b.created_unix.cmp(&a.created_unix));
+        out.sort_by_key(|r| std::cmp::Reverse(r.created_unix));
         Ok(out)
     }
 
@@ -186,7 +186,9 @@ impl ContainerStore {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
         {
-            return Err(EngineError::Msg(format!("invalid container name `{new_name}`")));
+            return Err(EngineError::Msg(format!(
+                "invalid container name `{new_name}`"
+            )));
         }
         let mut rec = self.load(id_or_name)?;
         if self.name_exists(new_name, Some(&rec.id))? {

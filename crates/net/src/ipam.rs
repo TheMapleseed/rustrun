@@ -53,9 +53,9 @@ impl Ipam {
     pub fn allocate(&self, container_id: &str) -> Result<Ipv4Addr, NetError> {
         let mut file = self.load()?;
         if let Some(existing) = file.leases.get(container_id) {
-            return Ok(existing
+            return existing
                 .parse()
-                .map_err(|e| NetError::Msg(format!("corrupt lease for {container_id}: {e}")))?);
+                .map_err(|e| NetError::Msg(format!("corrupt lease for {container_id}: {e}")));
         }
         let used: std::collections::BTreeSet<Ipv4Addr> = file
             .leases
@@ -101,7 +101,7 @@ impl Ipam {
 
 /// Default engine bridge network: `10.89.0.0/16`, gateway `.1`.
 pub fn default_subnet() -> (Ipv4Net, Ipv4Addr) {
-    let net: Ipv4Net = "10.89.0.0/16".parse().expect("static subnet");
+    let net = Ipv4Net::new_assert(Ipv4Addr::new(10, 89, 0, 0), 16);
     let gw = Ipv4Addr::new(10, 89, 0, 1);
     (net, gw)
 }

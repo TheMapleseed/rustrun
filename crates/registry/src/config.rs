@@ -49,7 +49,9 @@ impl RegistriesConfig {
 
     pub fn is_insecure(&self, host: &str) -> bool {
         let host = host.split('/').next().unwrap_or(host);
-        self.insecure.iter().any(|h| h == host || host.starts_with(&format!("{h}:")))
+        self.insecure
+            .iter()
+            .any(|h| h == host || host.starts_with(&format!("{h}:")))
             || host.starts_with("localhost")
             || host.starts_with("127.0.0.1")
             || host.starts_with("[::1]")
@@ -58,7 +60,10 @@ impl RegistriesConfig {
     pub fn mirror_for(&self, registry_host: &str) -> Option<&str> {
         self.mirrors
             .iter()
-            .find(|(src, _)| src == registry_host || *src == "docker.io" && registry_host == "registry-1.docker.io")
+            .find(|(src, _)| {
+                src == registry_host
+                    || *src == "docker.io" && registry_host == "registry-1.docker.io"
+            })
             .map(|(_, m)| m.as_str())
     }
 }
@@ -85,10 +90,8 @@ pub fn parse_kdl(text: &str) -> RegistriesConfig {
                     cfg.insecure.push(h.clone());
                 }
             }
-            "mirror" => {
-                if parts.len() >= 3 {
-                    cfg.mirrors.push((parts[1].clone(), parts[2].clone()));
-                }
+            "mirror" if parts.len() >= 3 => {
+                cfg.mirrors.push((parts[1].clone(), parts[2].clone()));
             }
             _ => {}
         }

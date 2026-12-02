@@ -104,10 +104,7 @@ pub fn materialize_bundle(
 }
 
 /// Return ExposedPorts keys from a local image (`80/tcp`, …).
-pub fn image_exposed_ports(
-    store: &ImageStore,
-    image: &str,
-) -> Result<Vec<String>, EngineError> {
+pub fn image_exposed_ports(store: &ImageStore, image: &str) -> Result<Vec<String>, EngineError> {
     let manifest_digest = resolve_manifest(store, image)?;
     let manifest_bytes = store.read_blob(&manifest_digest)?;
     let manifest: ImageManifest = serde_json::from_slice(&manifest_bytes)?;
@@ -122,10 +119,10 @@ pub fn image_exposed_ports(
 }
 
 fn resolve_manifest(store: &ImageStore, image: &str) -> Result<ContentDigest, EngineError> {
-    if let Ok(d) = ContentDigest::parse(image) {
-        if store.has_blob(&d) {
-            return Ok(d);
-        }
+    if let Ok(d) = ContentDigest::parse(image)
+        && store.has_blob(&d)
+    {
+        return Ok(d);
     }
     // Try canonical and raw tag forms.
     let candidates = [image.to_string(), normalize_short_name(image)];
@@ -135,10 +132,10 @@ fn resolve_manifest(store: &ImageStore, image: &str) -> Result<ContentDigest, En
         }
     }
     // Reference parse → canonical
-    if let Ok(r) = rustrun_registry::Reference::parse(image) {
-        if let Ok(d) = store.resolve_tag(&r.canonical_name()) {
-            return Ok(d);
-        }
+    if let Ok(r) = rustrun_registry::Reference::parse(image)
+        && let Ok(d) = store.resolve_tag(&r.canonical_name())
+    {
+        return Ok(d);
     }
     Err(EngineError::ImageNotFound(image.to_string()))
 }

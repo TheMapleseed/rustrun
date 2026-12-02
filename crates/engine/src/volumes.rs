@@ -185,8 +185,8 @@ impl VolumeMount {
                 read_only = true;
             }
         }
-        let destination = target
-            .ok_or_else(|| EngineError::Msg(format!("--mount missing target: `{spec}`")))?;
+        let destination =
+            target.ok_or_else(|| EngineError::Msg(format!("--mount missing target: `{spec}`")))?;
         let kind = kind.unwrap_or(MountKind::Volume);
         match kind {
             MountKind::Tmpfs => Ok(Self {
@@ -199,8 +199,9 @@ impl VolumeMount {
                 tmpfs_mode,
             }),
             MountKind::Bind => {
-                let src = source
-                    .ok_or_else(|| EngineError::Msg(format!("--mount bind missing source: `{spec}`")))?;
+                let src = source.ok_or_else(|| {
+                    EngineError::Msg(format!("--mount bind missing source: `{spec}`"))
+                })?;
                 let path = PathBuf::from(&src);
                 if !path.exists() {
                     fs::create_dir_all(&path)?;

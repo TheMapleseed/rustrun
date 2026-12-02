@@ -178,12 +178,12 @@ impl RegistryClient {
         reference: &Reference,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(Vec<u8>, ContentDigest, String), RegistryError> {
-        if let Some(d) = &reference.digest {
-            if store.has_blob(d) {
-                let bytes = store.read_blob(d)?;
-                let mt = sniff_media_type(&bytes);
-                return Ok((bytes, d.clone(), mt));
-            }
+        if let Some(d) = &reference.digest
+            && store.has_blob(d)
+        {
+            let bytes = store.read_blob(d)?;
+            let mt = sniff_media_type(&bytes);
+            return Ok((bytes, d.clone(), mt));
         }
 
         let url = format!(

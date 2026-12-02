@@ -50,7 +50,8 @@ pub fn pull_image(
     image: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<rustrun_registry::PullResult, EngineError> {
-    let client = RegistryClient::from_config(AuthConfig::default(), RegistriesConfig::load_default());
+    let client =
+        RegistryClient::from_config(AuthConfig::default(), RegistriesConfig::load_default());
     Ok(client.pull(store, image, progress)?)
 }
 
@@ -286,10 +287,10 @@ fn apply_process_overrides(
     if let Some(wd) = &opts.workdir {
         process["cwd"] = serde_json::json!(wd);
     }
-    if let Some(user) = &opts.user {
-        if let Ok(uid) = user.parse::<u32>() {
-            process["user"] = serde_json::json!({ "uid": uid, "gid": uid });
-        }
+    if let Some(user) = &opts.user
+        && let Ok(uid) = user.parse::<u32>()
+    {
+        process["user"] = serde_json::json!({ "uid": uid, "gid": uid });
     }
     if !opts.env.is_empty() {
         let mut env = process
@@ -366,10 +367,10 @@ pub fn run_image(
         Err(_) => 1,
     };
 
-    if let Ok(cstore) = ContainerStore::open(store.root()) {
-        if let Ok(mut rec) = cstore.load(&prepared.id) {
-            let _ = finalize_exit(store.root(), &mut rec, code);
-        }
+    if let Ok(cstore) = ContainerStore::open(store.root())
+        && let Ok(mut rec) = cstore.load(&prepared.id)
+    {
+        let _ = finalize_exit(store.root(), &mut rec, code);
     }
     let _ = std::process::Command::new("ip")
         .args(["netns", "delete", &netns_name(&prepared.net_teardown_id)])
@@ -413,12 +414,12 @@ pub fn run_shim(
     let mut logf = fs::OpenOptions::new().append(true).open(log_path)?;
     let _ = writeln!(logf, "shim start id={id}");
 
-    if let Ok(cstore) = ContainerStore::open(store_root) {
-        if let Ok(mut rec) = cstore.load(id) {
-            rec.status = ContainerStatus::Running;
-            rec.pid = Some(std::process::id() as i32);
-            let _ = cstore.save(&rec);
-        }
+    if let Ok(cstore) = ContainerStore::open(store_root)
+        && let Ok(mut rec) = cstore.load(id)
+    {
+        rec.status = ContainerStatus::Running;
+        rec.pid = Some(std::process::id() as i32);
+        let _ = cstore.save(&rec);
     }
 
     let code = ctx
@@ -426,11 +427,11 @@ pub fn run_shim(
         .map_err(|e| EngineError::Runtime(e.to_string()))?;
 
     let _ = writeln!(logf, "shim exit={code}");
-    if let Ok(cstore) = ContainerStore::open(store_root) {
-        if let Ok(mut rec) = cstore.load(id) {
-            rec.rm = rm;
-            let _ = finalize_exit(std::path::Path::new(store_root), &mut rec, code);
-        }
+    if let Ok(cstore) = ContainerStore::open(store_root)
+        && let Ok(mut rec) = cstore.load(id)
+    {
+        rec.rm = rm;
+        let _ = finalize_exit(std::path::Path::new(store_root), &mut rec, code);
     }
     let _ = std::process::Command::new("ip")
         .args(["netns", "delete", &netns_name(id)])

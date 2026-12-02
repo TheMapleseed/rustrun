@@ -83,12 +83,11 @@ pub fn build_image(
     for inst in &df.instructions {
         // Stop after requested target stage.
         if let (Some(target), Instruction::From { as_name, .. }) = (&opts.target, inst) {
-            if started {
-                if let Some(name) = &current_stage {
-                    if name == target {
-                        break;
-                    }
-                }
+            if started
+                && let Some(name) = &current_stage
+                && name == target
+            {
+                break;
             }
             let _ = as_name;
         }
@@ -178,10 +177,11 @@ pub fn build_image(
                     cfg.labels.insert(k.clone(), v.clone());
                 }
             }
-            Instruction::Arg { name, default } => {
-                if let Some(d) = default {
-                    cfg.args.insert(name.clone(), d.clone());
-                }
+            Instruction::Arg {
+                name,
+                default: Some(d),
+            } => {
+                cfg.args.insert(name.clone(), d.clone());
             }
             Instruction::Skip { keyword, .. } => {
                 progress(&format!("skipping {keyword} (not implemented yet)"));
@@ -195,14 +195,15 @@ pub fn build_image(
         return Err(BuildError::MissingFrom);
     }
 
-    if let Some(target) = &opts.target {
-        if current_stage.as_deref() != Some(target.as_str()) && !stages.contains_key(target) {
-            // If we broke out of the loop at target, current_stage should match.
-            if current_stage.as_deref() != Some(target.as_str()) {
-                progress(&format!(
-                    "warning: target `{target}` may not match final stage"
-                ));
-            }
+    if let Some(target) = &opts.target
+        && current_stage.as_deref() != Some(target.as_str())
+        && !stages.contains_key(target)
+    {
+        // If we broke out of the loop at target, current_stage should match.
+        if current_stage.as_deref() != Some(target.as_str()) {
+            progress(&format!(
+                "warning: target `{target}` may not match final stage"
+            ));
         }
     }
 
@@ -261,10 +262,10 @@ fn ensure_image(
     image: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), BuildError> {
-    if let Ok(r) = rustrun_registry::Reference::parse(image) {
-        if store.resolve_tag(&r.canonical_name()).is_ok() {
-            return Ok(());
-        }
+    if let Ok(r) = rustrun_registry::Reference::parse(image)
+        && store.resolve_tag(&r.canonical_name()).is_ok()
+    {
+        return Ok(());
     }
     if store.resolve_tag(image).is_ok() {
         return Ok(());
@@ -291,7 +292,10 @@ fn layer_cache_key(kind: &str, body: &str, cfg: &ImageBuildConfig) -> String {
 }
 
 fn cache_blob_path(store: &ImageStore, key: &str) -> PathBuf {
-    store.root().join("build-cache").join(format!("{key}.tar.gz"))
+    store
+        .root()
+        .join("build-cache")
+        .join(format!("{key}.tar.gz"))
 }
 
 fn try_restore_layer_cache(
@@ -403,17 +407,18 @@ fn run_via_oci(
     }
 
     let shell_cmd = format!("cd {} && {cmd}", cfg.workdir.display());
-    let mut config: serde_json::Value = serde_json::from_str(&crun_rs::default_spec_json(true, true))
-        .map_err(|e| BuildError::Msg(e.to_string()))?;
+    let mut config: serde_json::Value =
+        serde_json::from_str(&crun_rs::default_spec_json(true, true))
+            .map_err(|e| BuildError::Msg(e.to_string()))?;
     if let Some(process) = config.get_mut("process") {
         process["terminal"] = json!(false);
         process["args"] = json!(["/bin/sh", "-c", shell_cmd]);
         process["cwd"] = json!("/");
         process["env"] = json!(cfg.env_strings());
-        if let Some(user) = &cfg.user {
-            if let Ok(uid) = user.parse::<u32>() {
-                process["user"] = json!({ "uid": uid, "gid": uid });
-            }
+        if let Some(user) = &cfg.user
+            && let Ok(uid) = user.parse::<u32>()
+        {
+            process["user"] = json!({ "uid": uid, "gid": uid });
         }
     }
     if let Some(root) = config.get_mut("root") {
@@ -421,15 +426,15 @@ fn run_via_oci(
         root["readonly"] = json!(false);
     }
     // Prefer host network + loose namespaces for build RUNs.
-    if let Some(linux) = config.get_mut("linux") {
-        if let Some(ns) = linux.get_mut("namespaces").and_then(|n| n.as_array_mut()) {
-            ns.retain(|n| {
-                !matches!(
-                    n.get("type").and_then(|t| t.as_str()),
-                    Some("network" | "user")
-                )
-            });
-        }
+    if let Some(linux) = config.get_mut("linux")
+        && let Some(ns) = linux.get_mut("namespaces").and_then(|n| n.as_array_mut())
+    {
+        ns.retain(|n| {
+            !matches!(
+                n.get("type").and_then(|t| t.as_str()),
+                Some("network" | "user")
+            )
+        });
     }
     fs::write(
         bundle.join("config.json"),
@@ -695,11 +700,7 @@ fn append_tree<W: Write>(
     arc_prefix: &Path,
 ) -> Result<(), BuildError> {
     let mut entries: Vec<_> = fs::read_dir(src)?.collect();
-    entries.sort_by_key(|e| {
-        e.as_ref()
-            .map(|d| d.file_name())
-            .unwrap_or_default()
-    });
+    entries.sort_by_key(|e| e.as_ref().map(|d| d.file_name()).unwrap_or_default());
     for ent in entries {
         let ent = ent?;
         let path = ent.path();

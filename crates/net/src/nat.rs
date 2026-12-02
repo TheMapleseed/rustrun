@@ -272,7 +272,7 @@ pub fn unpublish_ports(container_id: &str) {
                 continue;
             }
             if let Some(rest) = line.split("handle").nth(1) {
-                let h = rest.trim().split_whitespace().next().unwrap_or("");
+                let h = rest.split_whitespace().next().unwrap_or("");
                 if !h.is_empty() {
                     run_ignore(
                         "nft",

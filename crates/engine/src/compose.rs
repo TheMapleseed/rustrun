@@ -48,16 +48,16 @@ pub fn parse_kdl(text: &str) -> Result<ComposeFile, EngineError> {
                 .ok_or_else(|| EngineError::Msg(format!("bad service line: {t}")))?;
             // Expect `{` on same line or next.
             let mut body = String::new();
-            if rest.contains('{') {
-                if let Some(idx) = t.find('{') {
-                    body.push_str(&t[idx + 1..]);
-                    body.push('\n');
-                }
+            if rest.contains('{')
+                && let Some(idx) = t.find('{')
+            {
+                body.push_str(&t[idx + 1..]);
+                body.push('\n');
             }
             let mut depth = 1isize;
             if !rest.contains('{') {
                 // consume until {
-                while let Some(l) = lines.next() {
+                for l in lines.by_ref() {
                     let s = strip_comment(l);
                     if s.contains('{') {
                         depth = 1;
@@ -300,7 +300,8 @@ pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
                             body.pop();
                         }
                         body.push(format!("  port \"{item}\""));
-                    } else if last.contains("# volumes:") || last.trim_start().starts_with("volume ")
+                    } else if last.contains("# volumes:")
+                        || last.trim_start().starts_with("volume ")
                     {
                         if last.contains("# volumes:") {
                             body.pop();
@@ -313,7 +314,8 @@ pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
                             body.pop();
                         }
                         body.push(format!("  depends_on \"{item}\""));
-                    } else if last.contains("# environment:") || last.trim_start().starts_with("env ")
+                    } else if last.contains("# environment:")
+                        || last.trim_start().starts_with("env ")
                     {
                         if last.contains("# environment:") {
                             body.pop();
@@ -321,15 +323,11 @@ pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
                         body.push(format!("  env \"{item}\""));
                     }
                 }
-            } else if let Some((k, v)) = t.split_once(':') {
-                if body.last().is_some_and(|l| l.contains("# environment:")) {
-                    body.pop();
-                    body.push(format!(
-                        "  env \"{}={}\"",
-                        k.trim(),
-                        unquote_yaml(v.trim())
-                    ));
-                }
+            } else if let Some((k, v)) = t.split_once(':')
+                && body.last().is_some_and(|l| l.contains("# environment:"))
+            {
+                body.pop();
+                body.push(format!("  env \"{}={}\"", k.trim(), unquote_yaml(v.trim())));
             }
         }
     }

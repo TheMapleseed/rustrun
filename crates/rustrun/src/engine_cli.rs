@@ -6,7 +6,8 @@ use std::process::ExitCode;
 use crun_rs::{ExecOptions, RuntimeContext, oci_spec::Process};
 use rustrun_engine::{
     EngineRunOptions, ImageStore, RestartPolicy, VolumeStore, default_store_root,
-    find_compose_file, load_compose, print_ps, pull_image, read_logs, rename_container, yaml_to_kdl,
+    find_compose_file, load_compose, print_ps, pull_image, read_logs, rename_container,
+    yaml_to_kdl,
 };
 #[cfg(target_os = "linux")]
 use rustrun_engine::{
@@ -65,8 +66,15 @@ fn is_engine_name(args: &[String]) -> bool {
     while i < args.len() {
         match args[i].as_str() {
             "-s" | "--signal" => i += 2,
-            s if s.starts_with("--signal=") || s == "-a" || s == "--all" || s == "-t" || s == "--tty"
-                || s == "-i" || s == "--interactive" || s == "-it" || s == "-ti" =>
+            s if s.starts_with("--signal=")
+                || s == "-a"
+                || s == "--all"
+                || s == "-t"
+                || s == "--tty"
+                || s == "-i"
+                || s == "--interactive"
+                || s == "-it"
+                || s == "-ti" =>
             {
                 i += 1;
             }
@@ -128,7 +136,7 @@ fn cmd_images(_args: &[String]) -> ExitCode {
     };
     match store.list_tags() {
         Ok(tags) => {
-            println!("{:<60} {}", "REPOSITORY:TAG", "DIGEST");
+            println!("{:<60} DIGEST", "REPOSITORY:TAG");
             for t in tags {
                 println!("{:<60} {}", t.name, t.digest);
             }
@@ -1119,10 +1127,10 @@ pub fn is_engine_run(args: &[String]) -> bool {
     if first.contains('/') || first.contains('@') || first.contains(':') {
         return true;
     }
-    if let Ok(store) = open_store() {
-        if let Ok(r) = rustrun_engine::Reference::parse(first) {
-            return store.resolve_tag(&r.canonical_name()).is_ok();
-        }
+    if let Ok(store) = open_store()
+        && let Ok(r) = rustrun_engine::Reference::parse(first)
+    {
+        return store.resolve_tag(&r.canonical_name()).is_ok();
     }
     false
 }

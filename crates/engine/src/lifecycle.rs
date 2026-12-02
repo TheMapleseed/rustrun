@@ -252,8 +252,8 @@ pub fn print_ps(store_root: &Path, all: bool) -> Result<(), EngineError> {
     let cstore = ContainerStore::open(store_root)?;
     let list = cstore.list()?;
     println!(
-        "{:<14} {:<20} {:<24} {:<10} {}",
-        "CONTAINER ID", "IMAGE", "COMMAND", "STATUS", "NAMES"
+        "{:<14} {:<20} {:<24} {:<10} NAMES",
+        "CONTAINER ID", "IMAGE", "COMMAND", "STATUS"
     );
     for rec in list {
         if !all && !matches!(rec.status, ContainerStatus::Running) {
@@ -308,9 +308,7 @@ pub fn finalize_exit(
     rec.pid = None;
     cstore.save(rec)?;
 
-    if rec
-        .restart_policy
-        .should_restart(code, rec.stopped_by_user)
+    if rec.restart_policy.should_restart(code, rec.stopped_by_user)
         && !rec.rm
         && rec.restart_count < 100
     {
@@ -382,18 +380,18 @@ fn schedule_restart(store_root: &Path, rec: &mut ContainerRecord) -> Result<(), 
         args.push("-u".into());
         args.push(u.clone());
     }
-    if let Some(ep) = &rec.entrypoint {
-        if let Some(first) = ep.first() {
-            args.push("--entrypoint".into());
-            args.push(first.clone());
-        }
+    if let Some(ep) = &rec.entrypoint
+        && let Some(first) = ep.first()
+    {
+        args.push("--entrypoint".into());
+        args.push(first.clone());
     }
     if rec.publish_all {
         args.push("-P".into());
     }
     // Remove old record first so --name can reuse.
     let _ = cstore.remove(&rec.id);
-    let _ = ctx_delete_best_effort(&rec.id);
+    ctx_delete_best_effort(&rec.id);
     args.push(rec.image.clone());
     args.extend(rec.command.iter().cloned());
 
