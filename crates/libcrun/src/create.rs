@@ -2042,10 +2042,19 @@ fn create_linux(
                 if need_userns {
                     unshare_namespaces(clone_flags::NEWUSER)
                         .map_err(|e| Error::Message(e.to_string()))?;
-                    fs::write(&sync_userns, b"ok")?;
+                    // Through the pre-opened state dirfd: after unshare(NEWUSER) the
+                    // caps in the new userns do not cover files owned by unmapped
+                    // ids, so a path walk through e.g. a 0750 home directory fails.
+                    write_state("userns-wait", b"ok")?;
                     // Wait for parent to write id maps.
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    while !sync_maps.exists() {
+                    while libcrun_sys::rustix::fs::statat(
+                        &state_dir_fd,
+                        "userns-done",
+                        libcrun_sys::rustix::fs::AtFlags::empty(),
+                    )
+                    .is_err()
+                    {
                         if std::time::Instant::now() > deadline {
                             return Err(Error::Message(
                                 "timed out waiting for uid/gid maps".into(),
