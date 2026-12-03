@@ -1413,7 +1413,8 @@ fn cmd_exec(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
         });
     }
     match ctx.exec(&id, &opts) {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) if code < 0 => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code.min(255) as u8),
         Err(e) => {
             // C COMMAND_EXEC: `libcrun_error` + `exit(EXIT_EXEC_FAILURE)`.
             // JSON `--log` lets podman remap chdir/find_executable to 126/127.
@@ -1821,7 +1822,8 @@ fn cmd_restore(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
         ctx.no_new_keyring = true;
     }
     match ctx.restore(&parsed.id, parsed.opts) {
-        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Ok(code) if code < 0 => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code.min(255) as u8),
         Err(e) => {
             eprintln!("crun restore: {e}");
             ExitCode::from(1)
