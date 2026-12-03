@@ -260,6 +260,19 @@ copied into the guest. Building it inside the guest under TCG is much slower.
     does not hand `/etc/criu/runc.conf` to CRIU), so that one only measures rustrun.
     Under TCG, `pkill -f <pattern>` over `ssh` also matches the remote shell whose
     command line contains the pattern; anchor it (`pkill -f "^sh /tmp/loop"`).
+32. **CRIU configs leak from one runtime's legs into the next.** The checkpoint tests
+    write `/etc/criu/annotation.conf`, `crun.conf` and `runc.conf` and remove them only
+    when the test passes. CRIU reads them for every later dump and restore: the file
+    named by the `org.criu.config` annotation, else `crun.conf`, else `runc.conf`. The
+    1.30.1 oracle fails `checkpoint-restore-with-annotation-config` and leaves all
+    three behind. The next `checkpoint-restore-with-runc-config` (the oracle's or
+    rustrun's) then dumps with `crun.conf` (`log-file=test-crun.log`) and fails with
+    "log file not found: …/runc-dump.log". This was the intermittent runc-config
+    failure in the full root legs. It is reproduced every time by running the oracle's
+    test before rustrun's, and C's precedence is the same. `guest-run.sh` now deletes
+    those three files before and after every leg (`clean_criu_configs`). The same
+    change removed a stray copy of the v1 `name=systemd` block that sat above the
+    script's `#!/bin/sh` line and ran, half-defined, at the start of every run.
 
 ## Harness changes (runner scripts and build files)
 
@@ -273,6 +286,7 @@ copied into the guest. Building it inside the guest under TCG is much slower.
 | `tests/init` ELF machine check | Prevents a foreign-arch init from being used |
 | `CRUN_TEST_TIMEOUT` (default 1200 s) per test file, via `timeout -k 60` | A hung test is recorded as `not ok` and its children are killed, instead of stalling the run |
 | CRIU enabled by default (`seccomp,systemd,criu`) | Lets the CRIU tests run instead of skipping |
+| `guest-run.sh` deletes `/etc/criu/{annotation,crun,runc}.conf` around every leg | A failed checkpoint test's leftover config changed the next runtime's CRIU runs (item 32) |
 | `configure.ac` `AC_CONFIG_SRCDIR` set to `crates/rustrun` | Makes `./configure` work again |
 
 ## Results recorded (binary-level suite, `--all`)
