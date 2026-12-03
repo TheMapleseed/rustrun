@@ -3705,9 +3705,11 @@ dependencies = [
 name = "rustrun-image-build"
 version = "0.0.0"
 dependencies = [
+ "crun-utils",
  "flate2",
  "hex",
  "libcrun",
+ "libcrun-sys",
  "rustrun-engine",
  "rustrun-image-store",
  "rustrun-registry",

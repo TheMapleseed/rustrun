@@ -12,6 +12,8 @@ description = "Containerfile/Dockerfile build for rustrun"
 workspace = true
 
 [dependencies]
+crun-utils = { path = "../utils" }
+libcrun-sys = { path = "../libcrun-sys" }
 rustrun-engine = { path = "../engine" }
 rustrun-image-store = { path = "../image-store" }
 rustrun-registry = { path = "../registry" }

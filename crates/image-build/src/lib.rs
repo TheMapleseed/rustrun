@@ -8,12 +8,14 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod parse;
+mod rootdir;
 
 pub use parse::{Dockerfile, Instruction, ParseError};
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +30,8 @@ use rustrun_engine::{ImageStore, materialize_bundle, pull_image};
 use rustrun_image_store::{ContentDigest, Descriptor};
 use rustrun_registry::MEDIA_OCI_MANIFEST;
 
+use rootdir::{Node, RootDir};
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -41,6 +45,8 @@ pub enum BuildError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
+    Path(#[from] crun_utils::PathError),
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("build requires a FROM instruction")]
     MissingFrom,
@@ -50,6 +56,12 @@ pub enum BuildError {
     RunFailed { status: i32, detail: String },
     #[error("{0}")]
     Msg(String),
+}
+
+impl From<libcrun_sys::rustix::io::Errno> for BuildError {
+    fn from(errno: libcrun_sys::rustix::io::Errno) -> Self {
+        Self::Io(errno.into())
+    }
 }
 
 /// Options for `rustrun build`.
@@ -236,20 +248,18 @@ impl<'a> Build<'a> {
                     })?,
                     None => &self.opts.context,
                 };
-                let copied = sources_digest(source_root, sources)?;
-                copy_into_rootfs(source_root, &self.rootfs, sources, dest, &cfg.workdir)?;
+                let source = RootDir::open(source_root)?;
+                let copied = sources_digest(&source, sources)?;
+                let rootfs = RootDir::open(&self.rootfs)?;
+                copy_into_rootfs(&source, &rootfs, sources, dest, &cfg.workdir)?;
                 self.record_step(&[b"COPY", dest.as_bytes(), copied.as_bytes()]);
             }
             Instruction::Add { sources, dest } => {
                 progress(&format!("ADD {} → {dest}", sources.join(" ")));
-                let copied = sources_digest(&self.opts.context, sources)?;
-                copy_into_rootfs(
-                    &self.opts.context,
-                    &self.rootfs,
-                    sources,
-                    dest,
-                    &cfg.workdir,
-                )?;
+                let source = RootDir::open(&self.opts.context)?;
+                let copied = sources_digest(&source, sources)?;
+                let rootfs = RootDir::open(&self.rootfs)?;
+                copy_into_rootfs(&source, &rootfs, sources, dest, &cfg.workdir)?;
                 self.record_step(&[b"ADD", dest.as_bytes(), copied.as_bytes()]);
             }
             Instruction::Env(pairs) => {
@@ -259,7 +269,7 @@ impl<'a> Build<'a> {
             }
             Instruction::Workdir(path) => {
                 cfg.workdir = cfg.workdir.join(path);
-                fs::create_dir_all(rootfs_join(&self.rootfs, &cfg.workdir)?)?;
+                RootDir::open(&self.rootfs)?.create_dir(&image_path(&cfg.workdir)?)?;
                 self.record_step(&[b"WORKDIR"]);
             }
             Instruction::User(user) => cfg.user = Some(user.clone()),
@@ -388,54 +398,56 @@ fn hash_field(hasher: &mut Sha256, field: &[u8]) {
     hasher.update(field);
 }
 
-/// Digest of what `copy_into_rootfs` would copy for `sources`: each
-/// source's name and its tree (names, modes, file contents, link targets).
-fn sources_digest(source_root: &Path, sources: &[String]) -> Result<String, BuildError> {
+/// Digest of what `copy_into_rootfs` copies for `sources`: each source's
+/// name and its tree (names, file modes and contents, link targets).
+fn sources_digest(source: &RootDir, sources: &[String]) -> Result<String, BuildError> {
     let mut hasher = Sha256::new();
-    for source in sources {
-        let path = safe_join(source_root, Path::new(source))?;
-        hash_field(&mut hasher, source.as_bytes());
-        // A source that is a link is copied as what it points at.
-        hash_tree(&mut hasher, &path, &fs::metadata(&path)?)?;
+    for name in sources {
+        hash_field(&mut hasher, name.as_bytes());
+        hash_node(&mut hasher, source.node(&image_path(Path::new(name))?)?)?;
     }
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Add `path` to `hasher`. Links below the top are hashed as links, the
-/// way `copy_dir_recursive` copies them.
-fn hash_tree(hasher: &mut Sha256, path: &Path, meta: &fs::Metadata) -> Result<(), BuildError> {
-    use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
-
-    hash_field(hasher, &meta.permissions().mode().to_le_bytes());
-    if meta.is_symlink() {
-        hash_field(hasher, b"link");
-        hash_field(hasher, fs::read_link(path)?.as_os_str().as_encoded_bytes());
-    } else if meta.is_dir() {
-        let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        hash_field(hasher, b"dir");
-        hash_field(hasher, &(entries.len() as u64).to_le_bytes());
-        for entry in entries {
-            hash_field(hasher, entry.file_name().as_encoded_bytes());
-            hash_tree(hasher, &entry.path(), &fs::symlink_metadata(entry.path())?)?;
-        }
-    } else if meta.is_file() {
-        hash_field(hasher, b"file");
-        hash_field(hasher, &meta.len().to_le_bytes());
-        let mut file = fs::File::open(path)?;
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
+fn hash_node(hasher: &mut Sha256, node: Node) -> Result<(), BuildError> {
+    match node {
+        Node::Dir(dir) => {
+            let names = rootdir::entries(&dir)?;
+            hash_field(hasher, b"dir");
+            hash_field(hasher, &(names.len() as u64).to_le_bytes());
+            for name in names {
+                hash_field(hasher, name.as_encoded_bytes());
+                hash_node(hasher, rootdir::child(&dir, &name)?)?;
             }
-            hasher.update(&buffer[..read]);
         }
-    } else {
-        hash_field(hasher, b"special");
+        Node::File { mut file, mode } => {
+            let mut content = Sha256::new();
+            std::io::copy(&mut file, &mut HashWriter(&mut content))?;
+            hash_field(hasher, b"file");
+            hash_field(hasher, &mode.to_le_bytes());
+            hash_field(hasher, &content.finalize());
+        }
+        Node::Link(target) => {
+            hash_field(hasher, b"link");
+            hash_field(hasher, target.as_os_str().as_encoded_bytes());
+        }
+        Node::Special => hash_field(hasher, b"special"),
     }
     Ok(())
+}
+
+/// Feeds what is written to it into a hash.
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl Write for HashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn cache_blob_path(store: &ImageStore, key: &str) -> PathBuf {
@@ -639,64 +651,87 @@ fn move_dir(from: &Path, to: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
-/// `COPY` / `ADD`: copy `sources` (relative to `src_root`) to `dest` in the
-/// rootfs. With several sources, or a `dest` ending in `/`, `dest` is a
-/// directory that receives each source by name.
+/// `COPY` / `ADD`: copy `sources` from `source` to `dest` in the rootfs.
+/// With several sources, or a `dest` ending in `/`, `dest` is a directory
+/// that receives each source by name.
 fn copy_into_rootfs(
-    src_root: &Path,
-    rootfs: &Path,
+    source: &RootDir,
+    rootfs: &RootDir,
     sources: &[String],
     dest: &str,
     workdir: &Path,
 ) -> Result<(), BuildError> {
-    let dest_abs = rootfs_join(rootfs, &workdir.join(dest))?;
+    let dest_path = image_path(&workdir.join(dest))?;
     let into_directory = sources.len() > 1 || dest.ends_with('/');
     if into_directory {
-        fs::create_dir_all(&dest_abs)?;
-    } else if let Some(parent) = dest_abs.parent() {
-        fs::create_dir_all(parent)?;
+        rootfs.create_dir(&dest_path)?;
     }
 
-    for src in sources {
-        let from = safe_join(src_root, Path::new(src))?;
-        let file_name = from
-            .file_name()
-            .ok_or_else(|| BuildError::UnsafePath(src.clone()))?;
+    for name in sources {
+        let source_path = image_path(Path::new(name))?;
         let to = if into_directory {
-            dest_abs.join(file_name)
+            // `.` names the source tree itself.
+            let file_name = match source_path.rsplit_once('/') {
+                Some((_, last)) if !last.is_empty() => last,
+                _ => source.name()?,
+            };
+            image_path(&Path::new(&dest_path).join(file_name))?
         } else {
-            dest_abs.clone()
+            dest_path.clone()
         };
-        if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else {
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)?;
+        if let Some((parent, _)) = to.rsplit_once('/') {
+            rootfs.create_dir(if parent.is_empty() { "/" } else { parent })?;
+        }
+        copy_node(source.node(&source_path)?, rootfs, &to)?;
+    }
+    Ok(())
+}
+
+/// Copy `node` to `to` in `rootfs`: directories recursively, files with
+/// their mode, links as links.
+fn copy_node(node: Node, rootfs: &RootDir, to: &str) -> Result<(), BuildError> {
+    match node {
+        Node::Dir(dir) => {
+            rootfs.create_dir(to)?;
+            for name in rootdir::entries(&dir)? {
+                let child_to = image_path(&Path::new(to).join(&name))?;
+                copy_node(rootdir::child(&dir, &name)?, rootfs, &child_to)?;
             }
-            fs::copy(&from, &to)?;
+        }
+        Node::File { mut file, mode } => {
+            let mut copy = rootfs.create_file(to)?;
+            std::io::copy(&mut file, &mut copy)?;
+            // After the write, which may clear set-id bits.
+            copy.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        Node::Link(target) => rootfs.create_link(to, &target)?,
+        Node::Special => {
+            return Err(BuildError::Msg(format!(
+                "cannot copy `{to}`: fifos, sockets and devices are not copied"
+            )));
         }
     }
     Ok(())
 }
 
-/// `path` (absolute inside the image, or relative to its root) as a host
-/// path under `rootfs`.
-fn rootfs_join(rootfs: &Path, path: &Path) -> Result<PathBuf, BuildError> {
-    safe_join(rootfs, path)
-}
-
-/// `root` joined with `rel`, refusing any `..` so the result stays under
-/// `root` lexically. Symlinks inside `root` are not resolved here.
-fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf, BuildError> {
-    let mut out = root.to_path_buf();
-    for component in rel.components() {
+/// `path` as an absolute path inside an image (or the build context), with
+/// `.` dropped and `..` refused. Relative paths are taken from the root.
+fn image_path(path: &Path) -> Result<String, BuildError> {
+    let mut out = String::new();
+    for component in path.components() {
         match component {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                out.push('/');
+                out.push_str(rootdir::utf8(part)?);
+            }
             Component::CurDir | Component::RootDir => {}
             Component::ParentDir | Component::Prefix(_) => {
-                return Err(BuildError::UnsafePath(rel.display().to_string()));
+                return Err(BuildError::UnsafePath(path.display().to_string()));
             }
         }
+    }
+    if out.is_empty() {
+        out.push('/');
     }
     Ok(out)
 }
@@ -979,6 +1014,102 @@ mod tests {
     }
 
     #[test]
+    fn copy_and_workdir_resolve_links_inside_the_tree() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "secret").unwrap();
+        let rootfs_path = dir.path().join("rootfs");
+        fs::create_dir_all(rootfs_path.join("usr")).unwrap();
+        symlink(&outside, rootfs_path.join("app")).unwrap();
+        symlink(&outside, rootfs_path.join("usr/lib")).unwrap();
+        let context_path = dir.path().join("context");
+        fs::create_dir_all(context_path.join("tree/sub")).unwrap();
+        fs::create_dir_all(context_path.join("libs/lib")).unwrap();
+        fs::write(context_path.join("file"), "x").unwrap();
+        fs::write(context_path.join("tree/sub/f"), "y").unwrap();
+        fs::write(context_path.join("libs/lib/evil"), "z").unwrap();
+        let stage_path = dir.path().join("stage");
+        fs::create_dir(&stage_path).unwrap();
+        symlink(&secret, stage_path.join("leak")).unwrap();
+
+        let context = RootDir::open(&context_path).unwrap();
+        let rootfs = RootDir::open(&rootfs_path).unwrap();
+        let stage = RootDir::open(&stage_path).unwrap();
+        let workdir = Path::new("/");
+        let copy = |source: &RootDir, name: &str, dest: &str| {
+            copy_into_rootfs(source, &rootfs, &[name.to_string()], dest, workdir)
+        };
+        let nothing_outside = || fs::read_dir(&outside).unwrap().next().is_none();
+
+        // The links' targets do not exist inside the rootfs yet.
+        let _ = copy(&context, "file", "/app/file");
+        let _ = copy(&context, "tree", "/app/");
+        let _ = copy(&context, "libs", "/usr");
+        let _ = rootfs.create_dir(&image_path(Path::new("/app/work")).unwrap());
+        assert!(nothing_outside());
+        assert!(copy(&stage, "leak", "/x").is_err());
+        assert!(!rootfs_path.join("x").exists());
+
+        let inside = rootfs_path.join(outside.strip_prefix("/").unwrap());
+        fs::create_dir_all(&inside).unwrap();
+        copy(&context, "file", "/app/file").unwrap();
+        copy(&context, "tree", "/app/").unwrap();
+        copy(&context, "libs", "/usr").unwrap();
+        rootfs
+            .create_dir(&image_path(Path::new("/app/work")).unwrap())
+            .unwrap();
+        assert!(nothing_outside());
+        assert_eq!(fs::read_to_string(inside.join("file")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(inside.join("tree/sub/f")).unwrap(), "y");
+        assert_eq!(fs::read_to_string(inside.join("evil")).unwrap(), "z");
+        assert!(inside.join("work").is_dir());
+    }
+
+    #[test]
+    fn copy_keeps_modes_and_links_and_refuses_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context_path = dir.path().join("context");
+        fs::create_dir_all(context_path.join("app")).unwrap();
+        fs::write(context_path.join("app/run"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(
+            context_path.join("app/run"),
+            fs::Permissions::from_mode(0o751),
+        )
+        .unwrap();
+        symlink("/etc/hosts", context_path.join("app/hosts")).unwrap();
+        let rootfs_path = dir.path().join("rootfs");
+        fs::create_dir(&rootfs_path).unwrap();
+        let context = RootDir::open(&context_path).unwrap();
+        let rootfs = RootDir::open(&rootfs_path).unwrap();
+
+        copy_into_rootfs(&context, &rootfs, &["app".into()], "/opt/", Path::new("/")).unwrap();
+        let run = fs::metadata(rootfs_path.join("opt/app/run")).unwrap();
+        assert_eq!(run.permissions().mode() & 0o7777, 0o751);
+        assert_eq!(
+            fs::read_link(rootfs_path.join("opt/app/hosts")).unwrap(),
+            Path::new("/etc/hosts")
+        );
+
+        libcrun_sys::rustix::fs::mknodat(
+            libcrun_sys::rustix::fs::CWD,
+            context_path.join("pipe"),
+            libcrun_sys::rustix::fs::FileType::Fifo,
+            libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(
+            copy_into_rootfs(&context, &rootfs, &["pipe".into()], "/pipe", Path::new("/")).is_err()
+        );
+    }
+
+    #[test]
     fn sources_digest_follows_content_mode_and_links() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -988,7 +1119,8 @@ mod tests {
         fs::write(context.join("app/main"), "one").unwrap();
         std::os::unix::fs::symlink("main", context.join("app/link")).unwrap();
         let sources = ["app".to_string()];
-        let digest = || sources_digest(context, &sources).unwrap();
+        let root = RootDir::open(context).unwrap();
+        let digest = || sources_digest(&root, &sources).unwrap();
 
         let first = digest();
         assert_eq!(digest(), first);
@@ -1001,6 +1133,6 @@ mod tests {
         fs::remove_file(context.join("app/link")).unwrap();
         std::os::unix::fs::symlink("other", context.join("app/link")).unwrap();
         assert_ne!(digest(), changed_mode);
-        assert!(sources_digest(context, &["../x".to_string()]).is_err());
+        assert!(sources_digest(&root, &["../x".to_string()]).is_err());
     }
 }
