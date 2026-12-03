@@ -63,6 +63,8 @@ struct RootfsMeta {
 #[derive(Debug)]
 pub struct Bundle {
     pub path: PathBuf,
+    /// Manifest of the image the rootfs was unpacked from.
+    pub manifest_digest: ContentDigest,
 }
 
 /// Build a runtime bundle from a local image tag or digest name.
@@ -100,6 +102,7 @@ pub fn materialize_bundle(
 
     Ok(Bundle {
         path: bundle_dir.to_path_buf(),
+        manifest_digest,
     })
 }
 

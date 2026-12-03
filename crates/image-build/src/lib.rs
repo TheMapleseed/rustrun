@@ -114,6 +114,10 @@ struct Build<'a> {
     current_stage: Option<String>,
     /// Whether a `FROM` has been seen; instructions before it are ignored.
     started: bool,
+    /// Digest of what the rootfs holds: the base image's manifest folded
+    /// with every step since that changed the rootfs. A cached `RUN` result
+    /// is only reused in the state it was made in.
+    rootfs_state: String,
 }
 
 impl<'a> Build<'a> {
@@ -129,6 +133,7 @@ impl<'a> Build<'a> {
             stages: BTreeMap::new(),
             current_stage: None,
             started: false,
+            rootfs_state: String::new(),
         })
     }
 
@@ -188,11 +193,12 @@ impl<'a> Build<'a> {
         let bundle = self.work.join("from-bundle");
         // Only ever left over from an earlier stage of this build.
         let _ = fs::remove_dir_all(&bundle);
-        materialize_bundle(self.store, image, &bundle, None)?;
+        let base = materialize_bundle(self.store, image, &bundle, None)?;
         remove_dir_if_present(&self.rootfs)?;
         fs::rename(bundle.join("rootfs"), &self.rootfs)?;
         // Only the bundle's config is left; the work dir removal gets it.
         let _ = fs::remove_dir_all(&bundle);
+        self.rootfs_state = digest_fields(&[b"FROM", base.manifest_digest.as_str().as_bytes()]);
         self.cfg = ImageBuildConfig::default();
         self.current_stage = name;
         self.started = true;
@@ -230,10 +236,13 @@ impl<'a> Build<'a> {
                     })?,
                     None => &self.opts.context,
                 };
+                let copied = sources_digest(source_root, sources)?;
                 copy_into_rootfs(source_root, &self.rootfs, sources, dest, &cfg.workdir)?;
+                self.record_step(&[b"COPY", dest.as_bytes(), copied.as_bytes()]);
             }
             Instruction::Add { sources, dest } => {
                 progress(&format!("ADD {} → {dest}", sources.join(" ")));
+                let copied = sources_digest(&self.opts.context, sources)?;
                 copy_into_rootfs(
                     &self.opts.context,
                     &self.rootfs,
@@ -241,6 +250,7 @@ impl<'a> Build<'a> {
                     dest,
                     &cfg.workdir,
                 )?;
+                self.record_step(&[b"ADD", dest.as_bytes(), copied.as_bytes()]);
             }
             Instruction::Env(pairs) => {
                 for (key, value) in pairs {
@@ -250,6 +260,7 @@ impl<'a> Build<'a> {
             Instruction::Workdir(path) => {
                 cfg.workdir = cfg.workdir.join(path);
                 fs::create_dir_all(rootfs_join(&self.rootfs, &cfg.workdir)?)?;
+                self.record_step(&[b"WORKDIR"]);
             }
             Instruction::User(user) => cfg.user = Some(user.clone()),
             Instruction::Expose(ports) => cfg.expose.extend(ports.iter().cloned()),
@@ -264,15 +275,33 @@ impl<'a> Build<'a> {
     /// `RUN`, or restore its result from the layer cache.
     fn run_command(&mut self, cmd: &str, progress: &mut dyn FnMut(&str)) -> Result<(), BuildError> {
         progress(&format!("RUN {cmd}"));
-        let cache_key = layer_cache_key("RUN", cmd, &self.cfg);
-        if try_restore_layer_cache(self.store, &cache_key, &self.rootfs, progress)? {
+        self.record_step(&[b"RUN", cmd.as_bytes()]);
+        if try_restore_layer_cache(self.store, &self.rootfs_state, &self.rootfs, progress)? {
             return Ok(());
         }
         run_in_rootfs(&self.work, &self.rootfs, &self.cfg, cmd, progress)?;
         // The cache only saves time; a build whose cache write fails is
         // still correct.
-        let _ = save_layer_cache(self.store, &cache_key, &self.rootfs);
+        let _ = save_layer_cache(self.store, &self.rootfs_state, &self.rootfs);
         Ok(())
+    }
+
+    /// Fold a step that changed the rootfs into `rootfs_state`, together
+    /// with the settings it ran with.
+    fn record_step(&mut self, step: &[&[u8]]) {
+        let cfg = &self.cfg;
+        let env_count = (cfg.env.len() as u64).to_le_bytes();
+        let mut fields: Vec<&[u8]> = vec![
+            self.rootfs_state.as_bytes(),
+            cfg.workdir.as_os_str().as_encoded_bytes(),
+            cfg.user.as_deref().unwrap_or("").as_bytes(),
+            &env_count,
+        ];
+        for (key, value) in &cfg.env {
+            fields.extend([key.as_bytes(), value.as_bytes()]);
+        }
+        fields.extend(step);
+        self.rootfs_state = digest_fields(&fields);
     }
 
     /// Best effort: the directory lives under the temp dir and holds nothing
@@ -344,22 +373,69 @@ fn ensure_image(
     Ok(())
 }
 
-/// Cache key of an instruction: its kind and text plus the workdir and
-/// environment it runs with.
-fn layer_cache_key(kind: &str, body: &str, cfg: &ImageBuildConfig) -> String {
-    let mut h = Sha256::new();
-    h.update(kind.as_bytes());
-    h.update(b"\0");
-    h.update(body.as_bytes());
-    h.update(b"\0");
-    h.update(cfg.workdir.to_string_lossy().as_bytes());
-    for (k, v) in &cfg.env {
-        h.update(k.as_bytes());
-        h.update(b"=");
-        h.update(v.as_bytes());
-        h.update(b"\0");
+/// Hex SHA-256 of `fields`. Each field is length-prefixed, so different
+/// field lists never feed the hash the same bytes.
+fn digest_fields(fields: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for field in fields {
+        hash_field(&mut hasher, field);
     }
-    hex::encode(h.finalize())
+    hex::encode(hasher.finalize())
+}
+
+fn hash_field(hasher: &mut Sha256, field: &[u8]) {
+    hasher.update((field.len() as u64).to_le_bytes());
+    hasher.update(field);
+}
+
+/// Digest of what `copy_into_rootfs` would copy for `sources`: each
+/// source's name and its tree (names, modes, file contents, link targets).
+fn sources_digest(source_root: &Path, sources: &[String]) -> Result<String, BuildError> {
+    let mut hasher = Sha256::new();
+    for source in sources {
+        let path = safe_join(source_root, Path::new(source))?;
+        hash_field(&mut hasher, source.as_bytes());
+        // A source that is a link is copied as what it points at.
+        hash_tree(&mut hasher, &path, &fs::metadata(&path)?)?;
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Add `path` to `hasher`. Links below the top are hashed as links, the
+/// way `copy_dir_recursive` copies them.
+fn hash_tree(hasher: &mut Sha256, path: &Path, meta: &fs::Metadata) -> Result<(), BuildError> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    hash_field(hasher, &meta.permissions().mode().to_le_bytes());
+    if meta.is_symlink() {
+        hash_field(hasher, b"link");
+        hash_field(hasher, fs::read_link(path)?.as_os_str().as_encoded_bytes());
+    } else if meta.is_dir() {
+        let mut entries = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        hash_field(hasher, b"dir");
+        hash_field(hasher, &(entries.len() as u64).to_le_bytes());
+        for entry in entries {
+            hash_field(hasher, entry.file_name().as_encoded_bytes());
+            hash_tree(hasher, &entry.path(), &fs::symlink_metadata(entry.path())?)?;
+        }
+    } else if meta.is_file() {
+        hash_field(hasher, b"file");
+        hash_field(hasher, &meta.len().to_le_bytes());
+        let mut file = fs::File::open(path)?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+    } else {
+        hash_field(hasher, b"special");
+    }
+    Ok(())
 }
 
 fn cache_blob_path(store: &ImageStore, key: &str) -> PathBuf {
@@ -845,5 +921,86 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read_link(&leak).unwrap(), host_file);
+    }
+
+    fn build_on<'a>(store: &'a ImageStore, opts: &'a BuildOptions, base: &str) -> Build<'a> {
+        let work = opts.context.join(format!("work-{base}"));
+        let rootfs = work.join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        fs::write(rootfs.join(format!("from-{base}")), "").unwrap();
+        Build {
+            store,
+            opts,
+            rootfs,
+            work,
+            cfg: ImageBuildConfig::default(),
+            stages: BTreeMap::new(),
+            current_stage: None,
+            started: true,
+            rootfs_state: digest_fields(&[b"FROM", base.as_bytes()]),
+        }
+    }
+
+    #[test]
+    fn cached_run_is_reused_only_in_the_same_rootfs_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path().join("store")).unwrap();
+        let opts = BuildOptions {
+            tag: None,
+            dockerfile: dir.path().join("Dockerfile"),
+            context: dir.path().to_path_buf(),
+            target: None,
+        };
+        let mut alpine = build_on(&store, &opts, "alpine");
+        alpine.record_step(&[b"RUN", b"true"]);
+        save_layer_cache(&store, &alpine.rootfs_state, &alpine.rootfs).unwrap();
+
+        let mut debian = build_on(&store, &opts, "debian");
+        debian.record_step(&[b"RUN", b"true"]);
+        assert!(
+            !try_restore_layer_cache(&store, &debian.rootfs_state, &debian.rootfs, &mut |_| {})
+                .unwrap()
+        );
+        assert!(debian.rootfs.join("from-debian").exists());
+
+        let mut again = build_on(&store, &opts, "alpine");
+        again.record_step(&[b"RUN", b"true"]);
+        assert_eq!(again.rootfs_state, alpine.rootfs_state);
+
+        let mut copied_first = build_on(&store, &opts, "alpine");
+        copied_first.record_step(&[b"COPY", b"/app", b"digest"]);
+        copied_first.record_step(&[b"RUN", b"true"]);
+        assert_ne!(copied_first.rootfs_state, alpine.rootfs_state);
+
+        let mut other_env = build_on(&store, &opts, "alpine");
+        other_env.cfg.set_env("A", "1");
+        other_env.record_step(&[b"RUN", b"true"]);
+        assert_ne!(other_env.rootfs_state, alpine.rootfs_state);
+    }
+
+    #[test]
+    fn sources_digest_follows_content_mode_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let context = dir.path();
+        fs::create_dir(context.join("app")).unwrap();
+        fs::write(context.join("app/main"), "one").unwrap();
+        std::os::unix::fs::symlink("main", context.join("app/link")).unwrap();
+        let sources = ["app".to_string()];
+        let digest = || sources_digest(context, &sources).unwrap();
+
+        let first = digest();
+        assert_eq!(digest(), first);
+        fs::write(context.join("app/main"), "two").unwrap();
+        let changed_content = digest();
+        assert_ne!(changed_content, first);
+        fs::set_permissions(context.join("app/main"), fs::Permissions::from_mode(0o700)).unwrap();
+        let changed_mode = digest();
+        assert_ne!(changed_mode, changed_content);
+        fs::remove_file(context.join("app/link")).unwrap();
+        std::os::unix::fs::symlink("other", context.join("app/link")).unwrap();
+        assert_ne!(digest(), changed_mode);
+        assert!(sources_digest(context, &["../x".to_string()]).is_err());
     }
 }
