@@ -200,127 +200,6 @@ pub fn format_id_mappings(maps: &[IdMapping]) -> Result<String, IdmapError> {
     Ok(out)
 }
 
-/// Stage `source` onto a private tmpfs when the backing FS rejects IDMAP
-/// (common on Docker overlay). The open_tree clone is independent afterward.
-///
-/// Stay on one filesystem (do not descend into other mounts) and skip
-/// inaccessible entries — staging `/tmp` otherwise walks leftover rootfs
-/// trees and sysfs/proc mounts under the same path.
-#[cfg(target_os = "linux")]
-fn copy_tree_std(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    root_dev: u64,
-) -> Result<(), IdmapError> {
-    use std::os::unix::fs::{MetadataExt, symlink};
-
-    let entries = match std::fs::read_dir(src) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-        Err(e) => {
-            return Err(IdmapError::Message(format!(
-                "readdir `{}`: {}",
-                src.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            )));
-        }
-    };
-    for ent in entries {
-        let ent = ent.map_err(|e| {
-            IdmapError::Message(format!(
-                "readdir `{}`: {}",
-                src.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
-        let from = ent.path();
-        let meta = match std::fs::symlink_metadata(&from) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        // Do not cross mount points (including the staging tmpfs itself).
-        if meta.is_dir() && !meta.file_type().is_symlink() && meta.dev() != root_dev {
-            continue;
-        }
-        let to = dst.join(ent.file_name());
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            if std::fs::create_dir_all(&to).is_err() {
-                continue;
-            }
-            copy_tree_std(&from, &to, root_dev)?;
-        } else if meta.is_file() {
-            let _ = std::fs::copy(&from, &to);
-        } else if meta.file_type().is_symlink()
-            && let Ok(target) = std::fs::read_link(&from)
-        {
-            let _ = symlink(&target, &to);
-        }
-    }
-    Ok(())
-}
-
-fn stage_idmap_source_on_tmpfs(source: &str) -> Result<std::path::PathBuf, IdmapError> {
-    use std::os::unix::fs::MetadataExt;
-
-    use crate::mount::mount_fs;
-    use crate::mount_flags::ParsedMountOptions;
-    use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
-
-    // Use a world-writable temp dir: idmap staging often runs after joining
-    // a user namespace where mapped root cannot mkdir under `/run`.
-    // Mount the staging tmpfs first so a no-cross-mount copy of `/tmp`
-    // skips the stage itself (different `st_dev`).
-    let stage = std::env::temp_dir().join(format!(
-        "crun-idmap-stage-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&stage).map_err(|e| {
-        IdmapError::Message(format!(
-            "mkdir `{}`: {}",
-            stage.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
-    })?;
-    let tmp_opts = ParsedMountOptions {
-        data: vec!["mode=0755".into()],
-        ..Default::default()
-    };
-    if let Err(e) = mount_fs("tmpfs", &stage.to_string_lossy(), "tmpfs", &tmp_opts) {
-        let _ = std::fs::remove_dir_all(&stage);
-        return Err(IdmapError::Message(format!("mount idmap stage tmpfs: {e}")));
-    }
-    let staged = stage.join("tree");
-    std::fs::create_dir_all(&staged).map_err(|e| {
-        IdmapError::Message(format!(
-            "mkdir `{}`: {}",
-            staged.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
-    })?;
-    let src_path = std::path::Path::new(source);
-    let root_dev = match std::fs::symlink_metadata(src_path) {
-        Ok(m) => m.dev(),
-        Err(e) => {
-            let _ = unmount(&stage, UnmountFlags::DETACH);
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(IdmapError::Message(format!(
-                "cannot stat `{source}`: {}",
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            )));
-        }
-    };
-    if let Err(e) = copy_tree_std(src_path, &staged, root_dev) {
-        let _ = unmount(&stage, UnmountFlags::DETACH);
-        let _ = std::fs::remove_dir_all(&stage);
-        return Err(e);
-    }
-    Ok(staged)
-}
-
 /// Open a bind-mount tree and apply `MOUNT_ATTR_IDMAP` with `userns_fd`.
 #[cfg(target_os = "linux")]
 pub fn idmap_bind_mount_fd(
@@ -332,70 +211,43 @@ pub fn idmap_bind_mount_fd(
 ) -> Result<std::os::fd::OwnedFd, IdmapError> {
     use std::os::fd::{AsFd, AsRawFd};
 
-    use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
     use libcrun_sys::{
         AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, MOUNT_ATTR_IDMAP, MountAttr,
         OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, mount_setattr, open_tree,
     };
 
-    let try_idmap = |src: &str| -> Result<std::os::fd::OwnedFd, IdmapError> {
-        let mut flags = OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_NO_AUTOMOUNT;
-        if open_recursive {
-            flags |= AT_RECURSIVE;
-        }
-        if nofollow {
-            flags |= AT_SYMLINK_NOFOLLOW;
-        }
-        let fd = open_tree(None, src, flags).map_err(|e| {
-            IdmapError::Message(format!(
-                "open_tree `{src}`: {}",
-                crun_utils::errno_message(e.raw_os_error())
-            ))
-        })?;
-        let attr = MountAttr {
-            attr_set: MOUNT_ATTR_IDMAP,
-            attr_clr: 0,
-            propagation: 0,
-            userns_fd: userns_fd.as_fd().as_raw_fd() as u64,
-        };
-        mount_setattr(fd.as_fd(), setattr_recursive, &attr).map_err(|e| {
-            let errno = e.raw_os_error();
-            let extra = if errno == libcrun_sys::rustix::io::Errno::INVAL.raw_os_error() {
-                " (maybe the file system used doesn't support idmap mounts on this kernel?)"
-            } else {
-                ""
-            };
-            IdmapError::Message(format!(
-                "mount_setattr `{src}`{extra}: {}",
-                crun_utils::errno_message(errno)
-            ))
-        })?;
-        Ok(fd)
-    };
-
-    match try_idmap(source) {
-        Ok(fd) => Ok(fd),
-        Err(e) => {
-            // Overlay (and similar) reject IDMAP; stage onto tmpfs and retry.
-            // Overlay (and similar) reject IDMAP with EINVAL.
-            let inval = libcrun_sys::rustix::io::Errno::INVAL.raw_os_error();
-            if !crun_utils::errno_message_matches(&e.to_string(), inval) {
-                return Err(e);
-            }
-            let staged = stage_idmap_source_on_tmpfs(source)?;
-            let result = try_idmap(&staged.to_string_lossy());
-            // Best-effort cleanup: the OPEN_TREE_CLONE keeps the superblock
-            // busy so DETACH of the staging mountpoint is safe once the
-            // clone fd exists.
-            if result.is_ok()
-                && let Some(parent) = staged.parent()
-            {
-                let _ = unmount(parent, UnmountFlags::DETACH);
-                let _ = std::fs::remove_dir_all(parent);
-            }
-            result
-        }
+    let mut flags = OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_NO_AUTOMOUNT;
+    if open_recursive {
+        flags |= AT_RECURSIVE;
     }
+    if nofollow {
+        flags |= AT_SYMLINK_NOFOLLOW;
+    }
+    let fd = open_tree(None, source, flags).map_err(|e| {
+        IdmapError::Message(format!(
+            "open `{source}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_IDMAP,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: userns_fd.as_fd().as_raw_fd() as u64,
+    };
+    mount_setattr(fd.as_fd(), setattr_recursive, &attr).map_err(|e| {
+        let errno = e.raw_os_error();
+        let extra = if errno == libcrun_sys::rustix::io::Errno::INVAL.raw_os_error() {
+            " (maybe the file system used doesn't support idmap mounts on this kernel?)"
+        } else {
+            ""
+        };
+        IdmapError::Message(format!(
+            "mount_setattr `{source}`{extra}: {}",
+            crun_utils::errno_message(errno)
+        ))
+    })?;
+    Ok(fd)
 }
 
 /// Attach an `open_tree` fd onto `target` via `move_mount`.

@@ -2196,24 +2196,34 @@ pub fn apply_mount_with_opts(
                 )));
             }
             let open_rec = recursive_bind || options.flags & ms::REC != 0;
-            crate::idmap::apply_idmapped_bind(
-                source,
-                &target_s,
-                open_rec,
-                setattr_rec,
-                src_nofollow,
-                &maps,
-            )
-            .map_err(|e| RootfsError::Message(e.to_string()))?;
-            if options.flags & !(ms::BIND | ms::REC) != 0 {
-                let remount = crate::mount_flags::ParsedMountOptions {
-                    flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
-                    ..options.clone()
-                };
-                let _ = mount_bind_with_remounts(&target_s, &target_s, &remount, opts.remounts);
+            #[cfg(target_os = "linux")]
+            {
+                let tree = crate::idmap::prepare_idmapped_mount_fd(
+                    source,
+                    open_rec,
+                    setattr_rec,
+                    src_nofollow,
+                    &maps,
+                    None,
+                )
+                .map_err(|e| RootfsError::Message(e.to_string()))?;
+                let target_fd = move_bind_onto_dest(&tree, &target, dest_nofollow)?;
+                after_bind_move(
+                    &target,
+                    &target_fd,
+                    &options,
+                    opts.remounts,
+                    replace_rootfs,
+                    rootfs,
+                    opts.proc_fd,
+                )?;
+                return Ok(());
             }
-            apply_recursive_mount_attrs(&target_s, None, &options)?;
-            return Ok(());
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (open_rec, setattr_rec, &maps);
+                return Err(RootfsError::Message("idmapped mounts require Linux".into()));
+            }
         }
 
         // Non-bind: open_mount_type + MOUNT_ATTR_IDMAP (fail closed, not classic mount).
