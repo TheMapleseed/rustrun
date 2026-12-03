@@ -174,6 +174,18 @@ impl RuntimeContext {
         let config_file = resolve_criu_config_file(&container);
 
         let detach = opts.detach || self.detach;
+        if !detach {
+            // CRIU creates the restored init as a sibling of `criu` itself
+            // (`rst_sibling`), so a `criu` reached through a wrapper that does
+            // not exec it would leave the init with the wrapper, and then with
+            // PID 1, instead of with us to be waited for.
+            libcrun_sys::set_child_subreaper().map_err(|e| {
+                Error::Message(format!(
+                    "prctl set child subreaper: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+        }
 
         let subgroup = crate::annotations::systemd_subgroup(container.spec.annotations.as_ref());
 
@@ -279,6 +291,19 @@ impl RuntimeContext {
             (cgroup_rel, String::new(), pid)
         };
         drop(namespace_fds);
+
+        if !detach {
+            // C: from here on a signal for the container is forwarded to its
+            // init by the wait loop instead of acting on us, including one sent
+            // as soon as the status below shows it running. Not earlier: `criu`
+            // would inherit the blocked mask.
+            libcrun_sys::block_all_signals().map_err(|e| {
+                Error::Message(format!(
+                    "sigprocmask: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+        }
 
         let starttime = read_pid_stat(i64::from(pid))
             .map(|s| {
@@ -971,22 +996,19 @@ fn humantime_now() -> String {
     crun_utils::get_current_timestamp()
 }
 
+/// Wait for the restored init like `run` does (C `wait_for_process`): reap
+/// every child, forward every other signal to the init. Signals must already
+/// be blocked (see `restore`).
 #[cfg(target_os = "linux")]
 fn wait_restored_exit(pid: i64) -> Result<i32> {
-    use libcrun_sys::rustix::process::{Pid, Signal, kill_process};
+    use libcrun_sys::rustix::process::Pid;
+    use libcrun_sys::signal_number;
 
     let Some(child) = Pid::from_raw(pid as i32) else {
         return Err(Error::Message(format!("invalid container pid {pid}")));
     };
     let mut main = Some(child);
     let mut exit_code = 0i32;
-    // Same signalfd drain as create `wait_for_process` (C restore wait path).
-    libcrun_sys::block_all_signals().map_err(|e| {
-        Error::Message(format!(
-            "sigprocmask: {}",
-            crun_utils::errno_message(e.raw_os_error())
-        ))
-    })?;
     let sfd = libcrun_sys::create_signalfd().map_err(|e| {
         Error::Message(format!(
             "signalfd: {}",
@@ -994,8 +1016,17 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
         ))
     })?;
 
+    // No children left: the init's status if we reaped it. Otherwise it was
+    // never our child and its exit status is unknown, which must not read as 0.
+    let all_reaped = |main: Option<Pid>, exit_code: i32| match main {
+        None => Ok(exit_code),
+        Some(_) => Err(Error::Message(format!(
+            "waitpid: container pid {pid} is not a child of this process"
+        ))),
+    };
+
     match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
-        Ok(true) => return Ok(exit_code),
+        Ok(true) => return all_reaped(main, exit_code),
         Ok(false) => {}
         Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
         Err(e) => {
@@ -1012,12 +1043,10 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
                 crun_utils::errno_message(e.raw_os_error())
             ))
         })?;
-        let Some(sig) = Signal::from_named_raw(signo as i32) else {
-            continue;
-        };
-        if sig == Signal::CHILD {
+        // Raw `ssi_signo`, so real-time signals are forwarded too.
+        if signo == signal_number::CHLD {
             match libcrun_sys::reap_subprocesses(&mut main, &mut exit_code) {
-                Ok(true) => return Ok(exit_code),
+                Ok(true) => return all_reaped(main, exit_code),
                 Ok(false) => {}
                 Err(e) if e == libcrun_sys::rustix::io::Errno::INTR => {}
                 Err(e) => {
@@ -1027,10 +1056,14 @@ fn wait_restored_exit(pid: i64) -> Result<i32> {
                     )));
                 }
             }
-        } else if sig != Signal::WINCH
+        } else if signo != signal_number::WINCH
             && let Some(target) = main
+            && let Err(e) = libcrun_sys::kill_raw(target, signo as i32)
         {
-            let _ = kill_process(target, sig);
+            eprintln!(
+                "crun: forward signal {signo} to {}: {e}",
+                target.as_raw_nonzero()
+            );
         }
     }
 }
