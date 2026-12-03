@@ -213,10 +213,10 @@ fn setup_device_in_netns(
                 Ok(())
             })();
             match result {
-                Ok(()) => std::process::exit(0),
+                Ok(()) => libcrun_sys::exit_immediately(0),
                 Err(e) => {
                     eprintln!("crun netns helper: {e}");
-                    std::process::exit(1);
+                    libcrun_sys::exit_immediately(1);
                 }
             }
         }

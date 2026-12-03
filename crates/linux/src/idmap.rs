@@ -358,7 +358,7 @@ fn create_helper_userns(
             drop(rd);
             if libcrun_sys::unshare(UnshareFlags::NEWUSER).is_err() {
                 let _ = write(&wr, &[0]);
-                std::process::exit(1);
+                libcrun_sys::exit_immediately(1);
             }
             let _ = write(&wr, &[1]);
             drop(wr);

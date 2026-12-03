@@ -504,6 +504,31 @@ fn checkpoint_native(_req: &CheckpointRequest) -> Result<()> {
     ))
 }
 
+/// Send the restored pty master to the console socket (C `send_fd_to_socket`).
+/// Without a console socket the master is simply dropped, as in C.
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn forward_console_master(
+    console_socket: Option<&std::path::Path>,
+    master: &std::os::fd::OwnedFd,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let Some(path) = console_socket else {
+        return Ok(());
+    };
+    let stream = UnixStream::connect(path).map_err(|e| {
+        CriuError::Message(format!("connect console socket `{}`: {e}", path.display()))
+    })?;
+    libcrun_sys::send_fd_as(&stream, master.as_raw_fd(), &[]).map_err(|e| {
+        CriuError::Message(format!(
+            "send console master to `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })
+}
+
 #[cfg(all(feature = "native", target_os = "linux"))]
 fn restore_notify_cb(
     script: &str,
@@ -680,6 +705,11 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         let restored = criu.restore();
         set_post_restore_hook(None);
         restored.map_err(|e| CriuError::Message(format!("CRIU restoring failed: {e}")))?;
+
+        // C `orphan-pts-master`: hand the restored pty master to `--console-socket`.
+        if let Some(master) = criu.take_orphan_pts_master_fd() {
+            forward_console_master(req.opts.console_socket.as_deref(), &master)?;
+        }
 
         let pid = RESTORE_PID.load(Ordering::SeqCst);
         if pid <= 0 {

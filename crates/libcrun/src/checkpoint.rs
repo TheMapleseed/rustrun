@@ -43,18 +43,14 @@ impl RuntimeContext {
         // Load OCI config for dump-side external mounts / namespace keys (C).
         let bundle = PathBuf::from(&status.bundle);
         let config_path = bundle.join("config.json");
-        let container = Container::from_file(&config_path).ok();
-        let (external_mounts, externals, config_file) = if let Some(ref c) = container {
-            let mut mounts = cgroup_v1_external_mounts(c, false)?;
-            mounts.extend(collect_dump_external_mounts(c, &rootfs));
-            let store = self.store();
-            append_masked_path_mounts_for_dump(c, &store, &mut mounts)?;
-            let externals = collect_dump_externals(c)?;
-            let config_file = resolve_criu_config_file(c);
-            (mounts, externals, config_file)
-        } else {
-            (Vec::new(), Vec::new(), resolve_criu_config_file_default())
-        };
+        // C reads the state config unconditionally; a missing one is an error.
+        let c = Container::from_file(&config_path).map_err(|e| Error::Message(e.to_string()))?;
+        let mut external_mounts = cgroup_v1_external_mounts(&c, false)?;
+        external_mounts.extend(collect_dump_external_mounts(&c, &rootfs));
+        let store = self.store();
+        append_masked_path_mounts_for_dump(&c, &store, &mut external_mounts)?;
+        let externals = collect_dump_externals(&c)?;
+        let config_file = resolve_criu_config_file(&c);
 
         let req = CheckpointRequest {
             pid: status.pid as i32,
@@ -250,9 +246,29 @@ impl RuntimeContext {
                 }
             };
             if !cgroup_rel.is_empty() {
-                let _ = crun_cgroup::move_process_to_cgroup(pid, &cgroup_rel, None);
-                if let Some(res) = resources {
-                    let _ = crun_cgroup::update_cgroup_resources(&cgroup_rel, res);
+                // The restored init must end up in its cgroup with its limits
+                // applied; on failure, tear the restored process down (C `fail:`).
+                let placed = crun_cgroup::move_process_to_cgroup(pid, &cgroup_rel, None)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| match resources {
+                        Some(res) => crun_cgroup::update_cgroup_resources(&cgroup_rel, res)
+                            .map_err(|e| e.to_string()),
+                        None => Ok(()),
+                    });
+                if let Err(msg) = placed {
+                    if let Some(p) = libcrun_sys::rustix::process::Pid::from_raw(pid) {
+                        let _ = libcrun_sys::rustix::process::kill_process(
+                            p,
+                            libcrun_sys::rustix::process::Signal::KILL,
+                        );
+                    }
+                    if cgroup_created {
+                        let _ = crun_cgroup::destroy_cgroup_path(&cgroup_rel);
+                    }
+                    let _ = store.delete_status(id);
+                    return Err(Error::Message(format!(
+                        "place restored container in cgroup `{cgroup_rel}`: {msg}"
+                    )));
                 }
             }
             (cgroup_rel, String::new(), pid)
@@ -361,7 +377,7 @@ fn restore_with_systemd_proxy(
             let mut buf = [0_u8; 1];
             let mut reader = std::fs::File::from(r);
             let _ = reader.read(&mut buf);
-            std::process::exit(0);
+            libcrun_sys::exit_immediately(0);
         }
     };
     let write_keep_alive = w;

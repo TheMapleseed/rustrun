@@ -449,12 +449,26 @@ extern "C" fn forward_signal_handler(sig: libc::c_int) {
     }
 }
 
+/// Holds the signal-forwarding target for the lifetime of a wait loop.
+///
+/// Dropping it clears the target, so once the forwarded-to process has been
+/// reaped no later signal is sent to its (possibly reused) pid.
+#[must_use = "the forwarding target is cleared when this guard is dropped"]
+pub struct SignalForwarder(());
+
+impl Drop for SignalForwarder {
+    fn drop(&mut self) {
+        clear_signal_forwarder();
+    }
+}
+
 /// Install handlers that forward `SIGINT`/`SIGTERM`/`SIGUSR1`/`SIGUSR2`/
 /// `SIGHUP`/`SIGQUIT` to `pid` (C run-time signal forwarding).
 ///
 /// Also unblocks those signals so the handlers can run. `SIGCHLD` / `SIGWINCH`
-/// stay blocked for the signalfd wait loop.
-pub fn install_signal_forwarder(pid: i32) -> Result<(), Errno> {
+/// stay blocked for the signalfd wait loop. The returned guard clears the
+/// target on drop.
+pub fn install_signal_forwarder(pid: i32) -> Result<SignalForwarder, Errno> {
     use std::sync::atomic::Ordering;
     FORWARD_TO_PID.store(pid, Ordering::SeqCst);
     let signals = [
@@ -495,11 +509,11 @@ pub fn install_signal_forwarder(pid: i32) -> Result<(), Errno> {
             return Err(errno_last());
         }
     }
-    Ok(())
+    Ok(SignalForwarder(()))
 }
 
 /// Clear the forwarder target (after wait completes).
-pub fn clear_signal_forwarder() {
+fn clear_signal_forwarder() {
     use std::sync::atomic::Ordering;
     FORWARD_TO_PID.store(0, Ordering::SeqCst);
 }

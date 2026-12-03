@@ -78,28 +78,35 @@ impl RuntimeContext {
             }
         }
 
+        // C `container_delete_internal`: destroy intelRDT (report only), destroy
+        // the cgroup/scope (fatal: the status is the only record of it, so it
+        // is kept for a retry), unmount the rootfs, run poststop with pid 0,
+        // and only then delete the status.
         let config_path = store.state_dir(id)?.join("config.json");
-        if let Ok(json) = std::fs::read_to_string(&config_path)
-            && let Ok(spec) = crate::oci_spec::Spec::from_json(&json)
+        let json = std::fs::read_to_string(&config_path).map_err(|e| {
+            Error::Message(format!(
+                "read from file `{}`: {}",
+                config_path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        let spec = crate::oci_spec::Spec::from_json(&json)
+            .map_err(|e| Error::Message(format!("parse `{}`: {e}", config_path.display())))?;
+
+        if let Err(e) =
+            crun_linux::destroy_intelrdt(id, spec.linux.as_ref().and_then(|l| l.intel_rdt.as_ref()))
         {
-            let _ = crate::hooks::run_poststop_hooks(
-                spec.hooks.as_ref(),
-                id,
-                status.pid,
-                &status.bundle,
-                &spec,
-            );
-            let _ = crun_linux::destroy_intelrdt(
-                id,
-                spec.linux.as_ref().and_then(|l| l.intel_rdt.as_ref()),
-            );
+            eprintln!("{e}");
         }
 
+        // C `libcrun_destroy_cgroup_systemd`: a StopUnit failure is released, not
+        // fatal, because systemd has usually already removed the scope once the
+        // container exited (NoSuchUnit). Only failing to remove the cgroup is fatal.
         if status.systemd_cgroup && !status.scope.is_empty() {
             let _ = crun_cgroup::destroy_systemd_scope(&status.scope, false);
         }
         if !status.cgroup_path.is_empty() {
-            let _ = crun_cgroup::destroy_cgroup_path(&status.cgroup_path);
+            crun_cgroup::destroy_cgroup_path(&status.cgroup_path)?;
         }
 
         // C `unmount_host_mntns_rootfs`: detach rootfs bind (+ nested mounts)
@@ -111,6 +118,13 @@ impl RuntimeContext {
                 std::path::Path::new(&status.bundle).join(&status.rootfs)
             };
             crun_linux::unmount_host_mntns_rootfs(&rootfs, status.rootfs_mount_id);
+        }
+
+        // C `run_poststop_hooks`: the container is gone, so the hooks get pid 0.
+        if let Err(e) =
+            crate::hooks::run_poststop_hooks(spec.hooks.as_ref(), id, 0, &status.bundle, &spec)
+        {
+            eprintln!("{e}");
         }
 
         match store.delete_status(id) {
@@ -132,18 +146,21 @@ impl RuntimeContext {
     pub fn killall(&self, id: &str, signal: &str) -> Result<()> {
         let sig = parse_signal(signal)?;
         let status = self.store().read_status(id)?;
+        // C `libcrun_container_killall`: without a cgroup only init can be
+        // signaled; an already-gone init is not an error and not a warning.
         if status.cgroup_path.is_empty() {
-            // C: ESRCH is not an error when there is no cgroup.
             match kill_linux(&status, sig) {
-                Ok(()) => {}
+                Ok(()) => self.warn_no_cgroup_no_pidns(id)?,
                 Err(e) if e.is_gone() => {}
                 Err(e) => return Err(e.into()),
             }
-            self.warn_no_cgroup_no_pidns(id)?;
             return Ok(());
         }
         match crun_cgroup::cgroup_killall_path(&status.cgroup_path, sig) {
             Ok(()) => Ok(()),
+            // The cgroup directory is gone: fall back to init, like C's
+            // killall on a container without a cgroup. Any other failure
+            // (e.g. EPERM) is reported, not papered over with an init-only kill.
             Err(CgroupError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 match kill_linux(&status, sig) {
                     Ok(()) => Ok(()),
@@ -151,11 +168,6 @@ impl RuntimeContext {
                     Err(e) => Err(e.into()),
                 }
             }
-            Err(CgroupError::Message(_)) => match kill_linux(&status, sig) {
-                Ok(()) => Ok(()),
-                Err(e) if e.is_gone() => Ok(()),
-                Err(e) => Err(e.into()),
-            },
             Err(e) => Err(e.into()),
         }
     }
@@ -301,9 +313,8 @@ impl RuntimeContext {
     ) -> Result<()> {
         let config_path = self.store().state_dir(id)?.join("config.json");
         let json = std::fs::read_to_string(&config_path)?;
-        let Ok(spec) = crate::oci_spec::Spec::from_json(&json) else {
-            return Ok(());
-        };
+        let spec = crate::oci_spec::Spec::from_json(&json)
+            .map_err(|e| Error::Message(format!("parse `{}`: {e}", config_path.display())))?;
         let rdt = spec.linux.as_ref().and_then(|l| l.intel_rdt.as_ref());
         crun_linux::update_intel_rdt(id, rdt, l3_cache_schema, mem_bw_schema, schemata)
             .map_err(|e| Error::Message(e.to_string()))

@@ -498,27 +498,37 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                 }
             }
 
-            // Phase 3: grandchild signals ready-to-exec (or failure).
+            // Phase 3: grandchild reports exec readiness or failure.
             // C `write_error_to_pipe`: `int` status (0 = ready) then, on
-            // failure, a NUL-terminated message. Setup failures (chdir /
-            // find_executable) must surface as Err so the CLI exits 255;
-            // podman remaps to 126/127.
+            // failure, a NUL-terminated message. A normal exec closes the
+            // CLOEXEC sync socket without writing, so EOF before any byte is
+            // success. Setup failures (chdir / find_executable) must surface
+            // as Err so the CLI exits 255; podman remaps to 126/127.
             let mut status_buf = [0_u8; 4];
-            match parent_sock.read_exact(&mut status_buf) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Err(Error::Message(
-                        "exec child exited before signaling ready".into(),
-                    ));
-                }
-                Err(e) => {
-                    return Err(Error::Message(format!(
-                        "read exec sync: {}",
-                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                    )));
+            let mut filled = 0;
+            while filled < status_buf.len() {
+                match parent_sock.read(&mut status_buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        return Err(Error::Message(format!(
+                            "read exec sync: {}",
+                            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                        )));
+                    }
                 }
             }
-            let ret_from_child = i32::from_ne_bytes(status_buf);
+            if filled != 0 && filled < status_buf.len() {
+                return Err(Error::Message(
+                    "exec child exited before signaling ready".into(),
+                ));
+            }
+            let ret_from_child = if filled == 0 {
+                0
+            } else {
+                i32::from_ne_bytes(status_buf)
+            };
             if ret_from_child != 0 {
                 let mut msg = Vec::new();
                 let mut buf = [0_u8; 256];
@@ -683,7 +693,7 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                             let _ = sock.write_all(b"0");
                             let _ = sock.write_all(&raw.to_ne_bytes());
                         }
-                        std::process::exit(0);
+                        libcrun_sys::exit_immediately(0);
                     }
                     ForkResult::Child => {
                         drop(child_sock.take());
@@ -896,28 +906,31 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                     libcrun_sys::rustix::fs::Mode::from_raw_mode(umask_bits),
                                 );
                             }
-                            // Close sync before close_preserved_fds so rustix does
-                            // not see a double-close of this OwnedFd-backed socket.
-                            // C: `write(pipe, &ret, sizeof(int))` with ret=0.
-                            {
-                                let s = sock.as_mut().ok_or_else(|| {
-                                    Error::Message("missing exec sync socket".into())
-                                })?;
-                                s.write_all(&0_i32.to_ne_bytes()).map_err(|e| {
-                                    Error::Message(format!(
-                                        "exec ready sync: {}",
-                                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                                    ))
-                                })?;
-                            }
-                            drop(sock.take());
                             if let Some(ref handler) = custom_handler {
-                                // C: `exec_func == NULL` → hard fail before erase.
+                                // C: `exec_func == NULL` → hard fail before ready, so
+                                // the parent sees the error rather than a success.
                                 if !handler.supports_exec() {
                                     return Err(Error::Message(
                                         "the handler does not support exec".into(),
                                     ));
                                 }
+                                // An in-process handler runs the workload itself and
+                                // does not return from `exec` on success, so ready is
+                                // signalled here: `int` 0 (C `write_error_to_pipe`).
+                                {
+                                    let s = sock.as_mut().ok_or_else(|| {
+                                        Error::Message("missing exec sync socket".into())
+                                    })?;
+                                    s.write_all(&0_i32.to_ne_bytes()).map_err(|e| {
+                                        Error::Message(format!(
+                                            "exec ready sync: {}",
+                                            crun_utils::errno_message(
+                                                e.raw_os_error().unwrap_or(0)
+                                            )
+                                        ))
+                                    })?;
+                                }
+                                drop(sock.take());
                                 // C custom-handler path skips post-ready
                                 // mark_or_close; fall back only when the
                                 // handler does not close fds itself.
@@ -941,9 +954,14 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                     ))
                                 })
                             } else {
-                                // C: best-effort `mark_or_close(..., true)` after
-                                // ready (seccomp may already block some calls).
-                                let _ = crun_linux::close_preserved_fds(preserve_fds, true);
+                                // The sync socket stays open (CLOEXEC) across
+                                // execve: the successful exec closes it, which the
+                                // parent reads as ready, and an exec failure is
+                                // reported on it by the error path below. Other
+                                // fds are marked CLOEXEC rather than closed so the
+                                // socket survives; execve then drops them as well.
+                                crun_linux::close_preserved_fds(preserve_fds, false)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
                                 exec_process_with_options(
                                     &process,
                                     annotations.as_ref(),
@@ -965,9 +983,9 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                 let _ = w.write_all(msg.as_bytes());
                                 let _ = w.write_all(&[0]);
                             }
-                            std::process::exit(255);
+                            libcrun_sys::exit_immediately(255);
                         }
-                        std::process::exit(0);
+                        libcrun_sys::exit_immediately(0);
                     }
                 }
             })();
@@ -981,9 +999,9 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                 } else {
                     eprintln!("{msg}");
                 }
-                std::process::exit(255);
+                libcrun_sys::exit_immediately(255);
             }
-            std::process::exit(0);
+            libcrun_sys::exit_immediately(0);
         }
     }
 }
@@ -1003,10 +1021,8 @@ fn resolve_exec_cgroup(container_cgroup: &str, sub: Option<&str>, init_pid: i32)
     // path (controllers enabled → init moved to a sub-cgroup).
     if let Some(init_cg) = read_unified_cgroup_pid(init_pid) {
         let prefix = container_cgroup.trim_end_matches('/');
-        if init_cg == prefix
-            || init_cg.starts_with(&(prefix.to_string() + "/"))
-            || init_cg.starts_with(prefix)
-        {
+        // Match whole path components only: `/foo` must not match `/foobar`.
+        if init_cg == prefix || init_cg.starts_with(&(prefix.to_string() + "/")) {
             // Normalize: status paths are like `/foo`; /proc may use the same.
             if init_cg.starts_with('/') {
                 return init_cg;

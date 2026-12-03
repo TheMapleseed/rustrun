@@ -712,20 +712,20 @@ fn open_nonbind_mounts(
                             Ok(())
                         })();
                         match inner {
-                            Ok(()) => std::process::exit(0),
+                            Ok(()) => libcrun_sys::exit_immediately(0),
                             Err(e) => {
                                 eprintln!("crun mounts helper: {e}");
-                                std::process::exit(1);
+                                libcrun_sys::exit_immediately(1);
                             }
                         }
                     }
                 }
             })();
             match result {
-                Ok(()) => std::process::exit(0),
+                Ok(()) => libcrun_sys::exit_immediately(0),
                 Err(e) => {
                     eprintln!("crun mounts helper: {e}");
-                    std::process::exit(1);
+                    libcrun_sys::exit_immediately(1);
                 }
             }
         }
@@ -994,10 +994,10 @@ where
                 f()
             })();
             match result {
-                Ok(()) => std::process::exit(0),
+                Ok(()) => libcrun_sys::exit_immediately(0),
                 Err(e) => {
                     eprintln!("crun mounts helper: {e}");
-                    std::process::exit(1);
+                    libcrun_sys::exit_immediately(1);
                 }
             }
         }

@@ -84,22 +84,26 @@ impl RuntimeContext {
 
         // C: poststart failures fail start and force-delete the container.
         let config_path = dir.join("config.json");
-        if let Ok(json) = std::fs::read_to_string(&config_path)
-            && let Ok(spec) = crate::oci_spec::Spec::from_json(&json)
-        {
-            let stdin =
-                crate::hooks::hook_state_json(&spec, id, status.pid, &status.bundle, "running");
-            if let Err(e) = crate::hooks::run_named_hooks(
-                spec.hooks.as_ref(),
-                "poststart",
-                false,
-                Some(std::path::Path::new(&status.bundle)),
-                &stdin,
-                spec.annotations.as_ref(),
-            ) {
-                let _ = self.delete(id, true);
-                return Err(e);
-            }
+        let json = std::fs::read_to_string(&config_path).map_err(|e| {
+            Error::Message(format!(
+                "read from file `{}`: {}",
+                config_path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        let spec = crate::oci_spec::Spec::from_json(&json)
+            .map_err(|e| Error::Message(format!("parse `{}`: {e}", config_path.display())))?;
+        let stdin = crate::hooks::hook_state_json(&spec, id, status.pid, &status.bundle, "running");
+        if let Err(e) = crate::hooks::run_named_hooks(
+            spec.hooks.as_ref(),
+            "poststart",
+            false,
+            Some(std::path::Path::new(&status.bundle)),
+            &stdin,
+            spec.annotations.as_ref(),
+        ) {
+            let _ = self.delete(id, true);
+            return Err(e);
         }
         Ok(())
     }
@@ -146,11 +150,13 @@ fn wait_notify_ready_or_exit(
             crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))
     })?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    // Like C `handle_notify_socket`, wait for READY=1 (or the container exiting)
+    // with no fixed timeout, and forward READY=1 to the host notify socket.
     loop {
         match recv_ready(sock) {
             Ok(true) => {
                 let _ = sock.set_nonblocking(false);
+                crun_linux::send_sd_notify("READY=1");
                 return Ok(());
             }
             Ok(false) => {}
@@ -169,12 +175,6 @@ fn wait_notify_ready_or_exit(
                 return Err(Error::Message(e.to_string()));
             }
             Ok(true) => {}
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = sock.set_nonblocking(false);
-            return Err(Error::Message(
-                "timed out waiting for READY=1 on notify socket".into(),
-            ));
         }
         std::thread::sleep(Duration::from_millis(10));
     }

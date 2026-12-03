@@ -449,6 +449,13 @@ fn wait_for_file(
     wait_for_file_opts(path, child, secs, false, state_dir)
 }
 
+/// Pidfd for a process whose pid was just read from the sync files. `None` if
+/// it has already exited (nothing left to signal).
+#[cfg(target_os = "linux")]
+fn pidfd_for(pid: i64) -> Option<std::os::fd::OwnedFd> {
+    libcrun_sys::pidfd_open(pid as i32, 0).ok()
+}
+
 /// Read host `own-pid` from the state dir (C sync-socket own_pid).
 #[cfg(target_os = "linux")]
 fn read_own_pid(state_dir_fd: &OwnedFd) -> Option<i32> {
@@ -1191,6 +1198,26 @@ fn create_linux(
             // Child inherited a duplicate; parent no longer needs the client.
             drop(console_client);
             let intermediate_pid = child.as_raw_nonzero().get() as i64;
+            // Pidfd names this exact child for failure cleanup, even after it
+            // has been reaped and its pid reused. Open it while the child is
+            // still unreaped, so the pid cannot refer to anything else.
+            let intermediate_pidfd = match libcrun_sys::pidfd_open(intermediate_pid as i32, 0) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    let _ = libcrun_sys::rustix::process::kill_process(
+                        child,
+                        libcrun_sys::rustix::process::Signal::KILL,
+                    );
+                    let _ = libcrun_sys::waitpid_ignore_stopped(
+                        Some(child),
+                        libcrun_sys::rustix::process::WaitOptions::empty(),
+                    );
+                    return Err(Error::Message(format!(
+                        "pidfd_open: {}",
+                        crun_utils::errno_message(e.raw_os_error())
+                    )));
+                }
+            };
             // C `libcrun_save_external_descriptors` immediately after clone —
             // std streams have not been remapped yet (CRIU / status JSON).
             let external_descriptors = crun_linux::save_external_descriptors().ok();
@@ -1202,9 +1229,9 @@ fn create_linux(
             write_sync_marker(&own_pid_path, format!("{intermediate_pid}"))?;
             // On any failure after fork, kill the container init so it cannot
             // keep the caller's stdout pipe open (hangs `run` / test harnesses
-            // after a failed prestart hook). Track the init pid separately —
-            // `sync_init_pid` is unlinked before hooks run.
-            let init_pid_slot = std::cell::Cell::new(Some(intermediate_pid));
+            // after a failed prestart hook). The init is tracked by pidfd, set
+            // once its pid is known — `sync_init_pid` is unlinked before hooks run.
+            let init_pidfd = std::cell::RefCell::new(None::<std::os::fd::OwnedFd>);
             // Captured for C `cleanup_watch` OOM detection after a failed create.
             let cgroup_path_slot = std::cell::Cell::new(pre_path.clone().unwrap_or_default());
             // Pty master for `flush_fd_to_err` on create failure (C cleanup_watch).
@@ -1376,7 +1403,7 @@ fn create_linux(
                     );
                     let _ = fs::remove_file(&sync_init_pid);
                     early_init_pid = Some(init);
-                    init_pid_slot.set(Some(init));
+                    *init_pidfd.borrow_mut() = pidfd_for(init);
                     write_sync_marker(&own_pid_path, format!("{init}"))?;
                 }
 
@@ -1681,7 +1708,7 @@ fn create_linux(
                     let _ = fs::remove_file(state_dir_abs.join("delayed-pidns-fork"));
                     let _ = fs::remove_file(&sync_mounts_ready);
                     let _ = fs::remove_file(&sync_prestart_done);
-                    init_pid_slot.set(Some(init));
+                    *init_pidfd.borrow_mut() = pidfd_for(init);
 
                     // C: set_scheduler only after the delayed init exists.
                     let init_pid = libcrun_sys::rustix::process::Pid::from_raw(init as i32)
@@ -1718,7 +1745,7 @@ fn create_linux(
                         write_sync_marker(&own_pid_path, format!("{init}"))?;
                         wait_for_file(&sync_cgroup_ready, init_pid, 60, &state_dir_abs)?;
                         let _ = fs::remove_file(&sync_init_pid);
-                        init_pid_slot.set(Some(init));
+                        *init_pidfd.borrow_mut() = pidfd_for(init);
                         init
                     } else {
                         wait_for_file(&sync_cgroup_ready, child, 60, &state_dir_abs)?;
@@ -1726,11 +1753,10 @@ fn create_linux(
                     };
 
                     let (mut cgroup_path, scope) = enter_cgroup_for(pid)?;
-                    write_sync_marker(&sync_cgroup_done, b"ok")?;
                     let _ = fs::remove_file(&sync_cgroup_ready);
+                    // The child may proceed only once intelRDT, net devices and
+                    // delegated cgroups are in place, so the marker comes last.
                     apply_post_cgroup(pid, &mut cgroup_path)?;
-                    cgroup_path_slot.set(cgroup_path.clone());
-
                     let sync_wait_pid = libcrun_sys::rustix::process::Pid::from_raw(pid as i32)
                         .ok_or_else(|| Error::Message("invalid wait pid".into()))?;
                     if let Some(ref process) = prepared.container.spec.process {
@@ -1741,6 +1767,8 @@ fn create_linux(
                         crun_linux::set_io_priority(pid as i32, process)
                             .map_err(|e| Error::Message(e.to_string()))?;
                     }
+                    write_sync_marker(&sync_cgroup_done, b"ok")?;
+                    cgroup_path_slot.set(cgroup_path.clone());
                     (pid, cgroup_path, scope, false)
                 };
 
@@ -1873,20 +1901,17 @@ fn create_linux(
                         .and_then(|l| l.resources.as_ref());
                     let cgroup_hint = cgroup_path_slot.into_inner();
                     let oom_msg = crun_cgroup::oom_cleanup_message(&cgroup_hint, resources);
-                    for raw in [init_pid_slot.get(), Some(intermediate_pid)]
+                    // Signal and reap through pidfds only. A pid that was already
+                    // reaped may have been reused, so a raw-pid kill could hit an
+                    // unrelated process; after a reap the pidfd gives ESRCH/ECHILD.
+                    let sigkill = libcrun_sys::rustix::process::Signal::KILL.as_raw();
+                    for pidfd in init_pidfd
+                        .into_inner()
                         .into_iter()
-                        .flatten()
+                        .chain(std::iter::once(intermediate_pidfd))
                     {
-                        if let Some(p) = libcrun_sys::rustix::process::Pid::from_raw(raw as i32) {
-                            let _ = libcrun_sys::rustix::process::kill_process(
-                                p,
-                                libcrun_sys::rustix::process::Signal::KILL,
-                            );
-                            let _ = libcrun_sys::waitpid_ignore_stopped(
-                                Some(p),
-                                libcrun_sys::rustix::process::WaitOptions::empty(),
-                            );
-                        }
+                        let _ = libcrun_sys::pidfd_send_signal(&pidfd, sigkill);
+                        let _ = libcrun_sys::pidfd_wait_exit(&pidfd);
                     }
                     if let Some(master) = terminal_slot.into_inner() {
                         crun_linux::flush_fd_to_err(&master);
@@ -3504,9 +3529,9 @@ fn create_linux(
                         write_file_atomic(&state_dir_abs_err.join("create-error"), msg.as_bytes());
                 }
                 eprintln!("{e}");
-                std::process::exit(1);
+                libcrun_sys::exit_immediately(1);
             }
-            std::process::exit(0);
+            libcrun_sys::exit_immediately(0);
         }
     }
 }
@@ -3526,23 +3551,6 @@ fn create_linux(
 fn humantime_now() -> String {
     // C `get_current_timestamp`: `YYYY-MM-DDTHH:MM:SS.uuuuuuZ`.
     crun_utils::get_current_timestamp()
-}
-
-/// Wait for container init `pid` and return its exit code (signal → 128+sig).
-///
-/// While waiting, forward asynchronous signals to the container init via
-/// signalfd (C `wait_for_process` in `container.c`).
-#[cfg(target_os = "linux")]
-#[allow(dead_code)] // used by non-detach helpers / future wait paths
-fn wait_container_exit(pid: i64) -> Result<i32> {
-    wait_for_process(
-        pid,
-        false,
-        None,
-        None,
-        None,
-        crun_seccomp::NotifyLoadConf::default(),
-    )
 }
 
 /// C `wait_for_process`: epoll over signalfd (+ optional notify / seccomp).
@@ -3591,7 +3599,7 @@ pub(crate) fn wait_for_process(
     })?;
     // Forward async signals via handlers (unblocks USR1/INT/…); SIGCHLD stays
     // on the signalfd for the wait loop.
-    libcrun_sys::install_signal_forwarder(pid as i32).map_err(|e| {
+    let _signal_forwarder = libcrun_sys::install_signal_forwarder(pid as i32).map_err(|e| {
         Error::Message(format!(
             "signal forwarder: {}",
             crun_utils::errno_message(e.raw_os_error())

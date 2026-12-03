@@ -115,7 +115,9 @@ pub fn wait_with_terminal_proxy_full(
             crun_utils::errno_message(e.raw_os_error())
         ))
     })?;
-    let _ = libcrun_sys::install_signal_forwarder(child.as_raw_nonzero().get());
+    // Held until this function returns, i.e. after the child has been reaped.
+    let _signal_forwarder =
+        libcrun_sys::install_signal_forwarder(child.as_raw_nonzero().get()).ok();
 
     // C dups the terminal so it can be registered twice with different masks.
     let terminal_from = dup(&master).map_err(|e| {

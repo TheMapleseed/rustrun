@@ -542,14 +542,6 @@ pub fn is_container_paused(status: &StatusFile) -> Result<bool, StatusError> {
     }
 }
 
-/// True if the container init process is still the same running task.
-pub fn pid_alive(pid: i64) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    Path::new("/proc").join(pid.to_string()).exists()
-}
-
 pub fn exec_fifo_path(state_dir: &Path) -> PathBuf {
     state_dir.join("exec.fifo")
 }
@@ -670,31 +662,34 @@ fn cgroup_pause_probe(status: &StatusFile) -> PauseProbe {
             "FROZEN",
         ),
     ];
-    let mut saw_readable = false;
-    let mut saw_gone = false;
-    for (path, marker) in &candidates {
-        match fs::read_to_string(path) {
+    // `Gone` means the cgroup directory itself is missing. A cgroup that exists
+    // but has no freezer control file (root cgroup, v1 without a freezer
+    // controller) is simply not paused.
+    let mut saw_dir = false;
+    for (file, marker) in &candidates {
+        match fs::read_to_string(file) {
             Ok(data) => {
-                saw_readable = true;
                 if data.contains(marker) {
                     return PauseProbe::Paused;
                 }
+                saw_dir = true;
             }
             Err(e) => {
                 let errno = e.raw_os_error();
-                if e.kind() == io::ErrorKind::NotFound
+                let missing = e.kind() == io::ErrorKind::NotFound
                     || errno == Some(libcrun_sys::rustix::io::Errno::NOENT.raw_os_error())
-                    || errno == Some(libcrun_sys::rustix::io::Errno::NODEV.raw_os_error())
-                {
-                    saw_gone = true;
+                    || errno == Some(libcrun_sys::rustix::io::Errno::NODEV.raw_os_error());
+                let cgroup_dir_exists = Path::new(file).parent().is_some_and(Path::is_dir);
+                if !missing || cgroup_dir_exists {
+                    saw_dir = true;
                 }
             }
         }
     }
-    if !saw_readable && saw_gone {
-        PauseProbe::Gone
-    } else {
+    if saw_dir {
         PauseProbe::NotPaused
+    } else {
+        PauseProbe::Gone
     }
 }
 

@@ -41,19 +41,17 @@ fn load_mount_context(
     ctx: &RuntimeContext,
     id: &str,
 ) -> Result<(crun_linux::RuntimeUsernsInfo, OwnedMountSpec)> {
+    // A missing or invalid state config is fatal (C reads it unconditionally).
     let config_path = ctx.store().state_dir(id)?.join("config.json");
-    let Ok(json) = fs::read_to_string(&config_path) else {
-        return Ok((
-            crun_linux::RuntimeUsernsInfo::default(),
-            OwnedMountSpec::default(),
-        ));
-    };
-    let Ok(spec) = crate::oci_spec::Spec::from_json(&json) else {
-        return Ok((
-            crun_linux::RuntimeUsernsInfo::default(),
-            OwnedMountSpec::default(),
-        ));
-    };
+    let json = fs::read_to_string(&config_path).map_err(|e| {
+        Error::Message(format!(
+            "read from file `{}`: {}",
+            config_path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    let spec = crate::oci_spec::Spec::from_json(&json)
+        .map_err(|e| Error::Message(format!("parse `{}`: {e}", config_path.display())))?;
     // C `check_container_userns` seeds `new_userns = (host_uid != 0)` before
     // scanning OCI namespaces (implicit rootless userns).
     let mut info = crun_linux::RuntimeUsernsInfo {
