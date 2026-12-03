@@ -181,15 +181,7 @@ impl ContainerStore {
     }
 
     pub fn rename(&self, id_or_name: &str, new_name: &str) -> Result<ContainerRecord, EngineError> {
-        if new_name.is_empty()
-            || !new_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
-            return Err(EngineError::Msg(format!(
-                "invalid container name `{new_name}`"
-            )));
-        }
+        validate_container_name(new_name)?;
         let mut rec = self.load(id_or_name)?;
         if self.name_exists(new_name, Some(&rec.id))? {
             return Err(EngineError::Msg(format!(
@@ -214,6 +206,22 @@ impl ContainerStore {
     }
 }
 
+/// Check a user-chosen container name against Docker's rule: an ASCII letter
+/// or digit, then letters, digits, `_`, `.` or `-`.
+///
+/// The name becomes the runtime container id and is written into `ip` and
+/// `nft` command lines, so nothing outside that set may get through.
+pub fn validate_container_name(name: &str) -> Result<(), EngineError> {
+    let mut chars = name.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(EngineError::Msg(format!("invalid container name `{name}`")))
+    }
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -231,6 +239,30 @@ fn refresh_status(rec: &mut ContainerRecord) {
         ) {
             rec.status = ContainerStatus::Exited;
             rec.pid = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_names_follow_docker_rules() {
+        for good in ["web", "web-1", "db_2.primary", "0abc"] {
+            assert!(validate_container_name(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "-web",
+            ".web",
+            "_web",
+            "web 1",
+            "x; add table inet injected",
+            "a/b",
+            "näme",
+        ] {
+            assert!(validate_container_name(bad).is_err(), "{bad}");
         }
     }
 }

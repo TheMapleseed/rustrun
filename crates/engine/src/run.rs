@@ -102,12 +102,18 @@ pub fn prepare_run(
     progress: &mut dyn FnMut(&str),
 ) -> Result<PreparedRun, EngineError> {
     use crate::bundle::{image_exposed_ports, materialize_bundle};
-    use crate::state::{ContainerRecord, ContainerStatus, ContainerStore, now_unix};
+    use crate::state::{
+        ContainerRecord, ContainerStatus, ContainerStore, now_unix, validate_container_name,
+    };
     use crate::volumes::{VolumeMount, VolumeStore, apply_volume_mounts};
     use rustrun_net::{
         NetworkEngine, NetworkMode, PortPublish, allocate_host_port, apply_network_to_config,
         parse_expose_key,
     };
+
+    if let Some(name) = &opts.name {
+        validate_container_name(name)?;
+    }
 
     let needs_pull = opts.pull || store_missing(store, image);
     if needs_pull {

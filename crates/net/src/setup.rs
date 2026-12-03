@@ -88,6 +88,17 @@ impl NetworkEngine {
         ports: &[PortPublish],
         progress: &mut dyn FnMut(&str),
     ) -> Result<ContainerNet, NetError> {
+        // The id ends up inside nft rule text, which nft parses as a command
+        // line: a `;` or blank there would start another command.
+        let usable = !container_id.is_empty()
+            && container_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !usable {
+            return Err(NetError::Msg(format!(
+                "container id `{container_id}` cannot be used in network rules"
+            )));
+        }
         match mode {
             NetworkMode::Host => Ok(ContainerNet {
                 mode,
