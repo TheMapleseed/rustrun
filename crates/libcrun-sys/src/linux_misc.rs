@@ -401,8 +401,9 @@ pub fn unblock_all_signals() -> Result<(), Errno> {
         }
         let mut act: libc::sigaction = std::mem::zeroed();
         act.sa_sigaction = libc::SIG_DFL;
-        // Linux `_NSIG` is 64; EINVAL for unused slots is ignored (C parity).
-        for sig in 1..64 {
+        // Signals are 1..=_NSIG (64, SIGRTMAX); C loops below glibc `NSIG`
+        // (65). EINVAL for unused slots is ignored (C parity).
+        for sig in 1..=64 {
             let ret = libc::sigaction(sig, &act, std::ptr::null_mut());
             if ret < 0 {
                 let e = errno_last();
