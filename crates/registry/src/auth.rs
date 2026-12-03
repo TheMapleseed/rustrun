@@ -14,12 +14,15 @@ pub struct AuthConfig {
     pub basic: Option<(String, String)>,
 }
 
+/// Token endpoint reply; registries use either key.
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     token: Option<String>,
     access_token: Option<String>,
 }
 
+/// Parameters of a `WWW-Authenticate: Bearer k="v",…` challenge, keys
+/// lowercased.
 pub(crate) fn parse_www_authenticate(header: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let header = header.trim();
@@ -37,6 +40,8 @@ pub(crate) fn parse_www_authenticate(header: &str) -> HashMap<String, String> {
     out
 }
 
+/// Ask the challenge's `realm` for a bearer token for its `service` and
+/// `scope`, sending the basic credentials when there are any.
 pub(crate) fn fetch_bearer_token(
     agent: &ureq::Agent,
     challenge: &HashMap<String, String>,
@@ -53,7 +58,7 @@ pub(crate) fn fetch_bearer_token(
             first = false;
             url.push_str(key);
             url.push('=');
-            url.push_str(&urlencoding_minimal(v));
+            url.push_str(&percent_encode(v));
         }
     }
 
@@ -71,7 +76,9 @@ pub(crate) fn fetch_bearer_token(
         .ok_or_else(|| RegistryError::Msg("token endpoint returned no token".into()))
 }
 
-fn urlencoding_minimal(s: &str) -> String {
+/// Percent-encode a query value, leaving the unreserved characters plus `:`
+/// and `/` (common in `scope`) as they are.
+fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

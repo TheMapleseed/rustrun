@@ -56,6 +56,8 @@ impl RegistryError {
         if !(status.is_client_error() || status.is_server_error()) {
             return Ok(resp);
         }
+        // The body only adds detail to the error; a failed read leaves it
+        // shorter, never hides the status.
         let mut raw = Vec::new();
         let _ = resp
             .body_mut()

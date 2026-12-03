@@ -17,7 +17,9 @@ pub const MEDIA_MANIFEST_LIST: &str = "application/vnd.docker.distribution.manif
 pub const MEDIA_OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const MEDIA_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
-const ACCEPT: &str = "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json";
+/// Every manifest kind the client understands, so the registry does not fall
+/// back to a legacy schema.
+const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json";
 
 /// Result of a successful pull into the local store.
 #[derive(Clone, Debug)]
@@ -32,8 +34,6 @@ pub struct PullResult {
 pub struct RegistryClient {
     agent: ureq::Agent,
     auth: AuthConfig,
-    /// Allow http:// for insecure registries (off by default).
-    insecure: bool,
     registries: RegistriesConfig,
 }
 
@@ -44,29 +44,28 @@ impl Default for RegistryClient {
 }
 
 impl RegistryClient {
+    /// Client using the default registries config; `insecure` allows plain
+    /// HTTP to every registry.
     pub fn new(auth: AuthConfig, insecure: bool) -> Self {
         let mut registries = RegistriesConfig::load_default();
         if insecure {
-            // Global insecure: treat all hosts as http-capable.
             registries.insecure.push("*".into());
         }
-        Self {
-            agent: new_agent(),
-            auth,
-            insecure,
-            registries,
-        }
+        Self::from_config(auth, registries)
     }
 
     pub fn from_config(auth: AuthConfig, registries: RegistriesConfig) -> Self {
         Self {
             agent: new_agent(),
             auth,
-            insecure: false,
             registries,
         }
     }
 
+    /// Pull `image` into `store` and tag it under its canonical name.
+    ///
+    /// An image index is resolved to the manifest for this host's platform.
+    /// The store stays locked for the whole pull.
     pub fn pull(
         &self,
         store: &ImageStore,
@@ -79,84 +78,71 @@ impl RegistryClient {
         progress(&format!("Resolving {}", reference.canonical_name()));
         let (manifest_bytes, manifest_digest, media_type) =
             self.fetch_manifest(store, &reference, progress)?;
-
-        let (manifest_digest, config_digest, layer_digests) = if is_index(&media_type) {
-            let index: ImageIndex = serde_json::from_slice(&manifest_bytes)?;
-            let platform = current_platform();
-            let desc = select_platform(&index, &platform)?;
-            let child_digest = ContentDigest::parse(&desc.digest)?;
-            progress(&format!(
-                "Selected platform {} → {child_digest}",
-                platform_str(&platform)
-            ));
-            let child_ref = Reference {
-                digest: Some(child_digest.clone()),
-                tag: None,
-                ..reference.clone()
-            };
-            let (child_bytes, child_dig, child_mt) =
-                self.fetch_manifest(store, &child_ref, progress)?;
-            if is_index(&child_mt) {
-                return Err(RegistryError::Msg(
-                    "nested image index is not supported".into(),
-                ));
-            }
-            let _ = child_dig;
-            self.materialize_manifest(store, &reference, &child_bytes, &child_digest, progress)?
-        } else {
-            self.materialize_manifest(
+        if !is_index(&media_type) {
+            return self.store_image(
                 store,
                 &reference,
                 &manifest_bytes,
                 &manifest_digest,
                 progress,
-            )?
-        };
+            );
+        }
 
-        Ok(PullResult {
-            reference: reference.canonical_name(),
-            manifest_digest,
-            config_digest,
-            layer_digests,
-        })
+        let index: ImageIndex = serde_json::from_slice(&manifest_bytes)?;
+        let platform = current_platform();
+        let child_digest = ContentDigest::parse(&select_platform(&index, &platform)?.digest)?;
+        progress(&format!(
+            "Selected platform {} → {child_digest}",
+            platform_str(&platform)
+        ));
+        let child_ref = Reference {
+            digest: Some(child_digest.clone()),
+            tag: None,
+            ..reference.clone()
+        };
+        let (child_bytes, _, child_media_type) =
+            self.fetch_manifest(store, &child_ref, progress)?;
+        if is_index(&child_media_type) {
+            return Err(RegistryError::Msg(
+                "nested image index is not supported".into(),
+            ));
+        }
+        self.store_image(store, &reference, &child_bytes, &child_digest, progress)
     }
 
-    fn materialize_manifest(
+    /// Fetch whatever config and layers of the manifest are not stored yet,
+    /// then record the manifest in `index.json` and tag it.
+    fn store_image(
         &self,
         store: &ImageStore,
         reference: &Reference,
         manifest_bytes: &[u8],
         manifest_digest: &ContentDigest,
         progress: &mut dyn FnMut(&str),
-    ) -> Result<(ContentDigest, ContentDigest, Vec<ContentDigest>), RegistryError> {
+    ) -> Result<PullResult, RegistryError> {
         let manifest: ImageManifest = serde_json::from_slice(manifest_bytes)?;
         let config_digest = ContentDigest::parse(&manifest.config.digest)?;
         if !store.has_blob(&config_digest) {
             progress(&format!("Pulling config {config_digest}"));
-            self.fetch_blob(store, reference, &config_digest, progress)?;
+            self.fetch_blob(store, reference, &config_digest)?;
         }
 
-        let mut layer_digests = Vec::new();
+        let layer_count = manifest.layers.len();
+        let mut layer_digests = Vec::with_capacity(layer_count);
         for (i, layer) in manifest.layers.iter().enumerate() {
-            let dig = ContentDigest::parse(&layer.digest)?;
-            if store.has_blob(&dig) {
-                progress(&format!(
-                    "Layer {}/{} {dig} (cached)",
-                    i + 1,
-                    manifest.layers.len()
-                ));
+            let digest = ContentDigest::parse(&layer.digest)?;
+            let position = i + 1;
+            if store.has_blob(&digest) {
+                progress(&format!("Layer {position}/{layer_count} {digest} (cached)"));
             } else {
-                progress(&format!(
-                    "Pulling layer {}/{} {dig}",
-                    i + 1,
-                    manifest.layers.len()
-                ));
-                self.fetch_blob(store, reference, &dig, progress)?;
+                progress(&format!("Pulling layer {position}/{layer_count} {digest}"));
+                self.fetch_blob(store, reference, &digest)?;
             }
-            layer_digests.push(dig);
+            layer_digests.push(digest);
         }
 
-        // Ensure manifest blob present (already stored by fetch_manifest).
+        // fetch_manifest stored the manifest under the digest the registry
+        // reported; storing it under `manifest_digest` checks the two agree.
         if !store.has_blob(manifest_digest) {
             store.put_blob_bytes(Some(manifest_digest), manifest_bytes)?;
         }
@@ -169,44 +155,42 @@ impl RegistryClient {
         })?;
         store.tag(&reference.canonical_name(), manifest_digest)?;
 
-        Ok((manifest_digest.clone(), config_digest, layer_digests))
+        Ok(PullResult {
+            reference: reference.canonical_name(),
+            manifest_digest: manifest_digest.clone(),
+            config_digest,
+            layer_digests,
+        })
     }
 
+    /// The manifest `reference` names, with its digest and media type, stored
+    /// in `store` on the way. A digest reference already in the store is not
+    /// fetched again.
     fn fetch_manifest(
         &self,
         store: &ImageStore,
         reference: &Reference,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(Vec<u8>, ContentDigest, String), RegistryError> {
-        if let Some(d) = &reference.digest
-            && store.has_blob(d)
+        if let Some(digest) = &reference.digest
+            && store.has_blob(digest)
         {
-            let bytes = store.read_blob(d)?;
-            let mt = sniff_media_type(&bytes);
-            return Ok((bytes, d.clone(), mt));
+            let bytes = store.read_blob(digest)?;
+            let media_type = sniff_media_type(&bytes);
+            return Ok((bytes, digest.clone(), media_type));
         }
 
-        let url = format!(
-            "{scheme}://{host}/v2/{repo}/manifests/{reference}",
-            scheme = self.scheme_for(reference),
-            host = self.pull_host(reference),
-            repo = reference.repository,
-            reference = reference.reference(),
-        );
+        let url = self.url(reference, "manifests", &reference.reference());
         progress(&format!("GET {url}"));
-        let (bytes, digest, media_type) = self.authorized_get_bytes(reference, &url, ACCEPT)?;
-        let digest = match digest {
-            Some(d) => d,
-            None => {
-                let (d, _) = store.put_blob_bytes(None, &bytes)?;
-                d
-            }
+        let (bytes, header_digest, media_type) = self.get(&url, MANIFEST_ACCEPT)?;
+        let digest = match header_digest {
+            Some(digest) => digest,
+            None => store.put_blob_bytes(None, &bytes)?.0,
         };
-        if !store.has_blob(&digest) {
-            store.put_blob_bytes(Some(&digest), &bytes)?;
+        if store.has_blob(&digest) {
+            store.read_blob(&digest)?;
         } else {
-            // verify already on disk
-            let _ = store.read_blob(&digest)?;
+            store.put_blob_bytes(Some(&digest), &bytes)?;
         }
         Ok((bytes, digest, media_type))
     }
@@ -216,18 +200,22 @@ impl RegistryClient {
         store: &ImageStore,
         reference: &Reference,
         digest: &ContentDigest,
-        _progress: &mut dyn FnMut(&str),
     ) -> Result<(), RegistryError> {
-        let url = format!(
-            "{scheme}://{host}/v2/{repo}/blobs/{digest}",
-            scheme = self.scheme_for(reference),
-            host = self.pull_host(reference),
-            repo = reference.repository,
-            digest = digest.as_str(),
-        );
-        let (bytes, _hdr_digest, _) = self.authorized_get_bytes(reference, &url, "*/*")?;
+        let url = self.url(reference, "blobs", &digest.as_str());
+        let (bytes, _, _) = self.get(&url, "*/*")?;
         store.put_blob_bytes(Some(digest), &bytes)?;
         Ok(())
+    }
+
+    /// `<scheme>://<host>/v2/<repository>/<kind>/<name>` for `reference`,
+    /// going through a configured mirror.
+    fn url(&self, reference: &Reference, kind: &str, name: &str) -> String {
+        format!(
+            "{}://{}/v2/{}/{kind}/{name}",
+            self.scheme_for(reference),
+            self.pull_host(reference),
+            reference.repository,
+        )
     }
 
     fn pull_host<'a>(&'a self, reference: &'a Reference) -> &'a str {
@@ -240,8 +228,7 @@ impl RegistryClient {
 
     fn scheme_for(&self, reference: &Reference) -> &'static str {
         let host = self.pull_host(reference);
-        if self.insecure
-            || self.registries.insecure.iter().any(|h| h == "*")
+        if self.registries.insecure.iter().any(|h| h == "*")
             || self.registries.is_insecure(host)
             || self.registries.is_insecure(&reference.registry)
         {
@@ -251,52 +238,42 @@ impl RegistryClient {
         }
     }
 
-    fn authorized_get_bytes(
+    /// GET `url`, answering one bearer-token challenge if the registry
+    /// replies 401. Returns the body, the digest the registry claims for it
+    /// in `Docker-Content-Digest` (not verified here) and the media type.
+    fn get(
         &self,
-        reference: &Reference,
         url: &str,
         accept: &str,
     ) -> Result<(Vec<u8>, Option<ContentDigest>, String), RegistryError> {
-        let mut req = self.agent.get(url).header("Accept", accept);
-        if let Some((u, p)) = &self.auth.basic {
-            req = req.header("Authorization", basic_header(u, p));
+        let mut request = self.agent.get(url).header("Accept", accept);
+        if let Some((user, password)) = &self.auth.basic {
+            request = request.header("Authorization", basic_header(user, password));
         }
-
-        let resp = req.call().map_err(RegistryError::from_ureq)?;
-        let resp = if resp.status() == ureq::http::StatusCode::UNAUTHORIZED {
-            let www = header_str(&resp, "www-authenticate").unwrap_or("");
-            let challenge = parse_www_authenticate(www);
+        let mut resp = request.call().map_err(RegistryError::from_ureq)?;
+        if resp.status() == ureq::http::StatusCode::UNAUTHORIZED {
+            let challenge =
+                parse_www_authenticate(header_str(&resp, "www-authenticate").unwrap_or(""));
             let token = fetch_bearer_token(&self.agent, &challenge, self.auth.basic.as_ref())?;
-            self.agent
+            resp = self
+                .agent
                 .get(url)
                 .header("Accept", accept)
                 .header("Authorization", format!("Bearer {token}"))
                 .call()
-                .map_err(RegistryError::from_ureq)?
-        } else {
-            resp
-        };
+                .map_err(RegistryError::from_ureq)?;
+        }
         let mut resp = RegistryError::check_status(resp)?;
 
-        let media_type = header_str(&resp, "content-type")
-            .unwrap_or("application/octet-stream")
-            .split(';')
-            .next()
-            .unwrap_or("application/octet-stream")
-            .trim()
-            .to_string();
-        let docker_digest =
+        let media_type = media_type(&resp);
+        let claimed_digest =
             header_str(&resp, "docker-content-digest").and_then(|s| ContentDigest::parse(s).ok());
-
         let mut bytes = Vec::new();
         resp.body_mut()
             .as_reader()
             .read_to_end(&mut bytes)
             .map_err(|e| RegistryError::Http(e.to_string()))?;
-
-        // Scope check: repository path must match for docker hub library images.
-        let _ = reference;
-        Ok((bytes, docker_digest, media_type))
+        Ok((bytes, claimed_digest, media_type))
     }
 }
 
@@ -336,7 +313,7 @@ struct IndexManifest {
     size: Option<i64>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize)]
 struct Platform {
     #[serde(default)]
     architecture: String,
@@ -359,25 +336,34 @@ fn header_str<'a>(resp: &'a ureq::http::Response<ureq::Body>, name: &str) -> Opt
     resp.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
+/// `Content-Type` without parameters (`; charset=…`).
+fn media_type(resp: &ureq::http::Response<ureq::Body>) -> String {
+    header_str(resp, "content-type")
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .unwrap_or("application/octet-stream")
+        .to_string()
+}
+
 fn is_index(media_type: &str) -> bool {
     media_type == MEDIA_OCI_INDEX || media_type == MEDIA_MANIFEST_LIST
 }
 
+/// Media type of a stored manifest, which has no `Content-Type` to go by:
+/// an index lists `manifests`, anything else is treated as an image manifest.
 fn sniff_media_type(bytes: &[u8]) -> String {
-    if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
-        if v.get("manifests").is_some() {
-            return MEDIA_OCI_INDEX.to_string();
-        }
-        if v.get("layers").is_some() {
-            return MEDIA_OCI_MANIFEST.to_string();
-        }
+    let is_index = serde_json::from_slice::<Value>(bytes)
+        .is_ok_and(|manifest| manifest.get("manifests").is_some());
+    if is_index {
+        MEDIA_OCI_INDEX.to_string()
+    } else {
+        MEDIA_OCI_MANIFEST.to_string()
     }
-    MEDIA_OCI_MANIFEST.to_string()
 }
 
+/// This host as an OCI platform (Go architecture names).
 fn current_platform() -> Platform {
-    let architecture = std::env::consts::ARCH;
-    let architecture = match architecture {
+    let architecture = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         other => other,
@@ -396,37 +382,28 @@ fn platform_str(p: &Platform) -> String {
     }
 }
 
-fn select_platform(index: &ImageIndex, want: &Platform) -> Result<IndexManifest, RegistryError> {
-    let mut fallback: Option<&IndexManifest> = None;
-    for m in &index.manifests {
-        let Some(p) = &m.platform else {
-            continue;
-        };
-        if p.os == "unknown" || p.architecture == "unknown" {
-            continue;
-        }
-        if p.os == want.os
-            && p.architecture == want.architecture
-            && (want.variant.is_none() || want.variant == p.variant)
-        {
-            return Ok(IndexManifest {
-                digest: m.digest.clone(),
-                platform: m.platform.clone(),
-                media_type: m.media_type.clone(),
-                size: m.size,
-            });
-        }
-        if fallback.is_none() && p.os == want.os {
-            fallback = Some(m);
-        }
-    }
-    if let Some(m) = fallback {
-        return Ok(IndexManifest {
-            digest: m.digest.clone(),
-            platform: m.platform.clone(),
-            media_type: m.media_type.clone(),
-            size: m.size,
-        });
-    }
-    Err(RegistryError::NoPlatformMatch)
+/// The entry of `index` for `want`: an exact os / architecture (/ variant)
+/// match, else the first entry for the same os. Entries without a platform
+/// or with an `unknown` one (attestation manifests) are never chosen.
+fn select_platform<'a>(
+    index: &'a ImageIndex,
+    want: &Platform,
+) -> Result<&'a IndexManifest, RegistryError> {
+    let candidates = || {
+        index.manifests.iter().filter_map(|manifest| {
+            let platform = manifest.platform.as_ref()?;
+            let known = platform.os != "unknown" && platform.architecture != "unknown";
+            known.then_some((manifest, platform))
+        })
+    };
+    let exact = |platform: &Platform| {
+        platform.os == want.os
+            && platform.architecture == want.architecture
+            && (want.variant.is_none() || want.variant == platform.variant)
+    };
+    candidates()
+        .find(|(_, platform)| exact(platform))
+        .or_else(|| candidates().find(|(_, platform)| platform.os == want.os))
+        .map(|(manifest, _)| manifest)
+        .ok_or(RegistryError::NoPlatformMatch)
 }

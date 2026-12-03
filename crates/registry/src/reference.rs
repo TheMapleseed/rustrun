@@ -24,6 +24,9 @@ pub struct Reference {
 }
 
 impl Reference {
+    /// Parse `[registry/]repository[:tag|@digest]` the way Docker does: no
+    /// registry means `docker.io`, a single-component name there gets
+    /// `library/`, and no tag means `latest`.
     pub fn parse(input: &str) -> Result<Self, ReferenceError> {
         let input = input.trim();
         if input.is_empty() {
@@ -86,14 +89,13 @@ fn split_name_tag_digest(
         return Ok((name, None, Some(digest)));
     }
 
-    // Find a tag separator: last ':' where the right side looks like a tag and
-    // the left side is not solely `host:port`.
-    if let Some(idx) = input.rfind(':') {
-        let name = &input[..idx];
-        let tag = &input[idx + 1..];
-        if is_tag(tag) && !is_host_port(name) {
-            return Ok((name, Some(tag.to_string()), None));
-        }
+    // The tag follows the last ':', unless that ':' is the port of a bare
+    // `host:port` (then there is no tag).
+    if let Some((name, tag)) = input.rsplit_once(':')
+        && is_tag(tag)
+        && !is_host_port(name)
+    {
+        return Ok((name, Some(tag.to_string()), None));
     }
 
     Ok((input, Some("latest".into()), None))
@@ -105,8 +107,9 @@ fn is_tag(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+/// Whether `name` is only a registry (`localhost`, `registry.local:5000`)
+/// with no repository path after it.
 fn is_host_port(name: &str) -> bool {
-    // `localhost:5000` or `registry.local:5000` with no repository path.
     !name.contains('/')
         && (name == "localhost"
             || name.contains('.')
@@ -115,37 +118,33 @@ fn is_host_port(name: &str) -> bool {
                 .is_some_and(|(_, p)| p.chars().all(|c| c.is_ascii_digit())))
 }
 
+/// Split `name` into registry and repository. Without a leading host the
+/// registry is `docker.io`; a host with no repository after it is invalid.
 fn split_registry_repo(name: &str) -> Result<(String, String), ReferenceError> {
-    let parts: Vec<&str> = name.split('/').collect();
-    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+    if name.split('/').any(str::is_empty) {
         return Err(ReferenceError::Invalid(name.to_string()));
     }
-
-    let first = parts[0];
-    let has_registry = first.contains('.') || first.contains(':') || first == "localhost";
-
-    if has_registry {
-        if parts.len() < 2 {
-            return Err(ReferenceError::Invalid(name.to_string()));
+    match name.split_once('/') {
+        Some((host, repository)) if looks_like_host(host) => {
+            Ok((normalize_registry(host), repository.to_string()))
         }
-        let registry = normalize_registry(first.to_string());
-        let repository = parts[1..].join("/");
-        return Ok((registry, repository));
+        Some(_) => Ok(("docker.io".into(), name.to_string())),
+        None if looks_like_host(name) => Err(ReferenceError::Invalid(name.to_string())),
+        None => Ok(("docker.io".into(), format!("library/{name}"))),
     }
-
-    let repository = if parts.len() == 1 {
-        format!("library/{}", parts[0])
-    } else {
-        parts.join("/")
-    };
-    Ok(("docker.io".into(), repository))
 }
 
-fn normalize_registry(registry: String) -> String {
-    if registry == "index.docker.io" || registry == "registry-1.docker.io" {
-        "docker.io".into()
-    } else {
-        registry
+/// A name component is a registry host when it has a `.` or a `:` port, or
+/// is `localhost`; repository components never do.
+fn looks_like_host(component: &str) -> bool {
+    component.contains('.') || component.contains(':') || component == "localhost"
+}
+
+/// Docker Hub's other host names all mean `docker.io`.
+fn normalize_registry(registry: &str) -> String {
+    match registry {
+        "index.docker.io" | "registry-1.docker.io" => "docker.io".into(),
+        other => other.to_string(),
     }
 }
 
@@ -178,6 +177,23 @@ mod tests {
         .unwrap();
         assert!(r.digest.is_some());
         assert!(r.canonical_name().contains('@'));
+    }
+
+    #[test]
+    fn registry_and_repository_split() {
+        let r = Reference::parse("library/alpine").unwrap();
+        assert_eq!(
+            (r.registry.as_str(), r.repository.as_str()),
+            ("docker.io", "library/alpine")
+        );
+        let r = Reference::parse("index.docker.io/foo/bar").unwrap();
+        assert_eq!(
+            (r.registry.as_str(), r.repository.as_str()),
+            ("docker.io", "foo/bar")
+        );
+        for bad in ["localhost", "ghcr.io", "foo//bar", "/foo", "foo/"] {
+            assert!(Reference::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
