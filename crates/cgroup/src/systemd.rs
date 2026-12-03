@@ -9,11 +9,50 @@ use crate::mode::CgroupError;
 #[cfg(feature = "systemd")]
 use crate::resources::{convert_shares_to_weight, parse_cpu_max, update_cgroup_resources};
 use crun_oci_spec::LinuxResources;
+#[cfg(feature = "systemd")]
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy, Variant, proxy::SignalStream};
 
 /// C `SYSTEMD_MISSING_PROPERTIES_DIR` under the runtime run directory
 /// (`libcrun_get_state_directory(state_root, NULL)` → run root).
 #[cfg(feature = "systemd")]
 const SYSTEMD_MISSING_PROPERTIES_DIR: &str = ".cache/systemd-missing-properties";
+
+#[cfg(feature = "systemd")]
+fn ov<'a, T: Into<Variant<'a>>>(v: T) -> Result<OwnedVariant, CgroupError> {
+    OwnedVariant::try_from(v.into())
+        .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
+}
+
+/// Open the system (or, for rootless, the session) bus and a proxy for the
+/// systemd manager. Must run inside the same `zbus::block_on` as every use
+/// of the returned proxy: the connection only makes progress while it runs.
+#[cfg(feature = "systemd")]
+async fn systemd_manager(user: bool) -> Result<Proxy<'static>, CgroupError> {
+    let conn = if user {
+        Connection::session().await
+    } else {
+        Connection::system().await
+    }
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
+    Proxy::new_owned(
+        conn,
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+    )
+    .await
+    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))
+}
+
+/// Subscribe to `JobRemoved` (C `systemd_check_job_status_setup`). Call it
+/// before the method that queues the job so its completion cannot be missed.
+#[cfg(feature = "systemd")]
+async fn job_removed_signals(proxy: &Proxy<'static>) -> Result<SignalStream<'static>, CgroupError> {
+    proxy
+        .receive_signal("JobRemoved")
+        .await
+        .map_err(|e| CgroupError::Message(format!("sd-bus match signal: {e}")))
+}
 
 /// Resolve systemd scope and slice names from OCI `cgroupsPath` / id.
 pub fn scope_and_slice(id: &str, cgroups_path: Option<&str>, user_slice: bool) -> (String, String) {
@@ -158,78 +197,50 @@ pub fn enter_systemd(
     annotations: Option<&HashMap<String, Option<String>>>,
     state_dir: Option<&Path>,
 ) -> Result<SystemdCgroupStatus, CgroupError> {
-    use zbus::blocking::Connection;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-
     let (scope, slice) = scope_and_slice(id, cgroups_path, user);
     let missing = load_missing_properties(state_dir);
-    let conn = if user {
-        Connection::session()
-    } else {
-        Connection::system()
-    }
-    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
 
-    let proxy = zbus::blocking::Proxy::new(
-        &conn,
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-    )
-    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
+    let devices_via_bpf = zbus::block_on(async {
+        let proxy = systemd_manager(user).await?;
 
-    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
-        OwnedValue::try_from(v.into())
-            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
-    }
+        let mut props: Vec<(String, OwnedVariant)> = vec![
+            ("Slice".into(), ov(slice.as_str())?),
+            ("Description".into(), ov("libcrun container")?),
+            ("DefaultDependencies".into(), ov(false)?),
+            ("Delegate".into(), ov(true)?),
+            ("CPUAccounting".into(), ov(true)?),
+            ("MemoryAccounting".into(), ov(true)?),
+            ("IOAccounting".into(), ov(true)?),
+            ("TasksAccounting".into(), ov(true)?),
+            ("PIDs".into(), ov(vec![pid as u32])?),
+        ];
+        append_resource_props(&mut props, resources, &missing)?;
+        let devices_via_bpf = append_device_props(&mut props, &scope, resources, &missing, false)?;
+        append_annotation_props(&mut props, annotations)?;
+        let aux: Vec<(&str, Vec<(&str, OwnedVariant)>)> = Vec::new();
 
-    let mut owned_props: Vec<(String, OwnedValue)> = vec![
-        ("Slice".into(), ov(slice.as_str())?),
-        ("Description".into(), ov("libcrun container")?),
-        ("DefaultDependencies".into(), ov(false)?),
-        ("Delegate".into(), ov(true)?),
-        ("CPUAccounting".into(), ov(true)?),
-        ("MemoryAccounting".into(), ov(true)?),
-        ("IOAccounting".into(), ov(true)?),
-        ("TasksAccounting".into(), ov(true)?),
-        ("PIDs".into(), ov(vec![pid as u32])?),
-    ];
+        let job_removed = job_removed_signals(&proxy).await?;
+        let mut job_removed = std::pin::pin!(job_removed);
 
-    append_resource_props(&mut owned_props, resources, &missing)?;
-    let devices_via_bpf =
-        append_device_props(&mut owned_props, &scope, resources, &missing, false)?;
-    append_annotation_props(&mut owned_props, annotations)?;
+        let job: OwnedObjectPath = proxy
+            .call(
+                "StartTransientUnit",
+                &(scope.as_str(), "fail", &props, &aux),
+            )
+            .await
+            .map_err(|e| {
+                // C `sd-bus call: %s` (D-Bus error message / name).
+                let msg = format!("sd-bus call: {e}");
+                maybe_register_missing_property(state_dir, &msg);
+                CgroupError::Message(msg)
+            })?;
 
-    // Keep OwnedValues alive for the duration of the call.
-    let props: Vec<(&str, Value<'_>)> = owned_props
-        .iter()
-        .map(|(k, v)| {
-            let value = Value::try_from(v)
-                .map_err(|e| CgroupError::Message(format!("systemd property clone: {e}")))?;
-            Ok((k.as_str(), value))
-        })
-        .collect::<Result<Vec<_>, CgroupError>>()?;
-    let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
-
-    // Subscribe before the call so the completion signal cannot be missed
-    // (C `systemd_check_job_status_setup`).
-    let mut job_removed = proxy
-        .receive_signal("JobRemoved")
-        .map_err(|e| CgroupError::Message(format!("sd-bus match signal: {e}")))?;
-
-    let job: OwnedObjectPath = proxy
-        .call("StartTransientUnit", &(scope.as_str(), "fail", props, aux))
-        .map_err(|e| {
-            // C `sd-bus call: %s` (D-Bus error message / name).
-            let msg = format!("sd-bus call: {e}");
-            maybe_register_missing_property(state_dir, &msg);
-            CgroupError::Message(msg)
-        })?;
-
-    // `StartTransientUnit` only queues a job. Until it finishes the pid has
-    // not been moved into the scope yet, so reading its cgroup now would
-    // return the caller's own cgroup (and a later kill would take that down).
-    wait_for_job(&mut job_removed, job.as_str(), "creating")?;
+        // `StartTransientUnit` only queues a job. Until it finishes the pid has
+        // not been moved into the scope yet, so reading its cgroup now would
+        // return the caller's own cgroup (and a later kill would take that down).
+        wait_for_job(job_removed.as_mut(), job.as_str(), "creating").await?;
+        Ok::<_, CgroupError>(devices_via_bpf)
+    })?;
 
     let mut path = read_unified_cgroup_for_pid(pid).unwrap_or_else(|| format!("/{scope}"));
     if let Some(sub) = subgroup.filter(|s| !s.is_empty() && *s != ".") {
@@ -290,19 +301,12 @@ pub fn enter_systemd(
 /// gate: do not touch device policy on memory/CPU-only updates).
 #[cfg(all(feature = "systemd", target_os = "linux"))]
 fn append_device_props(
-    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    props: &mut Vec<(String, OwnedVariant)>,
     scope: &str,
     resources: Option<&LinuxResources>,
     missing: &[String],
     is_update: bool,
 ) -> Result<bool, CgroupError> {
-    use zbus::zvariant::{OwnedValue, Value};
-
-    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
-        OwnedValue::try_from(v.into())
-            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
-    }
-
     let Some(res) = resources else {
         return Ok(false);
     };
@@ -344,7 +348,7 @@ fn append_device_props(
 
 #[cfg(all(feature = "systemd", not(target_os = "linux")))]
 fn append_device_props(
-    _props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    _props: &mut Vec<(String, OwnedVariant)>,
     _scope: &str,
     _resources: Option<&LinuxResources>,
     _missing: &[String],
@@ -377,15 +381,8 @@ fn can_use_bpf_program(missing: &[String]) -> Result<bool, CgroupError> {
 #[cfg(all(feature = "systemd", target_os = "linux"))]
 fn append_device_allow_props(
     devices: &[crun_oci_spec::LinuxDeviceCgroup],
-    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    props: &mut Vec<(String, OwnedVariant)>,
 ) -> Result<(), CgroupError> {
-    use zbus::zvariant::{OwnedValue, Value};
-
-    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
-        OwnedValue::try_from(v.into())
-            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
-    }
-
     if device_list_allows_all(devices) {
         props.push(("DevicePolicy".into(), ov("auto")?));
         let empty: Vec<(String, String)> = Vec::new();
@@ -499,17 +496,10 @@ const DEFAULT_CPU_QUOTA_PERIOD: u64 = 100_000;
 /// C `append_cpu_quota` — `CPUQuotaPeriodUSec` / `CPUQuotaPerSecUSec`.
 #[cfg(feature = "systemd")]
 fn append_cpu_quota(
-    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    props: &mut Vec<(String, OwnedVariant)>,
     missing: &[String],
     resources: &LinuxResources,
 ) -> Result<(), CgroupError> {
-    use zbus::zvariant::{OwnedValue, Value};
-
-    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
-        OwnedValue::try_from(v.into())
-            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
-    }
-
     let mut period = resources.cpu.as_ref().and_then(|c| c.period).unwrap_or(0);
     let mut quota = resources.cpu.as_ref().and_then(|c| c.quota).unwrap_or(0);
 
@@ -548,19 +538,12 @@ fn append_cpu_quota(
 
 #[cfg(feature = "systemd")]
 fn append_resource_props(
-    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    props: &mut Vec<(String, OwnedVariant)>,
     resources: Option<&LinuxResources>,
     missing: &[String],
 ) -> Result<(), CgroupError> {
-    use zbus::zvariant::{OwnedValue, Value};
-
-    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
-        OwnedValue::try_from(v.into())
-            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
-    }
-
     fn push_u64(
-        props: &mut Vec<(String, OwnedValue)>,
+        props: &mut Vec<(String, OwnedVariant)>,
         missing: &[String],
         name: &str,
         value: u64,
@@ -859,7 +842,7 @@ fn cpu_weight(resources: &LinuxResources) -> Result<Option<u64>, CgroupError> {
 /// Parse `org.systemd.property.*` annotations (C `append_systemd_annotation`).
 #[cfg(feature = "systemd")]
 fn append_annotation_props(
-    props: &mut Vec<(String, zbus::zvariant::OwnedValue)>,
+    props: &mut Vec<(String, OwnedVariant)>,
     annotations: Option<&HashMap<String, Option<String>>>,
 ) -> Result<(), CgroupError> {
     let Some(annotations) = annotations else {
@@ -887,14 +870,7 @@ fn append_annotation_props(
 fn parse_systemd_annotation(
     name: &str,
     value: &str,
-) -> Result<(String, zbus::zvariant::OwnedValue), CgroupError> {
-    use zbus::zvariant::{OwnedValue, Value};
-
-    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
-        OwnedValue::try_from(v.into())
-            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
-    }
-
+) -> Result<(String, OwnedVariant), CgroupError> {
     let value = value.trim_start();
     let mut prop_name = name.to_string();
     let mut factor: f64 = 1.0;
@@ -978,12 +954,7 @@ enum AnnotationKind {
 }
 
 #[cfg(feature = "systemd")]
-fn parse_typed(raw: &str, kind: AnnotationKind) -> Result<zbus::zvariant::OwnedValue, CgroupError> {
-    use zbus::zvariant::{OwnedValue, Value};
-    fn ov<'a, T: Into<Value<'a>>>(v: T) -> Result<OwnedValue, CgroupError> {
-        OwnedValue::try_from(v.into())
-            .map_err(|e| CgroupError::Message(format!("systemd property: {e}")))
-    }
+fn parse_typed(raw: &str, kind: AnnotationKind) -> Result<OwnedVariant, CgroupError> {
     match kind {
         AnnotationKind::U64 => ov(raw
             .parse::<u64>()
@@ -1054,9 +1025,6 @@ pub fn update_systemd_resources(
     user: bool,
     state_dir: Option<&Path>,
 ) -> Result<(), CgroupError> {
-    use zbus::blocking::Connection;
-    use zbus::zvariant::{OwnedValue, Value};
-
     if scope.is_empty() {
         return Err(CgroupError::Message(
             "systemd update requires a scope name".into(),
@@ -1064,43 +1032,25 @@ pub fn update_systemd_resources(
     }
 
     let missing = load_missing_properties(state_dir);
-    let conn = if user {
-        Connection::session()
-    } else {
-        Connection::system()
-    }
-    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
+    let devices_via_bpf = zbus::block_on(async {
+        let proxy = systemd_manager(user).await?;
 
-    let proxy = zbus::blocking::Proxy::new(
-        &conn,
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-    )
-    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
+        let mut props: Vec<(String, OwnedVariant)> = Vec::new();
+        append_resource_props(&mut props, Some(resources), &missing)?;
+        let devices_via_bpf =
+            append_device_props(&mut props, scope, Some(resources), &missing, true)?;
 
-    let mut owned_props: Vec<(String, OwnedValue)> = Vec::new();
-    append_resource_props(&mut owned_props, Some(resources), &missing)?;
-    let devices_via_bpf =
-        append_device_props(&mut owned_props, scope, Some(resources), &missing, true)?;
-
-    // Runtime=true: apply immediately (C `sb` append with 1).
-    let props: Vec<(&str, Value<'_>)> = owned_props
-        .iter()
-        .map(|(k, v)| {
-            let value = Value::try_from(v)
-                .map_err(|e| CgroupError::Message(format!("systemd property clone: {e}")))?;
-            Ok((k.as_str(), value))
-        })
-        .collect::<Result<Vec<_>, CgroupError>>()?;
-
-    let _: () = proxy
-        .call("SetUnitProperties", &(scope, true, props))
-        .map_err(|e| {
-            let msg = format!("sd-bus call: {e}");
-            maybe_register_missing_property(state_dir, &msg);
-            CgroupError::Message(msg)
-        })?;
+        // Runtime=true: apply immediately (C `sb` append with 1).
+        let _: () = proxy
+            .call("SetUnitProperties", &(scope, true, &props))
+            .await
+            .map_err(|e| {
+                let msg = format!("sd-bus call: {e}");
+                maybe_register_missing_property(state_dir, &msg);
+                CgroupError::Message(msg)
+            })?;
+        Ok::<_, CgroupError>(devices_via_bpf)
+    })?;
 
     if !cgroup_path.is_empty() {
         if devices_via_bpf {
@@ -1120,47 +1070,34 @@ pub fn destroy_systemd_scope(scope: &str, user: bool) -> Result<(), CgroupError>
     if scope.is_empty() {
         return Ok(());
     }
-    use zbus::blocking::Connection;
-    use zbus::zvariant::OwnedObjectPath;
 
-    let conn = if user {
-        Connection::session()
-    } else {
-        Connection::system()
-    }
-    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
+    zbus::block_on(async {
+        let proxy = systemd_manager(user).await?;
 
-    let proxy = zbus::blocking::Proxy::new(
-        &conn,
-        "org.freedesktop.systemd1",
-        "/org/freedesktop/systemd1",
-        "org.freedesktop.systemd1.Manager",
-    )
-    .map_err(|e| CgroupError::Message(format!("cannot open sd-bus: {e}")))?;
-
-    let job_removed = proxy
-        .receive_signal("JobRemoved")
-        .map_err(|e| CgroupError::Message(format!("sd-bus match signal: {e}")));
-    let stop_result = proxy.call("StopUnit", &(scope, "replace"));
-    // C unlinks the BPF pin after StopUnit regardless of stop errors.
-    #[cfg(target_os = "linux")]
-    crate::devices_ebpf::unlink_bpfprog_for_scope(scope);
-    let job: OwnedObjectPath =
-        stop_result.map_err(|e| CgroupError::Message(format!("sd-bus call: {e}")))?;
-    wait_for_job(&mut job_removed?, job.as_str(), "removing")
+        let job_removed = job_removed_signals(&proxy).await;
+        let stop_result = proxy
+            .call::<_, _, OwnedObjectPath>("StopUnit", &(scope, "replace"))
+            .await;
+        // C unlinks the BPF pin after StopUnit regardless of stop errors.
+        #[cfg(target_os = "linux")]
+        crate::devices_ebpf::unlink_bpfprog_for_scope(scope);
+        let job = stop_result.map_err(|e| CgroupError::Message(format!("sd-bus call: {e}")))?;
+        let mut job_removed = std::pin::pin!(job_removed?);
+        wait_for_job(job_removed.as_mut(), job.as_str(), "removing").await
+    })
 }
 
-/// Block until systemd reports the given job finished (C
+/// Wait until systemd reports the given job finished (C
 /// `systemd_check_job_status`). Any result other than `done` is an error.
 #[cfg(feature = "systemd")]
-fn wait_for_job(
-    signals: &mut impl Iterator<Item = zbus::Message>,
+async fn wait_for_job(
+    mut signals: std::pin::Pin<&mut SignalStream<'static>>,
     job: &str,
     op: &str,
 ) -> Result<(), CgroupError> {
-    use zbus::zvariant::OwnedObjectPath;
+    use futures_core::Stream;
 
-    for msg in signals {
+    while let Some(msg) = std::future::poll_fn(|cx| signals.as_mut().poll_next(cx)).await {
         let Ok((_id, path, unit, result)) = msg
             .body()
             .deserialize::<(u32, OwnedObjectPath, String, String)>()
