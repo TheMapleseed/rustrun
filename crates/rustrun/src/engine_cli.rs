@@ -48,9 +48,9 @@ pub fn dispatch(ctx: &mut RuntimeContext, cmd: &str, args: &[String]) -> Option<
         "ps" if is_engine_ps(args) => Some(cmd_ps(args)),
         "logs" => Some(cmd_logs(args)),
         "stop" => Some(cmd_stop(ctx, args)),
-        "kill" if is_engine_name(args) => Some(cmd_kill(ctx, args)),
+        "kill" if is_engine_name(ctx, args) => Some(cmd_kill(ctx, args)),
         "rename" => Some(cmd_rename(args)),
-        "exec" if is_engine_name(args) => Some(cmd_exec(ctx, args)),
+        "exec" if is_engine_name(ctx, args) => Some(cmd_exec(ctx, args)),
         "rm" => Some(cmd_rm(ctx, args)),
         "volume" => Some(cmd_volume(args)),
         "compose" => Some(cmd_compose(ctx, args)),
@@ -60,34 +60,63 @@ pub fn dispatch(ctx: &mut RuntimeContext, cmd: &str, args: &[String]) -> Option<
     }
 }
 
-fn is_engine_name(args: &[String]) -> bool {
+/// Options of OCI `kill` / `exec` (and the engine forms) that consume the
+/// next argument, so their value is never mistaken for the container name.
+const VALUE_OPTIONS: &[&str] = &[
+    "-s",
+    "--signal",
+    "-c",
+    "--cap",
+    "-e",
+    "--env",
+    "-p",
+    "--process",
+    "-u",
+    "--user",
+    "-w",
+    "--workdir",
+    "--cwd",
+    "--apparmor",
+    "--process-label",
+    "--pid-file",
+    "--console-socket",
+    "--preserve-fds",
+    "--cgroup",
+];
+
+/// First positional argument of a `kill` / `exec` command line.
+fn container_name_arg(args: &[String]) -> Option<&str> {
     let mut i = 0;
-    let mut name = None;
     while i < args.len() {
-        match args[i].as_str() {
-            "-s" | "--signal" => i += 2,
-            s if s.starts_with("--signal=")
-                || s == "-a"
-                || s == "--all"
-                || s == "-t"
-                || s == "--tty"
-                || s == "-i"
-                || s == "--interactive"
-                || s == "-it"
-                || s == "-ti" =>
-            {
-                i += 1;
-            }
-            s if s.starts_with('-') => i += 1,
-            _ => {
-                name = Some(args[i].as_str());
-                break;
-            }
+        let a = args[i].as_str();
+        if a == "--" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if VALUE_OPTIONS.contains(&a) {
+            i += 2;
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(a);
         }
     }
-    let Some(name) = name else {
+    None
+}
+
+/// Route `kill` / `exec` to the engine only for an engine container that is
+/// not also an OCI container id: OCI callers (Podman, containerd, CRI-O)
+/// always get crun semantics.
+fn is_engine_name(ctx: &RuntimeContext, args: &[String]) -> bool {
+    let Some(name) = container_name_arg(args) else {
         return false;
     };
+    let oci_exists = ctx
+        .store()
+        .state_dir(name)
+        .is_ok_and(|d| d.symlink_metadata().is_ok());
+    if oci_exists {
+        return false;
+    }
     rustrun_engine::ContainerStore::open(default_store_root())
         .and_then(|s| s.load(name).map(|_| ()))
         .is_ok()
@@ -1139,4 +1168,45 @@ fn resolve_tag_name(name: &str) -> String {
     rustrun_engine::Reference::parse(name)
         .map(|r| r.canonical_name())
         .unwrap_or_else(|_| name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(s: &[&str]) -> Vec<String> {
+        s.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn container_name_skips_option_values() {
+        assert_eq!(container_name_arg(&argv(&["web", "KILL"])), Some("web"));
+        assert_eq!(
+            container_name_arg(&argv(&["-s", "TERM", "web"])),
+            Some("web")
+        );
+        assert_eq!(
+            container_name_arg(&argv(&["-u", "web", "--cwd", "/tmp", "ctr", "ls"])),
+            Some("ctr")
+        );
+        assert_eq!(
+            container_name_arg(&argv(&["--env=A=1", "-t", "ctr", "sh"])),
+            Some("ctr")
+        );
+        assert_eq!(container_name_arg(&argv(&["--", "-odd"])), Some("-odd"));
+        assert_eq!(container_name_arg(&argv(&["-a"])), None);
+    }
+
+    #[test]
+    fn oci_container_id_wins_over_engine_name() {
+        let root = std::env::temp_dir().join(format!("rustrun-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        let ctx = RuntimeContext {
+            state_root: Some(root.to_string_lossy().into_owned()),
+            ..RuntimeContext::default()
+        };
+        assert!(!is_engine_name(&ctx, &argv(&["web", "TERM"])));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
