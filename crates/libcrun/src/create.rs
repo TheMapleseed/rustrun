@@ -3999,6 +3999,23 @@ pub(crate) fn check_config_file(
         .as_ref()
         .ok_or_else(|| Error::Message("invalid config file, no `linux` block specified".into()))?;
 
+    // The cgroup path and systemd subgroup are joined under /sys/fs/cgroup;
+    // never let them climb out of it.
+    let cgroup_parts = [
+        ("cgroup path", linux.cgroups_path.as_deref()),
+        (
+            "systemd subgroup",
+            crate::annotations::systemd_subgroup(def.annotations.as_ref()),
+        ),
+    ];
+    for (what, value) in cgroup_parts {
+        if let Some(v) = value
+            && (v.contains('\0') || crun_cgroup::path_has_dot_dot_component(v))
+        {
+            return Err(Error::Message(format!("invalid {what} `{v}`")));
+        }
+    }
+
     // C: only `context->handler` (CLI/global), not annotation handlers.
     if ctx.handler.is_none() {
         if def.root.is_none() {
