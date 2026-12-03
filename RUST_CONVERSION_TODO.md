@@ -1367,6 +1367,15 @@ review notes live outside the repository; each batch below lists the ids it
 closes and what changed. Fixed in batches; each batch must
 keep every guest leg at baseline (`docs/TEST-ENVIRONMENT.md`).
 
+> **Unattributed upstream commit `e391a1d3` (author David Harmon, message `.`,
+> 2026-12-02 23:08 -0600).** The repository owner did not author it and its
+> origin is unknown. It was already on `origin/main` when local batch work was
+> rebased onto it and pushed (`9ca54731`). It rewrites `wait_for_exec` in
+> `crates/libcrun/src/create.rs`: it keeps waiting through transient
+> `/proc/<pid>/exe` errors during `execve` and then waits up to 200 ms for a
+> non-empty `cmdline`. It has not yet been exercised by the guest legs. Review
+> it and the GitHub account's activity before relying on it.
+
 - [x] **Batch 1** quick fixes:
   - **U2, U3:** OCI names `kernelTCP`/`closID`/`blockIO` and blockIO devices; blockIO applied on cgroup v1 and v2.
   - **L4:** state, pid and seccomp.bpf files are created with mode 0700.
