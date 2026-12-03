@@ -326,7 +326,13 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
             crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
         ))
     })?;
-    let _ = fs::set_permissions(&image_path, fs::Permissions::from_mode(0o700));
+    fs::set_permissions(&image_path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        CriuError::Message(format!(
+            "error setting permissions of checkpoint directory `{}`: {}",
+            image_path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
 
     let image_dir = OpenOptions::new()
         .read(true)
