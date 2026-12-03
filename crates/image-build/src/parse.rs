@@ -160,22 +160,40 @@ fn parse_from(line: usize, rest: &str) -> Result<Instruction, ParseError> {
         });
     };
     let after_image = &parts[1..];
-    let as_name = match after_image
+    let Some(at) = after_image
         .iter()
         .position(|p| p.eq_ignore_ascii_case("AS"))
-    {
-        Some(at) => Some(
-            after_image
-                .get(at + 1)
-                .cloned()
-                .ok_or_else(|| ParseError::Line {
-                    line,
-                    message: "FROM ... AS requires a name".into(),
-                })?,
-        ),
-        None => None,
+    else {
+        return Ok(Instruction::From {
+            image,
+            as_name: None,
+        });
     };
-    Ok(Instruction::From { image, as_name })
+    let Some(name) = after_image.get(at + 1) else {
+        return Err(ParseError::Line {
+            line,
+            message: "FROM ... AS requires a name".into(),
+        });
+    };
+    if !is_stage_name(name) {
+        return Err(ParseError::Line {
+            line,
+            message: format!("invalid stage name `{name}`"),
+        });
+    }
+    Ok(Instruction::From {
+        image,
+        as_name: Some(name.clone()),
+    })
+}
+
+/// Docker's stage name rule, `[a-z][a-z0-9-_.]*` with either case. The
+/// builder keeps each stage's snapshot in a directory named after it, so a
+/// name must never be able to form a path.
+fn is_stage_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn parse_copy_like(line: usize, rest: &str, is_copy: bool) -> Result<Instruction, ParseError> {
@@ -322,6 +340,27 @@ CMD ["/app/run"]
             Dockerfile::parse("FROM a AS"),
             Err(ParseError::Line { line: 1, .. })
         ));
+    }
+
+    #[test]
+    fn stage_names_cannot_form_paths() {
+        for bad in ["a/../../victim", "../x", "/tmp/x", ".x", "-x", "a:b"] {
+            assert!(
+                matches!(
+                    Dockerfile::parse(&format!("FROM img AS {bad}")),
+                    Err(ParseError::Line { line: 1, .. })
+                ),
+                "{bad}"
+            );
+        }
+        let df = Dockerfile::parse("FROM img AS Build-1.x_y").unwrap();
+        assert_eq!(
+            df.instructions,
+            [Instruction::From {
+                image: "img".into(),
+                as_name: Some("Build-1.x_y".into()),
+            }]
+        );
     }
 
     #[test]
