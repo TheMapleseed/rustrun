@@ -1379,7 +1379,12 @@ keep every guest leg at baseline (`docs/TEST-ENVIRONMENT.md`).
   - Two latent bugs that M4 exposed are also fixed:
     - `mount_flags_from_statfs` read ST_* as MS_*, so a readonly rootfs in a user namespace was never remounted read-only.
     - **M1, mount part:** mount destinations are resolved in-root. Before this, a symlinked destination was mounted over the host path.
-- [ ] **Batch 2** seccomp (S1, S2, S4–S6)
+- [x] **Batch 2** seccomp:
+  - **S1:** calls from unlisted architectures are killed; the native architecture is always present.
+  - **S2:** per-architecture syscall numbers (names valid if any architecture knows them); x32 is split on the x32 bit on x86_64.
+  - **S4:** the listener fd is sent by a `CLONE_FILES` helper created before the filter; numeric syscall names must be below the x32 bit.
+  - **S5:** endian-correct argument offsets; 32-bit architectures compare the low word only.
+  - **S6:** `flags: []` means no flags; `errnoRet` only for ERRNO/TRACE; MASKED_EQ uses `value` as mask and `valueTwo` as the expected value. Without a listener, EINVAL retries the load without flags.
 - [ ] **Batch 3** in-root fd helper for devices, masks, sysctl, CRIU, handlers (M2, M7, X8, L1, H1, H2)
 - [ ] **Batch 4** swallowed security errors (X1, X2, X5, M3, M6, M8–M11, L11, C6, C8, C10, A5)
 - [ ] **Batch 5** lifecycle (L3, L5, L6, L9–L22)
