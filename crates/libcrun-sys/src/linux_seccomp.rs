@@ -68,6 +68,177 @@ pub fn seccomp_set_mode_filter(bpf: &[u8], flags: u32) -> Result<Option<OwnedFd>
     }
 }
 
+/// Failure of [`seccomp_load_and_send_listener`].
+#[derive(Debug)]
+pub enum ListenerHandoffError {
+    /// Preparing the helper failed (`what` names the call).
+    Setup(&'static str, Errno),
+    /// `seccomp(SECCOMP_SET_MODE_FILTER)` failed.
+    Load(Errno),
+    /// The helper could not send listener fd `.0` to the receiver.
+    Send(RawFd),
+}
+
+fn last_errno() -> Errno {
+    Errno::from_raw_os_error(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO),
+    )
+}
+
+/// Load `bpf` with `SECCOMP_FILTER_FLAG_NEW_LISTENER` and send the listener fd
+/// with `payload` over `receiver_fd` (C `libcrun_apply_seccomp`).
+///
+/// The send is done by a helper that shares the fd table (`CLONE_FILES`) and
+/// was created before the filter, so the filter never applies to it: a
+/// profile that blocks or notifies `sendmsg` cannot stop the handoff. The
+/// helper gives up after 5 seconds and dies with its parent.
+pub fn seccomp_load_and_send_listener(
+    bpf: &[u8],
+    flags: u32,
+    receiver_fd: RawFd,
+    payload: &[u8],
+) -> Result<(), ListenerHandoffError> {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    struct SharedSlot(*mut libc::c_void);
+    impl Drop for SharedSlot {
+        fn drop(&mut self) {
+            // SAFETY: mapping created below with this size; unmapped once.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::munmap(self.0, std::mem::size_of::<AtomicI32>());
+            }
+        }
+    }
+
+    // SAFETY: anonymous shared mapping; the kernel picks the address.
+    #[allow(unsafe_code)]
+    let addr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            std::mem::size_of::<AtomicI32>(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if addr == libc::MAP_FAILED {
+        return Err(ListenerHandoffError::Setup("mmap", last_errno()));
+    }
+    let slot = SharedSlot(addr);
+    // SAFETY: page-aligned, zero-initialised shared memory large enough for an
+    // AtomicI32; it outlives every use below (helper exits before `slot` drops).
+    #[allow(unsafe_code)]
+    let fd_slot: &AtomicI32 = unsafe { &*slot.0.cast::<AtomicI32>() };
+    fd_slot.store(-1, Ordering::SeqCst);
+
+    // SAFETY: raw clone without a new stack behaves like fork (copy-on-write
+    // memory) but shares the fd table. The child only uses the stack-held
+    // payload, the shared slot and async-signal-safe syscalls before _exit.
+    let clone_flags = (libc::CLONE_FILES | libc::SIGCHLD) as libc::c_ulong;
+    #[cfg(target_arch = "s390x")]
+    let (arg0, arg1) = (0 as libc::c_ulong, clone_flags);
+    #[cfg(not(target_arch = "s390x"))]
+    let (arg0, arg1) = (clone_flags, 0 as libc::c_ulong);
+    #[allow(unsafe_code)]
+    let helper = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            arg0,
+            arg1,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        )
+    };
+    if helper < 0 {
+        return Err(ListenerHandoffError::Setup(
+            "clone seccomp listener helper process",
+            last_errno(),
+        ));
+    }
+    if helper == 0 {
+        // SAFETY: async-signal-safe calls only, then _exit.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            let mut waited = 0;
+            let fd = loop {
+                let fd = fd_slot.load(Ordering::SeqCst);
+                if fd >= 0 {
+                    break fd;
+                }
+                waited += 1;
+                if waited > 5000 {
+                    libc::_exit(libc::EINVAL);
+                }
+                libc::usleep(1000);
+            };
+            let code = match crate::send_fd_raw(receiver_fd, fd, payload) {
+                Ok(()) => 0,
+                Err(e) => e.raw_os_error(),
+            };
+            libc::_exit(code);
+        }
+    }
+    let helper = helper as libc::pid_t;
+
+    let reap = |kill: bool| -> Result<i32, Errno> {
+        if kill {
+            // SAFETY: `helper` is our child.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::kill(helper, libc::SIGKILL);
+            }
+        }
+        let mut status = 0;
+        loop {
+            // SAFETY: `status` is a valid out-pointer.
+            #[allow(unsafe_code)]
+            let r = unsafe { libc::waitpid(helper, &mut status, 0) };
+            if r >= 0 {
+                break;
+            }
+            let e = last_errno();
+            if e != Errno::INTR {
+                return Err(e);
+            }
+        }
+        Ok(if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            -1
+        })
+    };
+
+    let listener = match seccomp_set_mode_filter(bpf, flags | SECCOMP_FILTER_FLAG_NEW_LISTENER) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => {
+            let _ = reap(true);
+            return Err(ListenerHandoffError::Load(Errno::INVAL));
+        }
+        Err(e) => {
+            let _ = reap(true);
+            return Err(ListenerHandoffError::Load(e));
+        }
+    };
+    use std::os::fd::AsRawFd;
+    let listener_fd = listener.as_raw_fd();
+    fd_slot.store(listener_fd, Ordering::SeqCst);
+
+    match reap(false) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(ListenerHandoffError::Send(listener_fd)),
+        Err(e) => Err(ListenerHandoffError::Setup(
+            "waitpid seccomp listener helper process",
+            e,
+        )),
+    }
+}
+
 /// Kernel `struct seccomp_notif_sizes` (via `SECCOMP_GET_NOTIF_SIZES`).
 #[derive(Debug, Clone, Copy)]
 pub struct SeccompNotifSizes {

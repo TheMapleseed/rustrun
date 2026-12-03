@@ -108,25 +108,46 @@ pub fn load_seccomp_bpf(
 ) -> Result<(), SeccompError> {
     #[cfg(feature = "native")]
     {
-        use std::os::fd::AsRawFd;
-        let mut load_flags = resolve_load_flags(flags)?;
-        if listener.is_some() {
-            load_flags |= libcrun_sys::SECCOMP_FILTER_FLAG_NEW_LISTENER;
-        }
-        let notify = libcrun_sys::seccomp_set_mode_filter(bpf, load_flags).map_err(|e| {
+        let load_flags = resolve_load_flags(flags)?;
+        let load_error = |e: libcrun_sys::rustix::io::Errno| {
             SeccompError::Message(format!(
                 "seccomp (SECCOMP_SET_MODE_FILTER): {}",
                 crun_utils::errno_message(e.raw_os_error())
             ))
-        })?;
+        };
         if let Some((info, meta)) = listener {
-            let notify_fd = notify.ok_or_else(|| {
-                SeccompError::Message("seccomp NEW_LISTENER did not return a fd".into())
-            })?;
+            // C: a helper sharing the fd table sends the listener fd, so a
+            // profile that blocks or notifies sendmsg cannot stop the handoff.
             let payload = listener_payload(info, meta);
-            send_listener_fd(info.receiver_fd, notify_fd.as_raw_fd(), &payload)?;
+            return libcrun_sys::seccomp_load_and_send_listener(
+                bpf,
+                load_flags,
+                info.receiver_fd,
+                &payload,
+            )
+            .map_err(|e| match e {
+                libcrun_sys::ListenerHandoffError::Setup(what, errno) => {
+                    SeccompError::Message(format!(
+                        "{what}: {}",
+                        crun_utils::errno_message(errno.raw_os_error())
+                    ))
+                }
+                libcrun_sys::ListenerHandoffError::Load(errno) => load_error(errno),
+                libcrun_sys::ListenerHandoffError::Send(fd) => {
+                    SeccompError::Message(format!("send listener fd `{fd}` to receiver"))
+                }
+            });
         }
-        Ok(())
+        match libcrun_sys::seccomp_set_mode_filter(bpf, load_flags) {
+            Ok(_) => Ok(()),
+            // C: if any flag is not supported, try again without flags.
+            Err(e) if e == libcrun_sys::rustix::io::Errno::INVAL && load_flags != 0 => {
+                libcrun_sys::seccomp_set_mode_filter(bpf, 0)
+                    .map(|_| ())
+                    .map_err(load_error)
+            }
+            Err(e) => Err(load_error(e)),
+        }
     }
     #[cfg(not(feature = "native"))]
     {
@@ -429,20 +450,6 @@ fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-#[cfg(feature = "native")]
-fn send_listener_fd(
-    receiver_fd: std::os::fd::RawFd,
-    notify_fd: std::os::fd::RawFd,
-    payload: &[u8],
-) -> Result<(), SeccompError> {
-    libcrun_sys::send_fd_raw(receiver_fd, notify_fd, payload).map_err(|e| {
-        SeccompError::Message(format!(
-            "sendmsg: {}",
-            crun_utils::errno_message(e.raw_os_error())
-        ))
-    })
 }
 
 #[cfg(not(feature = "native"))]
