@@ -1,8 +1,8 @@
 //! OCI Image Layout content store for rustrun.
 //!
-//! Blobs live under `blobs/<alg>/<hex>` with digest verification on every write.
-//! Named tags are tracked in `rustrun-tags.json` (engine metadata alongside the
-//! standard `oci-layout` / `index.json`).
+//! Blobs live under `blobs/<alg>/<hex>` and are verified against their digest
+//! when written and again when read. Named tags are kept in
+//! `rustrun-tags.json` beside the standard `oci-layout` / `index.json`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -28,9 +28,9 @@ use serde_json::json;
 const OCI_LAYOUT_VERSION: &str = "1.0.0";
 const ENV_STORE_ROOT: &str = "RUSTRUN_STORE";
 
-/// Resolve the default store root (M7.1.4).
+/// The store root when none is given.
 ///
-/// Order: `$RUSTRUN_STORE`, else rootful `/var/lib/rustrun`, else
+/// Order: `$RUSTRUN_STORE`, else `/var/lib/rustrun` for root, else
 /// `$XDG_DATA_HOME/rustrun` or `~/.local/share/rustrun`.
 pub fn default_store_root() -> PathBuf {
     if let Ok(p) = env::var(ENV_STORE_ROOT)
@@ -38,7 +38,7 @@ pub fn default_store_root() -> PathBuf {
     {
         return PathBuf::from(p);
     }
-    if local_is_root() {
+    if running_as_root() {
         return PathBuf::from("/var/lib/rustrun");
     }
     if let Ok(xdg) = env::var("XDG_DATA_HOME")
@@ -52,7 +52,7 @@ pub fn default_store_root() -> PathBuf {
     PathBuf::from("/var/lib/rustrun")
 }
 
-fn local_is_root() -> bool {
+fn running_as_root() -> bool {
     #[cfg(unix)]
     {
         rustix::process::geteuid().is_root()
@@ -69,6 +69,7 @@ pub struct ImageStore {
     root: PathBuf,
 }
 
+/// OCI content descriptor: what a blob is, its digest and its size.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Descriptor {
     #[serde(rename = "mediaType")]
@@ -79,6 +80,7 @@ pub struct Descriptor {
     pub annotations: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// The layout's `index.json`: one descriptor per stored manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OciIndex {
     #[serde(rename = "schemaVersion")]
@@ -88,6 +90,7 @@ struct OciIndex {
 }
 
 impl ImageStore {
+    /// Open the store at `root`, creating an empty layout if needed.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(|e| StoreError::io(&root, e))?;
@@ -135,8 +138,13 @@ impl ImageStore {
         self.blob_path(digest).is_file()
     }
 
-    /// Write blob bytes, verifying the digest matches `expected` when set.
-    /// When `expected` is `None`, the computed digest is returned.
+    /// Store everything `reader` yields as a blob and return its digest and
+    /// size. With `expected` set, content that hashes differently is
+    /// discarded and reported as a mismatch.
+    ///
+    /// The content goes to a temporary file first and is renamed into place
+    /// only once its digest is known, so a blob path never holds partial or
+    /// unverified data.
     pub fn put_blob_reader(
         &self,
         expected: Option<&ContentDigest>,
@@ -158,6 +166,8 @@ impl ImageStore {
         let (file, actual) = hasher.finalize();
         drop(file);
 
+        // Removing the temporary file is cleanup only; the result stands
+        // either way.
         if let Some(exp) = expected
             && &actual != exp
         {
@@ -185,6 +195,8 @@ impl ImageStore {
         self.put_blob_reader(expected, bytes)
     }
 
+    /// Open a blob for reading after checking that its content still matches
+    /// `digest`, so on-disk corruption or tampering is caught before use.
     pub fn open_blob(&self, digest: &ContentDigest) -> Result<File, StoreError> {
         let path = self.blob_path(digest);
         let mut file = File::open(&path).map_err(|e| {
@@ -194,7 +206,6 @@ impl ImageStore {
                 StoreError::io(&path, e)
             }
         })?;
-        // Verify digest on read for PCI-style integrity (M7.1.5).
         let (actual, _) = hash_reader(&mut file)?;
         if &actual != digest {
             return Err(StoreError::DigestMismatch {
@@ -206,16 +217,17 @@ impl ImageStore {
         Ok(file)
     }
 
+    /// A verified blob's whole content.
     pub fn read_blob(&self, digest: &ContentDigest) -> Result<Vec<u8>, StoreError> {
-        let mut f = self.open_blob(digest)?;
-        // open_blob already verified; re-open left at start.
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
+        let mut file = self.open_blob(digest)?;
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)
             .map_err(|e| StoreError::io(self.blob_path(digest), e))?;
-        Ok(buf)
+        Ok(content)
     }
 
-    /// Record a manifest descriptor in `index.json` (dedupe by digest).
+    /// Add a manifest to `index.json` unless one with the same digest is
+    /// already listed.
     pub fn add_index_manifest(&self, desc: Descriptor) -> Result<(), StoreError> {
         let path = self.root.join("index.json");
         let data = fs::read(&path).map_err(|e| StoreError::io(&path, e))?;
@@ -227,6 +239,7 @@ impl ImageStore {
         Ok(())
     }
 
+    /// Point tag `name` at `digest`, which must already be stored.
     pub fn tag(&self, name: &str, digest: &ContentDigest) -> Result<(), StoreError> {
         if !self.has_blob(digest) {
             return Err(StoreError::BlobNotFound(digest.as_str()));
@@ -250,7 +263,9 @@ impl ImageStore {
     }
 }
 
-fn write_atomic(path: &Path, data: Vec<u8>) -> Result<(), StoreError> {
+/// Replace `path` through a temporary file and a rename, so readers never see
+/// a half-written file.
+pub(crate) fn write_atomic(path: &Path, data: Vec<u8>) -> Result<(), StoreError> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, &data).map_err(|e| StoreError::io(&tmp, e))?;
     fs::rename(&tmp, path).map_err(|e| StoreError::io(path, e))?;

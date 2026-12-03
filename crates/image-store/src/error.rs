@@ -26,7 +26,7 @@ pub enum StoreError {
     TagNotFound(String),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("store lock poisoned or unavailable: {0}")]
+    #[error("cannot lock image store: {0}")]
     Lock(String),
     #[error("{0}")]
     Msg(String),

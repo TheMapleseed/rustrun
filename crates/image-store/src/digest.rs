@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
 
-/// Algorithmically verified content digest.
+/// A validated content digest; the only algorithm accepted is `sha256`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ContentDigest {
     algorithm: String,
@@ -16,7 +16,8 @@ pub struct ContentDigest {
 }
 
 impl ContentDigest {
-    /// Parse `alg:hex` (only `sha256` is accepted today).
+    /// Parse `sha256:<64 hex digits>`. The hex is stored lowercase, so two
+    /// spellings of one digest compare equal and name the same blob file.
     pub fn parse(s: &str) -> Result<Self, StoreError> {
         let (alg, hex) = s
             .split_once(':')
@@ -33,6 +34,13 @@ impl ContentDigest {
         })
     }
 
+    fn from_sha256(hasher: Sha256) -> Self {
+        Self {
+            algorithm: "sha256".into(),
+            hex: hex::encode(hasher.finalize()),
+        }
+    }
+
     pub fn algorithm(&self) -> &str {
         &self.algorithm
     }
@@ -41,9 +49,9 @@ impl ContentDigest {
         &self.hex
     }
 
-    /// `sha256:<hex>` form used in OCI descriptors.
+    /// `sha256:<hex>` form used in OCI descriptors (same as `Display`).
     pub fn as_str(&self) -> String {
-        format!("{}:{}", self.algorithm, self.hex)
+        self.to_string()
     }
 
     /// Relative blob path under an OCI layout root: `blobs/sha256/<hex>`.
@@ -66,7 +74,8 @@ impl FromStr for ContentDigest {
     }
 }
 
-/// Streaming sha256 hasher that also writes through to `inner`.
+/// A writer that passes everything through to `inner` and hashes it on the
+/// way, so content is digested while it is stored rather than read twice.
 pub struct HashingWriter<W> {
     inner: W,
     hasher: Sha256,
@@ -82,19 +91,13 @@ impl<W: Write> HashingWriter<W> {
         }
     }
 
+    /// Bytes accepted by `inner` so far.
     pub fn written(&self) -> u64 {
         self.written
     }
 
     pub fn finalize(self) -> (W, ContentDigest) {
-        let hex = hex::encode(self.hasher.finalize());
-        (
-            self.inner,
-            ContentDigest {
-                algorithm: "sha256".into(),
-                hex,
-            },
-        )
+        (self.inner, ContentDigest::from_sha256(self.hasher))
     }
 }
 
@@ -111,27 +114,13 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-/// Hash all bytes from `reader`.
+/// Digest and length of everything `reader` yields.
 pub fn hash_reader(mut reader: impl Read) -> Result<(ContentDigest, u64), io::Error> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut written = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        written += n as u64;
-    }
-    let hex = hex::encode(hasher.finalize());
-    Ok((
-        ContentDigest {
-            algorithm: "sha256".into(),
-            hex,
-        },
-        written,
-    ))
+    let mut hasher = HashingWriter::new(io::sink());
+    io::copy(&mut reader, &mut hasher)?;
+    let length = hasher.written();
+    let (_, digest) = hasher.finalize();
+    Ok((digest, length))
 }
 
 #[cfg(test)]
