@@ -128,9 +128,13 @@ pub fn fsopen_mount_with_data(
 ) -> Result<OwnedFd, Errno> {
     let fsfd = fsopen(fstype, FSOPEN_CLOEXEC)?;
     let src = source.unwrap_or(fstype);
+    // Pseudo file systems (tmpfs, proc, ...) reject "source"; real failures
+    // surface at FSCONFIG_CMD_CREATE (C).
     let _ = fsconfig(&fsfd, FSCONFIG_SET_STRING, Some("source"), Some(src), 0);
-    if let (Some(key), Some(val)) = (context_key, context_val) {
-        let _ = fsconfig(&fsfd, FSCONFIG_SET_STRING, Some(key), Some(val), 0);
+    // An unlabeled mount must not silently replace a requested label: the
+    // caller decides whether to retry without it.
+    if let Some(key) = context_key {
+        fsconfig(&fsfd, FSCONFIG_SET_STRING, Some(key), context_val, 0)?;
     }
     for opt in data {
         if let Some((k, v)) = opt.split_once('=') {
