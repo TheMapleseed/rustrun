@@ -79,9 +79,9 @@ pub use linux_misc::{
     block_sigchld, check_proc_super_magic, clear_signal_forwarder, clearenv, close_range,
     command_mark_fds_cloexec_at_exec, create_signalfd, erase_initial_environment, exit_immediately,
     install_signal_forwarder, keyctl_join_session_keyring, kill_raw, mark_or_close_fds_ge,
-    open_proc, open_proc_file, personality, read_signalfd_signo, rewrite_argv, run_hook_process,
-    set_child_subreaper, set_dumpable, set_loopback_up, set_process_name, setenv, signal_number,
-    unblock_all_signals,
+    open_proc, open_proc_file, personality, read_signalfd_signo, restore_default_sigpipe,
+    rewrite_argv, run_hook_process, set_child_subreaper, set_dumpable, set_loopback_up,
+    set_process_name, setenv, signal_number, unblock_all_signals,
 };
 #[cfg(target_os = "linux")]
 pub use linux_mount::{

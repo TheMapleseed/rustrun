@@ -3867,6 +3867,7 @@ version = "0.0.0"
 dependencies = [
  "crun-utils",
  "libcrun",
+ "libcrun-sys",
  "regex",
  "rustrun-engine",
  "rustrun-image-build",

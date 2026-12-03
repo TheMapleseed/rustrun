@@ -42,6 +42,7 @@ krun = ["libcrun/krun"]
 [dependencies]
 crun-utils = { path = "../utils" }
 libcrun = { path = "../libcrun" }
+libcrun-sys = { path = "../libcrun-sys" }
 regex = "1"
 rustrun-engine = { path = "../engine", optional = true }
 rustrun-image-build = { path = "../image-build", optional = true }

@@ -8,6 +8,20 @@
 use std::env;
 use std::process::ExitCode;
 
+// C `printf` / `fprintf` ignore write errors (`crun --version > /dev/full`
+// exits 0); the std macros panic instead. Shadow them for the whole CLI.
+macro_rules! println {
+    () => {{ let _ = ::std::io::Write::write_all(&mut ::std::io::stdout(), b"\n"); }};
+    ($($arg:tt)*) => {{ let _ = ::std::io::Write::write_fmt(&mut ::std::io::stdout(), format_args!("{}\n", format_args!($($arg)*))); }};
+}
+macro_rules! print {
+    ($($arg:tt)*) => {{ let _ = ::std::io::Write::write_fmt(&mut ::std::io::stdout(), format_args!($($arg)*)); }};
+}
+macro_rules! eprintln {
+    () => {{ let _ = ::std::io::Write::write_all(&mut ::std::io::stderr(), b"\n"); }};
+    ($($arg:tt)*) => {{ let _ = ::std::io::Write::write_fmt(&mut ::std::io::stderr(), format_args!("{}\n", format_args!($($arg)*))); }};
+}
+
 use crun_rs::{
     CheckpointRestoreOptions, ExecOptions, RuntimeContext, oci_spec::Process,
     parse_manage_cgroups_mode, parse_network_lock_method, parse_page_server,
@@ -1816,6 +1830,10 @@ fn cmd_restore(ctx: &mut RuntimeContext, args: &[String]) -> ExitCode {
 }
 
 pub fn main() -> ExitCode {
+    // Like a C program: die quietly on SIGPIPE instead of panicking in `println!`.
+    if let Err(e) = libcrun_sys::restore_default_sigpipe() {
+        eprintln!("crun: cannot restore SIGPIPE: {e}");
+    }
     let argv0 = env::args().next().unwrap_or_else(|| "rustrun".into());
     let args: Vec<String> = env::args().skip(1).collect();
     let (mut globals, rest) = match parse_global(&args) {

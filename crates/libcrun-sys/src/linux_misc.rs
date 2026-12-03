@@ -415,6 +415,25 @@ pub fn unblock_all_signals() -> Result<(), Errno> {
     Ok(())
 }
 
+/// Restore `SIGPIPE` to `SIG_DFL`.
+///
+/// The Rust runtime sets `SIGPIPE` to `SIG_IGN` before `main`, so a write to a
+/// closed pipe (`crun --version | head -1`) panics inside `println!` instead of
+/// terminating the process like a C program, and every child inherits the
+/// ignored disposition across `exec`.
+pub fn restore_default_sigpipe() -> Result<(), Errno> {
+    // SAFETY: `sigaction` with `SIG_DFL` and a zeroed mask; no handler runs.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        act.sa_sigaction = libc::SIG_DFL;
+        if libc::sigaction(libc::SIGPIPE, &act, std::ptr::null_mut()) < 0 {
+            return Err(errno_last());
+        }
+    }
+    Ok(())
+}
+
 static FORWARD_TO_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Signal handler that re-sends the signal to [`FORWARD_TO_PID`].
