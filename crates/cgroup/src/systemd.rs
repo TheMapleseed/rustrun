@@ -1106,9 +1106,9 @@ pub fn update_systemd_resources(
         if devices_via_bpf {
             let mut res_no_dev = resources.clone();
             res_no_dev.devices = None;
-            let _ = update_cgroup_resources(cgroup_path, &res_no_dev);
+            update_cgroup_resources(cgroup_path, &res_no_dev)?;
         } else {
-            let _ = update_cgroup_resources(cgroup_path, resources);
+            update_cgroup_resources(cgroup_path, resources)?;
         }
     }
     Ok(())

@@ -216,13 +216,14 @@ impl RuntimeContext {
             )?
         } else {
             let (cgroup_rel, _cgroup_abs, cgroup_created) =
-                crun_cgroup::precreate_cgroup(id, cgroups_path).unwrap_or_else(|_| {
-                    (
+                match crun_cgroup::precreate_cgroup(id, cgroups_path) {
+                    Ok(Some(precreated)) => precreated,
+                    Ok(None) | Err(_) => (
                         crun_cgroup::make_cgroup_path(cgroups_path, id),
                         PathBuf::new(),
                         false,
-                    )
-                });
+                    ),
+                };
             let freezer = freezer_cgroup_path(&cgroup_rel);
             let req = RestoreRequest {
                 bundle: bundle.clone(),

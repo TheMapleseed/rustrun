@@ -83,55 +83,34 @@ pub fn unpause(cgroup_path: &str) -> Result<(), CgroupError> {
     pause_unpause(cgroup_path, false)
 }
 
-/// True if the cgroup is currently frozen. Missing freezer → false (C ENOENT → not frozen).
-pub fn is_frozen(cgroup_path: &str) -> bool {
+/// True if the cgroup is currently frozen. A missing freeze file (the cgroup
+/// does not exist yet, or there is no freezer) means not frozen (C ENOENT);
+/// any other failure is an error.
+pub fn is_frozen(cgroup_path: &str) -> Result<bool, CgroupError> {
     if cgroup_path.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let Ok(mode) = cgroup_mode() else {
-        // Fall back: probe both layouts without mode.
-        return probe_frozen_any(cgroup_path);
-    };
+    let mode = cgroup_mode()?;
     let path = freeze_control_path(cgroup_path, mode);
     match fs::read_to_string(&path) {
-        Ok(data) => data.contains(frozen_marker(mode)),
-        Err(_) => false,
+        Ok(data) => Ok(data.contains(frozen_marker(mode))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CgroupError::Message(format!(
+            "read from file `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))),
     }
 }
 
 /// C `libcrun_cgroup_ensure_not_frozen`: error if the cgroup exists and is frozen.
 pub fn ensure_not_frozen(cgroup_path: &str) -> Result<(), CgroupError> {
-    if is_frozen(cgroup_path) {
+    if is_frozen(cgroup_path)? {
         return Err(CgroupError::Message(
             "container's cgroup unexpectedly frozen".into(),
         ));
     }
     Ok(())
-}
-
-fn probe_frozen_any(cgroup_path: &str) -> bool {
-    let trimmed = cgroup_path.trim_start_matches('/');
-    let candidates = [
-        (
-            Path::new(CGROUP_ROOT).join(trimmed).join("cgroup.freeze"),
-            "1",
-        ),
-        (
-            Path::new(CGROUP_ROOT)
-                .join("freezer")
-                .join(trimmed)
-                .join("freezer.state"),
-            "FROZEN",
-        ),
-    ];
-    for (path, marker) in &candidates {
-        if let Ok(data) = fs::read_to_string(path)
-            && data.contains(marker)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -142,6 +121,6 @@ mod tests {
     fn empty_path_errors() {
         assert!(pause("").is_err());
         assert!(unpause("").is_err());
-        assert!(!is_frozen(""));
+        assert!(!is_frozen("").unwrap());
     }
 }

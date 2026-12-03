@@ -225,7 +225,15 @@ pub fn enable_controllers(rel_path: &str) -> Result<(), CgroupError> {
         // Legacy/hybrid: mkdir under common subsystems is handled by move.
         return Ok(());
     }
-    let mut controllers = read_controllers_at("")?;
+    // C `read_available_controllers` + `write_controller_file`: only the
+    // controllers crun manages, in its fixed order.
+    const MANAGED: [&str; 7] = ["cpu", "io", "memory", "pids", "cpuset", "hugetlb", "misc"];
+    let available = read_controllers_at("")?;
+    let mut controllers: Vec<String> = MANAGED
+        .iter()
+        .filter(|c| available.iter().any(|a| a == *c))
+        .map(|c| (*c).to_string())
+        .collect();
     write_subtree_control_root(&mut controllers)?;
 
     let trimmed = rel_path.trim_matches('/');
@@ -265,52 +273,37 @@ pub fn enable_controllers(rel_path: &str) -> Result<(), CgroupError> {
 /// `newly_created` is true when this call created the leaf directory (C
 /// `args->precreated_path`): on create failure that path must be removed, while
 /// a pre-existing cgroup is left alone.
+///
+/// C `libcrun_precreate_cgroup_cgroupfs`: only on cgroup v2. `Ok(None)` means
+/// "no precreated cgroup" (legacy mode, or the parent / leaf directory cannot
+/// be created) and the regular enter path handles the container instead.
 pub fn precreate_cgroup(
     id: &str,
     cgroups_path: Option<&str>,
-) -> Result<(String, PathBuf, bool), CgroupError> {
+) -> Result<Option<(String, PathBuf, bool)>, CgroupError> {
+    if cgroup_mode()? != CgroupMode::Unified {
+        return Ok(None);
+    }
     let path = make_cgroup_path(cgroups_path, id);
-    let mode = cgroup_mode()?;
-    if crate::freezer::is_frozen(&path) {
-        return Err(CgroupError::Message(format!("cgroup `{path}` is frozen")));
+    // The container process is created directly in the cgroup, so check it
+    // now: once it is there, it is too late.
+    crate::freezer::ensure_not_frozen(&path)?;
+    let abs = absolute_cgroup(&path);
+
+    if let Some(parent) = abs.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return Ok(None);
     }
-    let abs = match mode {
-        CgroupMode::Unified => absolute_cgroup(&path),
-        CgroupMode::Legacy | CgroupMode::Hybrid => Path::new(CGROUP_ROOT)
-            .join("memory")
-            .join(path.trim_start_matches('/')),
+    // Remember only a cgroup created here; a pre-existing one is left alone.
+    let newly_created = match fs::create_dir(&abs) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => return Ok(None),
     };
 
-    // C: ensure parent, mkdir leaf, remember only on successful mkdir.
-    let newly_created = if mode == CgroupMode::Unified {
-        if let Some(parent) = abs.parent()
-            && parent != Path::new(CGROUP_ROOT)
-        {
-            let parent_rel = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-            if !parent_rel.is_empty() && parent_rel != "/" {
-                let _ = enable_controllers(parent_rel);
-            }
-            let _ = fs::create_dir_all(parent);
-        }
-        match fs::create_dir(&abs) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(_) => false,
-        }
-    } else {
-        let before = abs.exists();
-        crate::move_pid::enter_cgroup_v1(None, &path, true)?;
-        !before && abs.exists()
-    };
-
-    // Enable controllers along the path (C after mkdir).
-    if mode == CgroupMode::Unified {
-        enable_controllers(&path)?;
-    }
-    if crate::freezer::is_frozen(&path) {
-        return Err(CgroupError::Message(format!("cgroup `{path}` is frozen")));
-    }
-    Ok((path, abs, newly_created))
+    enable_controllers(&path)?;
+    Ok(Some((path, abs, newly_created)))
 }
 
 /// Create the cgroup (if needed), move `pid` into it, optionally apply resources.
@@ -368,9 +361,7 @@ pub fn enter_cgroup_ex(
         }
     }
 
-    if crate::freezer::is_frozen(&path) {
-        return Err(CgroupError::Message(format!("cgroup `{path}` is frozen")));
-    }
+    crate::freezer::ensure_not_frozen(&path)?;
 
     if mode == CgroupMode::Unified {
         move_process_to_cgroup(pid, &path, None)?;
@@ -385,14 +376,18 @@ pub fn enter_cgroup_ex(
     Ok(path)
 }
 
-/// Best-effort enter: empty path on missing cgroupfs when no resources required.
+/// Enter the cgroup; an empty path means "no cgroup" (C
+/// `can_ignore_cgroup_enter_errors`).
+///
+/// `rootless` is C `is_rootless`: not euid 0, or running in a user namespace.
 pub fn enter_cgroup_optional(
     id: &str,
     cgroups_path: Option<&str>,
     pid: i32,
     resources: Option<&LinuxResources>,
+    rootless: bool,
 ) -> Result<String, CgroupError> {
-    enter_cgroup_optional_ex(id, cgroups_path, pid, resources, false)
+    enter_cgroup_optional_ex(id, cgroups_path, pid, resources, false, rootless)
 }
 
 /// Like [`enter_cgroup_optional`] with `already_joined`.
@@ -402,28 +397,14 @@ pub fn enter_cgroup_optional_ex(
     pid: i32,
     resources: Option<&LinuxResources>,
     already_joined: bool,
+    rootless: bool,
 ) -> Result<String, CgroupError> {
     match enter_cgroup_ex(id, cgroups_path, pid, resources, already_joined) {
         Ok(p) => Ok(p),
-        Err(e) => {
-            // C `can_ignore_cgroup_enter_errors`: rootless with no explicit
-            // `cgroupsPath` carries on without a cgroup, resources or not.
-            if libcrun_sys::rustix::process::geteuid().as_raw() != 0
-                && cgroups_path.is_none_or(str::is_empty)
-            {
-                return Ok(String::new());
-            }
-            let needs = resources.is_some_and(|r| {
-                r.memory.is_some()
-                    || r.cpu.is_some()
-                    || r.pids.is_some()
-                    || r.block_io.is_some()
-                    || r.unified.is_some()
-                    || r.devices.is_some()
-                    || r.hugepage_limits.is_some()
-            });
-            if needs { Err(e) } else { Ok(String::new()) }
-        }
+        // Only a rootless container without an explicit `cgroupsPath` carries
+        // on without a cgroup; any other failure is fatal.
+        Err(_) if rootless && cgroups_path.is_none_or(str::is_empty) => Ok(String::new()),
+        Err(e) => Err(e),
     }
 }
 

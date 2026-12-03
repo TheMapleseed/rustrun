@@ -1020,25 +1020,41 @@ fn create_linux(
     let (pre_path, cgroup_file, precreated_cgroup_abs) = if force_no_cgroup || systemd_cgroup {
         (None, None, None)
     } else {
-        match crun_cgroup::precreate_cgroup(&prepared.id, cgroups_path_opt) {
-            Ok((path, abs, newly_created)) => {
+        match crun_cgroup::precreate_cgroup(&prepared.id, cgroups_path_opt)
+            .map_err(|e| Error::Message(e.to_string()))?
+        {
+            Some((path, abs, newly_created)) => {
+                // C `args->precreated_path`: only remove on failure when we
+                // created the leaf (leave a pre-existing cgroup alone).
+                let remove_precreated = || {
+                    if newly_created {
+                        let _ = std::fs::remove_dir(&abs);
+                    }
+                };
                 // C opens O_PATH|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW.
                 let f = if nested_cgroup {
                     None
                 } else {
-                    open(
+                    match open(
                         &abs,
                         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                         Mode::empty(),
-                    )
-                    .ok()
+                    ) {
+                        Ok(fd) => Some(fd),
+                        Err(e) => {
+                            remove_precreated();
+                            return Err(Error::Message(format!(
+                                "open `{}`: {}",
+                                abs.display(),
+                                crun_utils::errno_message(e.raw_os_error())
+                            )));
+                        }
+                    }
                 };
-                // C `args->precreated_path`: only remove on failure when we
-                // created the leaf (leave a pre-existing cgroup alone).
                 let to_cleanup = newly_created.then_some(abs);
                 (Some(path), f, to_cleanup)
             }
-            Err(_) => (None, None, None),
+            None => (None, None, None),
         }
     };
     let cgroup_fd = cgroup_file.as_ref().map(|f| f.as_raw_fd());
@@ -1493,17 +1509,20 @@ fn create_linux(
                     Some((uid, gid)) => (Some(uid), Some(gid)),
                     None => (None, None),
                 };
-                let chown_unified = |path: &str| {
+                let chown_unified = |path: &str| -> Result<()> {
                     if let (Some(uid), Some(gid)) = (root_uid, root_gid)
                         && !path.is_empty()
-                        && matches!(
-                            crun_cgroup::cgroup_mode(),
-                            Ok(crun_cgroup::CgroupMode::Unified)
-                        )
+                        && crun_cgroup::cgroup_mode().map_err(|e| Error::Message(e.to_string()))?
+                            == crun_cgroup::CgroupMode::Unified
                     {
-                        let _ = crun_cgroup::chown_cgroups(path, uid, gid);
+                        crun_cgroup::chown_cgroups(path, uid, gid)
+                            .map_err(|e| Error::Message(e.to_string()))?;
                     }
+                    Ok(())
                 };
+                let rootless = prepared.container.host_uid != 0
+                    || crun_linux::check_running_in_user_namespace()
+                        .map_err(|e| Error::Message(e.to_string()))?;
 
                 let enter_cgroup_for = |enter_pid: i64| -> Result<(String, String)> {
                     if force_no_cgroup {
@@ -1524,13 +1543,14 @@ fn create_linux(
                             Some(ctx.store().run_dir.as_path()),
                         )
                         .map_err(|e| Error::Message(e.to_string()))?;
-                        chown_unified(&st.path);
+                        chown_unified(&st.path)?;
                         return Ok((st.path, st.scope));
                     }
                     let path = if let Some(ref p) = pre_path {
                         if joined_cgroup && !do_pidns_fork {
                             if let Some(res) = resources {
-                                let _ = crun_cgroup::update_cgroup_resources(p, res);
+                                crun_cgroup::update_cgroup_resources(p, res)
+                                    .map_err(|e| Error::Message(e.to_string()))?;
                             }
                             p.clone()
                         } else {
@@ -1540,6 +1560,7 @@ fn create_linux(
                                 enter_pid as i32,
                                 resources,
                                 false,
+                                rootless,
                             )
                             .map_err(|e| Error::Message(e.to_string()))?
                         }
@@ -1550,10 +1571,28 @@ fn create_linux(
                             enter_pid as i32,
                             resources,
                             joined_cgroup && !do_pidns_fork,
+                            rootless,
                         )
                         .map_err(|e| Error::Message(e.to_string()))?
                     };
-                    chown_unified(&path);
+                    if path.is_empty() {
+                        let new_pidns =
+                            linux
+                                .and_then(|l| l.namespaces.as_deref())
+                                .is_some_and(|nss| {
+                                    nss.iter().any(|n| {
+                                        n.r#type.as_deref() == Some("pid") && n.path.is_none()
+                                    })
+                                });
+                        if !new_pidns {
+                            eprintln!(
+                                "creating a rootless container with no cgroup and no private PID namespace.  \
+                                 Such configuration is strongly discouraged, as it is impossible to properly \
+                                 kill all the container processes"
+                            );
+                        }
+                    }
+                    chown_unified(&path)?;
                     Ok((path, String::new()))
                 };
 
@@ -1579,7 +1618,7 @@ fn create_linux(
                     .map_err(|e| Error::Message(e.to_string()))?
                     {
                         *cgroup_path = delegated;
-                        chown_unified(cgroup_path);
+                        chown_unified(cgroup_path)?;
                     }
                     Ok(())
                 };
