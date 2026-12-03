@@ -1,8 +1,8 @@
 [package]
 name = "rust-criu"
 version = "0.6.1"
-edition = "2021"
-description = "Rust bindings for CRIU (patched for crun: network_lock/tcp_close/pre_dump/lsm/join_ns/config_file/feature_check)"
+edition = "2024"
+description = "Rust bindings for CRIU (vendored from checkpoint-restore/rust-criu main for rustrun: network_lock/tcp_close/pre_dump/lsm/join_ns/config_file/feature_check, fd-safe swrk handling, restore pid)"
 repository = "https://github.com/checkpoint-restore/rust-criu"
 readme = "README.md"
 license-file = "LICENSE"
@@ -19,3 +19,6 @@ protobuf-codegen = "= 3.7.2"
 [lib]
 name = "rust_criu"
 path = "src/lib.rs"
+
+[lints]
+workspace = true

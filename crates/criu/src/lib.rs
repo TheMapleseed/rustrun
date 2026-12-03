@@ -282,9 +282,9 @@ pub fn checkpoint(req: &CheckpointRequest) -> Result<()> {
 
 /// Restore a container from a CRIU image directory.
 ///
-/// Returns the restored init pid when successful. The pid is captured from
-/// CRIU's `post-restore` notify (rust-criu's `restore()` discards the RPC
-/// response pid).
+/// Returns the restored init pid when successful: the pid in CRIU's RESTORE
+/// response (C `criu_restore_child`), or the one from its `post-restore`
+/// notify when the response carries none.
 pub fn restore(req: &RestoreRequest) -> Result<i32> {
     if !criu_available() {
         return Err(CriuError::Unavailable(
@@ -533,7 +533,7 @@ fn forward_console_master(
 fn restore_notify_cb(
     script: &str,
     notify: &rust_criu::rust_criu_protobuf::rpc::Criu_notify,
-    _fd: Option<i32>,
+    _fd: Option<std::os::fd::BorrowedFd<'_>>,
 ) -> i32 {
     if notify.has_pid()
         && notify.pid() > 0
@@ -704,14 +704,17 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         set_post_restore_hook(req.post_restore.clone());
         let restored = criu.restore();
         set_post_restore_hook(None);
-        restored.map_err(|e| CriuError::Message(format!("CRIU restoring failed: {e}")))?;
+        let reported_pid =
+            restored.map_err(|e| CriuError::Message(format!("CRIU restoring failed: {e}")))?;
 
         // C `orphan-pts-master`: hand the restored pty master to `--console-socket`.
         if let Some(master) = criu.take_orphan_pts_master_fd() {
             forward_console_master(req.opts.console_socket.as_deref(), &master)?;
         }
 
-        let pid = RESTORE_PID.load(Ordering::SeqCst);
+        // C `criu_restore_child` returns the pid from CRIU's RESTORE response;
+        // the notify-reported pid only stands in when the response has none.
+        let pid = reported_pid.unwrap_or_else(|| RESTORE_PID.load(Ordering::SeqCst));
         if pid <= 0 {
             return Err(CriuError::Message(
                 "CRIU restore succeeded but restored pid was not reported".into(),

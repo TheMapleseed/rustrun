@@ -5,11 +5,14 @@ use rust_criu_protobuf::rpc;
 use rust_criu_protobuf::rpc::Criu_notify;
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Child, Command, Stdio};
 
 /// CRIU notification callback type (libcriu style).
-pub type NotifyCallback = fn(script: &str, notify: &Criu_notify, fd: Option<RawFd>) -> i32;
+///
+/// The fd CRIU attached to the notification, if any, is only borrowed for
+/// the duration of the call; the library owns and closes it.
+pub type NotifyCallback = fn(script: &str, notify: &Criu_notify, fd: Option<BorrowedFd<'_>>) -> i32;
 
 #[derive(Clone)]
 pub enum CgMode {
@@ -72,7 +75,6 @@ pub enum CriuError {
 
 pub struct Criu {
     criu_path: String,
-    sv: [i32; 2],
     pid: Option<i32>,
     images_dir_fd: Option<RawFd>,
     log_level: Option<i32>,
@@ -128,7 +130,6 @@ impl Criu {
     pub fn new_with_criu_path(path_to_criu: String) -> Result<Self, CriuError> {
         Ok(Self {
             criu_path: path_to_criu,
-            sv: [-1, -1],
             pid: None,
             images_dir_fd: None,
             log_level: None,
@@ -171,254 +172,55 @@ impl Criu {
     }
 
     pub fn get_criu_version(&mut self) -> Result<u32, CriuError> {
-        let response = self.do_swrk_with_response(rpc::Criu_req_type::VERSION, None)?;
-
-        let mut version: u32 = (response.version.major_number() * 10000)
-            .try_into()
-            .map_err(|_| CriuError::VersionParse)?;
-        version += (response.version.minor_number() * 100) as u32;
-        version += response.version.sublevel() as u32;
-
-        if response.version.has_gitid() {
-            // taken from runc: if it is a git release -> increase minor by 1
-            version -= version % 100;
-            version += 100;
-        }
-
-        Ok(version)
+        let response = self.do_swrk(rpc::Criu_req_type::VERSION, None, None)?;
+        version_number(&response.version)
     }
 
-    fn do_swrk_with_response(
-        &mut self,
-        request_type: rpc::Criu_req_type,
-        criu_opts: Option<rpc::Criu_opts>,
-    ) -> Result<rpc::Criu_resp, CriuError> {
-        self.open_swrk_socketpair()?;
-
-        let mut cmd = Command::new(self.criu_path.clone());
-        cmd.arg("swrk").arg(format!("{}", self.sv[1]));
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-
-        // Caller passes fds opened without CLOEXEC; the child (criu swrk) inherits them. We use those fd numbers in the RPC (crun-style).
-        let mut criu = cmd.spawn().map_err(|e| CriuError::Spawn {
-            path: self.criu_path.clone(),
-            source: e,
-        })?;
-
-        // Close sv[1] in the parent now that criu swrk has inherited it.
-        // Matches libcriu's close(sks[1]) after fork().
-        unsafe { libc::close(self.sv[1]) };
-        self.sv[1] = -1;
-
-        self.finish_swrk(request_type, criu_opts, None, &mut criu)
-    }
-
-    fn do_swrk_with_features(
-        &mut self,
-        request_type: rpc::Criu_req_type,
-        features: rpc::Criu_features,
-    ) -> Result<rpc::Criu_resp, CriuError> {
-        self.open_swrk_socketpair()?;
-
-        let mut cmd = Command::new(self.criu_path.clone());
-        cmd.arg("swrk").arg(format!("{}", self.sv[1]));
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-
-        let mut criu = cmd.spawn().map_err(|e| CriuError::Spawn {
-            path: self.criu_path.clone(),
-            source: e,
-        })?;
-
-        unsafe { libc::close(self.sv[1]) };
-        self.sv[1] = -1;
-
-        self.finish_swrk(request_type, None, Some(features), &mut criu)
-    }
-
-    fn finish_swrk(
+    /// Run one request against a fresh `criu swrk` and return its final
+    /// response. The child is closed and reaped on every path (see [`Swrk`]).
+    fn do_swrk(
         &mut self,
         request_type: rpc::Criu_req_type,
         criu_opts: Option<rpc::Criu_opts>,
         features: Option<rpc::Criu_features>,
-        criu: &mut Child,
     ) -> Result<rpc::Criu_resp, CriuError> {
         let mut req = rpc::Criu_req::new();
         req.set_type(request_type);
-
         if let Some(co) = criu_opts {
             req.opts = MessageField::some(co);
         }
         if let Some(feat) = features {
             req.features = MessageField::some(feat);
         }
-
-        let fd = self.sv[0];
-
         let req_bytes = req.write_to_bytes()?;
 
-        self.send_request(fd, &req_bytes)?;
-
-        let mut f = unsafe { File::from_raw_fd(fd) };
-        self.sv[0] = -1;
+        let swrk = Swrk::spawn(&self.criu_path)?;
+        let sock = swrk.sock()?;
+        send_message(sock, &req_bytes)?;
 
         // Handle responses in a loop (like runc's criuSwrk)
         // Reference: https://github.com/opencontainers/runc/blob/main/libcontainer/criu_linux.go
-        let response = self.handle_criu_response_loop(&mut f, criu, request_type)?;
-
-        // `criu swrk` keeps serving after a PRE_DUMP (a DUMP normally follows)
-        // and only exits once its socket reaches EOF, so our end must be
-        // closed before waiting (libcriu does `close(sk)` then `waitpid`).
-        drop(f);
-        let _ = criu.wait();
-        Result::Ok(response)
-    }
-
-    /// Create the `criu swrk` socket pair. Only `sv[1]` (the child's end) may
-    /// cross `exec`; `sv[0]` stays close-on-exec so the child does not keep a
-    /// copy of the parent's end, which would prevent it from ever seeing EOF.
-    fn open_swrk_socketpair(&mut self) -> Result<(), CriuError> {
-        if unsafe {
-            libc::socketpair(
-                libc::AF_LOCAL,
-                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-                0,
-                self.sv.as_mut_ptr(),
-            ) != 0
-        } {
-            return Err(CriuError::SocketPair(std::io::Error::last_os_error()));
-        }
-        if unsafe { libc::fcntl(self.sv[1], libc::F_SETFD, 0) } != 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::close(self.sv[0]);
-                libc::close(self.sv[1]);
-            }
-            self.sv = [-1, -1];
-            return Err(CriuError::SocketPair(err));
-        }
-        Ok(())
-    }
-
-    fn send_request(&self, fd: RawFd, data: &[u8]) -> std::io::Result<()> {
-        let ret = unsafe {
-            libc::write(
-                fd,
-                data.as_ptr() as *const libc::c_void,
-                data.len().min(libc::ssize_t::MAX as usize),
-            )
-        };
-        if ret < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if ret as usize != data.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "incomplete write to CRIU socket",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Receive CRIU response, returning the raw bytes and an optional SCM_RIGHTS fd.
-    /// Mirrors libcriu's recv_resp: MSG_PEEK to size the buffer, MSG_TRUNC on recvmsg,
-    /// EINVAL if cmsg_type != SCM_RIGHTS, ENFILE if MSG_CTRUNC.
-    fn recv_criu_response(fd: RawFd) -> Result<(Vec<u8>, Option<RawFd>), CriuError> {
-        // Probe the datagram length without consuming it.
-        // MSG_PEEK: leaves the message in the queue for the actual read below.
-        // MSG_TRUNC: makes the kernel return the true on-wire length even with a 0-byte buffer.
-        let len = unsafe {
-            let ret = libc::recv(
-                fd,
-                std::ptr::null_mut(),
-                0,
-                libc::MSG_TRUNC | libc::MSG_PEEK,
-            );
-            if ret == -1 {
-                return Err(CriuError::Io(std::io::Error::last_os_error()));
-            }
-            ret as usize
-        };
-
-        let mut data_buf = vec![0u8; len];
-        // CMSG_SPACE includes alignment padding and is the correct size for the buffer
-        // and msg_controllen. CMSG_LEN (without padding) is only for the cmsg_len field itself.
-        let cmsg_space =
-            unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) as usize };
-        let mut cmsg_buf = vec![0u8; cmsg_space];
-
-        let mut iov = libc::iovec {
-            iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(),
-            iov_len: len,
-        };
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-        msg.msg_controllen = cmsg_space as _;
-
-        let n = unsafe {
-            let ret = libc::recvmsg(fd, &mut msg, libc::MSG_TRUNC);
-            if ret == -1 {
-                return Err(CriuError::Io(std::io::Error::last_os_error()));
-            }
-            if ret == 0 {
-                return Err(CriuError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF from CRIU",
-                )));
-            }
-            ret as usize
-        };
-
-        // NULL if no FD is present in the ancillary data.
-        // Currently only the 'orphan-pts-master' notify callback sends an FD
-        // (the master side of the pts) via SCM_RIGHTS.
-        let mut orphan_fd: Option<RawFd> = None;
-        let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
-        if !cmsg.is_null() {
-            // We probably got an FD from CRIU.
-            if unsafe { (*cmsg).cmsg_type } != libc::SCM_RIGHTS {
-                return Err(CriuError::Io(std::io::Error::from_raw_os_error(
-                    libc::EINVAL,
-                )));
-            }
-            // MSG_CTRUNC is set if msg_controllen was too small to hold all ancillary data.
-            if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-                return Err(CriuError::Io(std::io::Error::from_raw_os_error(
-                    libc::ENFILE,
-                )));
-            }
-            // read_unaligned handles the case where CMSG_DATA's *u8 pointer does not
-            // satisfy RawFd's alignment requirement, avoiding type-punning UB.
-            let fd_val = unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const RawFd) };
-            orphan_fd = Some(fd_val);
-        }
-
-        Ok((data_buf[..n].to_vec(), orphan_fd))
+        self.handle_criu_response_loop(sock, request_type)
     }
 
     /// Handle CRIU responses in a loop, processing NOTIFY messages.
+    ///
+    /// On any error the caller drops the [`Swrk`], which closes the socket
+    /// and waits for CRIU, as libcriu does; CRIU is never killed while it may
+    /// still be unwinding a half-done dump or restore.
     fn handle_criu_response_loop(
         &mut self,
-        f: &mut File,
-        criu: &mut Child,
+        sock: &File,
         request_type: rpc::Criu_req_type,
     ) -> Result<rpc::Criu_resp, CriuError> {
-        let fd = f.as_raw_fd();
-
         loop {
-            let (data, scm_fd) = Self::recv_criu_response(fd)?;
+            let (data, scm_fd) = recv_criu_response(sock.as_fd())?;
 
             let response: rpc::Criu_resp = Message::parse_from_bytes(&data)?;
 
             let resp_type = response.type_();
 
             if !response.success() {
-                let _ = criu.kill();
                 return Err(CriuError::RpcFailed {
                     resp_type: format!("{:?}", resp_type),
                     cr_errno: response.cr_errno(),
@@ -431,19 +233,18 @@ impl Criu {
                     let notify_msg = &response.notify;
                     let script = notify_msg.script();
 
-                    // Only store the SCM_RIGHTS fd when the notify script is
-                    // "orphan-pts-master"; that is the only notify CRIU uses to
-                    // deliver the PTY master fd via SCM_RIGHTS.
-                    if script == "orphan-pts-master" {
-                        self.orphan_pts_master_fd =
-                            scm_fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-                    }
-
                     let notify_ret = if let Some(cb) = self.notify_cb {
-                        cb(script, notify_msg, scm_fd)
+                        cb(script, notify_msg, scm_fd.as_ref().map(AsFd::as_fd))
                     } else {
                         0
                     };
+
+                    // "orphan-pts-master" is the only notify CRIU uses to
+                    // deliver an fd (the pty master); any other fd is closed
+                    // here when `scm_fd` goes out of scope.
+                    if script == "orphan-pts-master" {
+                        self.orphan_pts_master_fd = scm_fd;
+                    }
 
                     // Send notify ack (mirrors libcriu's send_notify_ack).
                     // Always send the ack so CRIU knows whether to proceed or abort.
@@ -451,7 +252,7 @@ impl Criu {
                     notify_req.set_type(rpc::Criu_req_type::NOTIFY);
                     notify_req.set_notify_success(notify_ret == 0);
 
-                    f.write_all(&notify_req.write_to_bytes()?)?;
+                    send_message(sock, &notify_req.write_to_bytes()?)?;
 
                     // Like libcriu's send_notify_ack: if the callback failed, return
                     // the error immediately without waiting for CRIU's next response.
@@ -467,7 +268,6 @@ impl Criu {
                 | rpc::Criu_req_type::VERSION => {
                     // Expected response types - break the loop
                     if resp_type != request_type {
-                        let _ = criu.kill();
                         return Err(CriuError::UnexpectedResponse(format!("{:?}", resp_type)));
                     }
                     return Ok(response);
@@ -593,8 +393,7 @@ impl Criu {
     pub fn check_mem_track(&mut self) -> Result<bool, CriuError> {
         let mut features = rpc::Criu_features::new();
         features.set_mem_track(true);
-        let response =
-            self.do_swrk_with_features(rpc::Criu_req_type::FEATURE_CHECK, features)?;
+        let response = self.do_swrk(rpc::Criu_req_type::FEATURE_CHECK, None, Some(features))?;
         Ok(response.features.mem_track())
     }
 
@@ -602,8 +401,7 @@ impl Criu {
     pub fn check_lazy_pages(&mut self) -> Result<bool, CriuError> {
         let mut features = rpc::Criu_features::new();
         features.set_lazy_pages(true);
-        let response =
-            self.do_swrk_with_features(rpc::Criu_req_type::FEATURE_CHECK, features)?;
+        let response = self.do_swrk(rpc::Criu_req_type::FEATURE_CHECK, None, Some(features))?;
         Ok(response.features.lazy_pages())
     }
 
@@ -892,34 +690,284 @@ impl Criu {
         self.join_ns = Vec::new();
     }
 
+    /// Send one request built from the configured options. The options are
+    /// one-shot: they are cleared whether or not the request succeeds, so a
+    /// failed request cannot leak settings into the next one.
+    fn run_with_opts(
+        &mut self,
+        request_type: rpc::Criu_req_type,
+    ) -> Result<rpc::Criu_resp, CriuError> {
+        let mut criu_opts = rpc::Criu_opts::default();
+        self.fill_criu_opts(&mut criu_opts);
+        let result = self.do_swrk(request_type, Some(criu_opts), None);
+        self.clear();
+        result
+    }
+
     /// Dump (checkpoint) a process.
     /// Uses the callback set by set_notify_cb if any.
     pub fn dump(&mut self) -> Result<(), CriuError> {
-        let mut criu_opts = rpc::Criu_opts::default();
-        self.fill_criu_opts(&mut criu_opts);
-        self.do_swrk_with_response(rpc::Criu_req_type::DUMP, Some(criu_opts))?;
-        self.clear();
-        Ok(())
+        self.run_with_opts(rpc::Criu_req_type::DUMP).map(drop)
     }
 
     /// Pre-dump (memory tracking dump without stopping the process).
     pub fn pre_dump(&mut self) -> Result<(), CriuError> {
-        let mut criu_opts = rpc::Criu_opts::default();
-        self.fill_criu_opts(&mut criu_opts);
-        self.do_swrk_with_response(rpc::Criu_req_type::PRE_DUMP, Some(criu_opts))?;
-        self.clear();
-        Ok(())
+        self.run_with_opts(rpc::Criu_req_type::PRE_DUMP).map(drop)
     }
 
     /// Restore a process.
     /// Uses the callback set by set_notify_cb if any.
-    pub fn restore(&mut self) -> Result<(), CriuError> {
-        let mut criu_opts = rpc::Criu_opts::default();
-        self.fill_criu_opts(&mut criu_opts);
-        self.do_swrk_with_response(rpc::Criu_req_type::RESTORE, Some(criu_opts))?;
-        self.clear();
-        Ok(())
+    ///
+    /// Returns the pid of the restored root task as reported in CRIU's
+    /// RESTORE response (libcriu `criu_restore_child`), or `None` when the
+    /// response carries no pid.
+    pub fn restore(&mut self) -> Result<Option<i32>, CriuError> {
+        let response = self.run_with_opts(rpc::Criu_req_type::RESTORE)?;
+        Ok(response
+            .restore
+            .as_ref()
+            .and_then(|r| r.pid)
+            .filter(|&pid| pid > 0))
     }
+}
+
+/// C `criu_get_version` encoding: `major * 10000 + minor * 100 + sublevel`,
+/// with a git build counted as the next minor release (runc does the same).
+fn version_number(version: &rpc::Criu_version) -> Result<u32, CriuError> {
+    let part = |v: i32| u32::try_from(v).map_err(|_| CriuError::VersionParse);
+    let major = part(version.major_number())?;
+    let minor = part(version.minor_number())?;
+    let sublevel = part(version.sublevel())?;
+    let mut number = major
+        .checked_mul(10000)
+        .and_then(|n| n.checked_add(minor.checked_mul(100)?))
+        .and_then(|n| n.checked_add(sublevel))
+        .ok_or(CriuError::VersionParse)?;
+    if version.has_gitid() {
+        number = (number - number % 100)
+            .checked_add(100)
+            .ok_or(CriuError::VersionParse)?;
+    }
+    Ok(number)
+}
+
+/// A running `criu swrk` and the parent's end of its socket.
+///
+/// Dropping it closes the socket first, so CRIU sees EOF and exits (`criu
+/// swrk` keeps serving after a PRE_DUMP), then reaps the child: libcriu's
+/// `close(sk); waitpid(pid)`, on success and error paths alike.
+struct Swrk {
+    sock: Option<File>,
+    child: Option<Child>,
+}
+
+impl Swrk {
+    fn spawn(criu_path: &str) -> Result<Self, CriuError> {
+        let (parent, child_end) = swrk_socketpair()?;
+
+        let mut cmd = Command::new(criu_path);
+        cmd.arg("swrk").arg(child_end.as_raw_fd().to_string());
+        // Inherit stdio like libcriu and runc do. CRIU resolves inherit_fd
+        // numbers in its own fd table, so a pipe registered as fd 0 (e.g. a
+        // container's stdin) must still be fd 0 in criu swrk.
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+
+        // Both ends are closed by `OwnedFd` if the spawn fails.
+        let child = cmd.spawn().map_err(|e| CriuError::Spawn {
+            path: criu_path.to_string(),
+            source: e,
+        })?;
+        drop(child_end);
+
+        Ok(Self {
+            sock: Some(File::from(parent)),
+            child: Some(child),
+        })
+    }
+
+    fn sock(&self) -> std::io::Result<&File> {
+        self.sock
+            .as_ref()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))
+    }
+}
+
+impl Drop for Swrk {
+    fn drop(&mut self) {
+        drop(self.sock.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
+}
+
+/// `SOCK_SEQPACKET` pair for `criu swrk`: the parent's end is close-on-exec,
+/// the child's end is not (it must cross `exec` as the `swrk` argument).
+/// Only the child's end may stay open in `criu swrk`; a copy of the parent's
+/// end there would keep CRIU from ever seeing EOF.
+fn swrk_socketpair() -> Result<(OwnedFd, OwnedFd), CriuError> {
+    let mut sv = [-1 as RawFd; 2];
+    // SAFETY: `sv` is a valid two-element buffer for socketpair(2).
+    let ret = unsafe {
+        libc::socketpair(
+            libc::AF_LOCAL,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            sv.as_mut_ptr(),
+        )
+    };
+    if ret != 0 {
+        return Err(CriuError::SocketPair(std::io::Error::last_os_error()));
+    }
+    // SAFETY: socketpair succeeded, so both fds are open and owned by us.
+    let (parent, child_end) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+    // SAFETY: F_SETFD with 0 clears FD_CLOEXEC on an fd we own.
+    if unsafe { libc::fcntl(child_end.as_raw_fd(), libc::F_SETFD, 0) } != 0 {
+        return Err(CriuError::SocketPair(std::io::Error::last_os_error()));
+    }
+    Ok((parent, child_end))
+}
+
+/// Send one RPC message. `SOCK_SEQPACKET` preserves message boundaries, so
+/// the message must go out in a single `write`; a short write is an error,
+/// never continued (that would deliver a second, truncated message).
+fn send_message(sock: &File, data: &[u8]) -> std::io::Result<()> {
+    loop {
+        match (&*sock).write(data) {
+            Ok(n) if n == data.len() => return Ok(()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "incomplete write to CRIU socket",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Receive one CRIU response: the message bytes and the fd CRIU attached
+/// with SCM_RIGHTS, if any.
+///
+/// Mirrors libcriu's recv_resp (MSG_PEEK to size the buffer, EINVAL for a
+/// control message other than SCM_RIGHTS, ENFILE on MSG_CTRUNC). Received fds
+/// are close-on-exec and owned from the moment they are read, so every error
+/// path closes them; more than one fd is rejected.
+fn recv_criu_response(fd: BorrowedFd<'_>) -> Result<(Vec<u8>, Option<OwnedFd>), CriuError> {
+    let raw = fd.as_raw_fd();
+
+    // Probe the message length without consuming it. MSG_TRUNC makes the
+    // kernel report the real length even with a zero-sized buffer.
+    let len = loop {
+        // SAFETY: a zero-length receive with a null buffer writes nothing.
+        let ret = unsafe {
+            libc::recv(
+                raw,
+                std::ptr::null_mut(),
+                0,
+                libc::MSG_TRUNC | libc::MSG_PEEK,
+            )
+        };
+        if ret >= 0 {
+            break ret as usize;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(CriuError::Io(err));
+        }
+    };
+
+    let mut data_buf = vec![0u8; len];
+    // The control buffer must be aligned for `cmsghdr`; a `u64` buffer is.
+    // SAFETY: CMSG_SPACE is a pure size computation.
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) } as usize;
+    let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(std::mem::size_of::<u64>())];
+
+    let mut iov = libc::iovec {
+        iov_base: data_buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: len,
+    };
+    // SAFETY: an all-zero msghdr is a valid empty header.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_space as _;
+
+    let n = loop {
+        // SAFETY: `msg` points at live buffers of the sizes it declares.
+        let ret = unsafe { libc::recvmsg(raw, &mut msg, libc::MSG_TRUNC | libc::MSG_CMSG_CLOEXEC) };
+        if ret >= 0 {
+            break ret as usize;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(CriuError::Io(err));
+        }
+    };
+
+    // Take ownership of every received fd before any check can return.
+    let mut fds: Vec<OwnedFd> = Vec::new();
+    let mut foreign_cmsg = false;
+    // SAFETY: CMSG_FIRSTHDR/CMSG_NXTHDR walk the control buffer filled by
+    // recvmsg within `msg_controllen`; each header is aligned (u64 buffer).
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is non-null and points into the control buffer.
+        let hdr = unsafe { &*cmsg };
+        if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
+            // SAFETY: CMSG_LEN(0) is a pure size computation.
+            let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
+            let count =
+                (hdr.cmsg_len as usize).saturating_sub(header_len) / std::mem::size_of::<RawFd>();
+            // SAFETY: CMSG_DATA points at `count` fds the kernel installed in
+            // our table; read_unaligned avoids assuming the data alignment.
+            let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<RawFd>();
+            for i in 0..count {
+                // SAFETY: see above; each fd is newly installed and owned by us.
+                let received = unsafe { std::ptr::read_unaligned(data.add(i)) };
+                if received >= 0 {
+                    // SAFETY: SCM_RIGHTS fds are new descriptors owned by us.
+                    fds.push(unsafe { OwnedFd::from_raw_fd(received) });
+                }
+            }
+        } else {
+            foreign_cmsg = true;
+        }
+        // SAFETY: as for CMSG_FIRSTHDR above.
+        cmsg = unsafe { libc::CMSG_NXTHDR(&msg, cmsg) };
+    }
+
+    if n == 0 {
+        return Err(CriuError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected EOF from CRIU",
+        )));
+    }
+    if n > len || msg.msg_flags & libc::MSG_TRUNC != 0 {
+        return Err(CriuError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated message from CRIU",
+        )));
+    }
+    if foreign_cmsg || fds.len() > 1 {
+        return Err(CriuError::Io(std::io::Error::from_raw_os_error(
+            libc::EINVAL,
+        )));
+    }
+    // MSG_CTRUNC: the control buffer was too small for all ancillary data.
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(CriuError::Io(std::io::Error::from_raw_os_error(
+            libc::ENFILE,
+        )));
+    }
+
+    data_buf.truncate(n);
+    Ok((data_buf, fds.pop()))
 }
 
 /// Build the CRIU external key for a namespace type.
@@ -934,66 +982,150 @@ pub fn criu_ns_to_key(name: &str) -> String {
     format!("extRoot{}NS", capitalized)
 }
 
-impl Drop for Criu {
-    fn drop(&mut self) {
-        if self.sv[0] >= 0 {
-            unsafe { libc::close(self.sv[0]) };
-        }
-        if self.sv[1] >= 0 {
-            unsafe { libc::close(self.sv[1]) };
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_recv_criu_response() {
+    fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
         let mut fds = [-1i32; 2];
-        unsafe { libc::socketpair(libc::AF_LOCAL, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) };
-
-        // Data only (no SCM_RIGHTS): plain send suffices
-        let data1 = [1u8; 10];
-        unsafe { libc::send(fds[0], data1.as_ptr().cast(), data1.len(), 0) };
-        let (data_out, scm_fd) = Criu::recv_criu_response(fds[1]).expect("recv failed");
-        assert_eq!(data_out.len(), 10);
-        assert!(scm_fd.is_none());
-
-        // Data + one fd (SCM_RIGHTS)
-        let open_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
-        assert!(open_fd >= 0);
-        let data2 = [2u8; 8];
-        let mut iov = libc::iovec {
-            iov_base: data2.as_ptr().cast_mut().cast::<libc::c_void>(),
-            iov_len: data2.len(),
+        let ret = unsafe {
+            libc::socketpair(
+                libc::AF_LOCAL,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
         };
-        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as _) as usize };
-        let mut cmsg_buf = vec![0u8; cmsg_space];
+        assert_eq!(ret, 0, "socketpair failed");
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    /// Send `data` with the given fds attached as one SCM_RIGHTS message.
+    fn send_with_fds(sock: &OwnedFd, data: &[u8], fds: &[RawFd]) {
+        let mut iov = libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast::<libc::c_void>(),
+            iov_len: data.len(),
+        };
+        let payload = std::mem::size_of_val(fds);
+        let cmsg_space = unsafe { libc::CMSG_SPACE(payload as _) as usize };
+        let mut cmsg_buf = vec![0u64; cmsg_space.div_ceil(8)];
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = cmsg_space as _;
-        unsafe {
+        let sent = unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as _) as _;
-            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut RawFd, open_fd);
-            libc::sendmsg(fds[0], &msg, 0);
-            libc::close(open_fd);
-        }
-        let (data_out, scm_fd) = Criu::recv_criu_response(fds[1]).expect("recv failed");
+            (*cmsg).cmsg_len = libc::CMSG_LEN(payload as _) as _;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr(),
+                libc::CMSG_DATA(cmsg).cast::<RawFd>(),
+                fds.len(),
+            );
+            libc::sendmsg(sock.as_raw_fd(), &msg, 0)
+        };
+        assert_eq!(sent, data.len() as isize, "sendmsg failed");
+    }
+
+    fn open_dev_null() -> OwnedFd {
+        File::open("/dev/null").expect("open /dev/null").into()
+    }
+
+    #[test]
+    fn test_recv_criu_response() {
+        let (tx, rx) = seqpacket_pair();
+
+        // Data only (no SCM_RIGHTS).
+        send_message(&File::from(tx.try_clone().unwrap()), &[1u8; 10]).expect("send");
+        let (data_out, scm_fd) = recv_criu_response(rx.as_fd()).expect("recv failed");
+        assert_eq!(data_out.len(), 10);
+        assert!(scm_fd.is_none());
+
+        // Data + one fd (SCM_RIGHTS).
+        let null = open_dev_null();
+        send_with_fds(&tx, &[2u8; 8], &[null.as_raw_fd()]);
+        let (data_out, scm_fd) = recv_criu_response(rx.as_fd()).expect("recv failed");
         assert_eq!(data_out.len(), 8);
-        let received_fd = scm_fd.expect("expected SCM_RIGHTS fd");
-        assert!(received_fd >= 0);
-        unsafe {
-            libc::close(received_fd);
-            libc::close(fds[0]);
-            libc::close(fds[1]);
+        assert!(scm_fd.is_some(), "expected SCM_RIGHTS fd");
+    }
+
+    #[test]
+    fn received_fd_is_close_on_exec() {
+        let (tx, rx) = seqpacket_pair();
+        let null = open_dev_null();
+        send_with_fds(&tx, &[3u8; 4], &[null.as_raw_fd()]);
+        let (_, scm_fd) = recv_criu_response(rx.as_fd()).expect("recv failed");
+        let fd = scm_fd.expect("expected SCM_RIGHTS fd");
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+            "received fd must be CLOEXEC"
+        );
+    }
+
+    #[test]
+    fn more_than_one_received_fd_is_rejected() {
+        let (tx, rx) = seqpacket_pair();
+        let a = open_dev_null();
+        let b = open_dev_null();
+        send_with_fds(&tx, &[4u8; 4], &[a.as_raw_fd(), b.as_raw_fd()]);
+        assert!(recv_criu_response(rx.as_fd()).is_err());
+    }
+
+    #[test]
+    fn eof_is_an_error() {
+        let (tx, rx) = seqpacket_pair();
+        drop(tx);
+        assert!(recv_criu_response(rx.as_fd()).is_err());
+    }
+
+    fn version(major: i32, minor: i32, sublevel: Option<i32>, gitid: bool) -> rpc::Criu_version {
+        let mut v = rpc::Criu_version::new();
+        v.set_major_number(major);
+        v.set_minor_number(minor);
+        if let Some(s) = sublevel {
+            v.set_sublevel(s);
         }
+        if gitid {
+            v.set_gitid("deadbeef".into());
+        }
+        v
+    }
+
+    #[test]
+    fn version_number_encoding() {
+        assert_eq!(
+            version_number(&version(4, 3, Some(1), false)).unwrap(),
+            40301
+        );
+        assert_eq!(version_number(&version(4, 0, None, false)).unwrap(), 40000);
+        // A git build counts as the next minor release.
+        assert_eq!(
+            version_number(&version(4, 3, Some(1), true)).unwrap(),
+            40400
+        );
+    }
+
+    #[test]
+    fn version_number_rejects_negative_and_overflow() {
+        assert!(version_number(&version(-1, 0, None, false)).is_err());
+        assert!(version_number(&version(4, -3, None, false)).is_err());
+        assert!(version_number(&version(i32::MAX, 0, None, false)).is_err());
+    }
+
+    #[test]
+    fn options_are_cleared_after_a_failed_request() {
+        let mut criu = Criu::new_with_criu_path("/nonexistent/criu".into()).unwrap();
+        criu.set_pid(42);
+        criu.set_config_file("/etc/criu/runc.conf".into());
+        assert!(criu.dump().is_err());
+
+        let mut opts = rpc::Criu_opts::default();
+        criu.fill_criu_opts(&mut opts);
+        assert!(!opts.has_pid());
+        assert!(!opts.has_config_file());
     }
 
     #[test]
