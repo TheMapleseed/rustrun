@@ -246,11 +246,12 @@ pub fn destroy_runtime_mounts(
 /// (C `libcrun_restrict_mounts_in_container`).
 #[cfg(target_os = "linux")]
 pub fn restrict_mounts_in_container(pid: i32, mounts: &[Mount]) -> Result<(), RuntimeMountError> {
-    use crate::mount_flags::{ms, parse_mount_options};
-    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
-    use libcrun_sys::{MOUNT_ATTR_RDONLY, MountAttr, mount_setattr};
+    use crate::mount_flags::{mount_flags_from_statfs, ms, parse_mount_options};
+    use crate::remount::do_mount_setattr;
+    use libcrun_sys::rustix::fs::{Mode, OFlags, fstatfs, open};
+    use libcrun_sys::rustix::io::Errno;
+    use libcrun_sys::rustix::mount::{MountFlags, mount_remount};
     use std::os::fd::AsFd;
-    use std::path::Path;
 
     let ns_path = format!("/proc/{pid}/ns/mnt");
     let mntns = open(
@@ -309,30 +310,72 @@ pub fn restrict_mounts_in_container(pid: i32, mounts: &[Mount]) -> Result<(), Ru
                 crun_utils::errno_message(e.raw_os_error())
             ))
         })?;
+        let root = open(
+            "/",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            RuntimeMountError::Message(format!(
+                "open `/`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
         for m in mounts {
-            let dest = m.destination.as_deref().unwrap_or("/");
             let options = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
             let want = options.flags & (ms::RDONLY | ms::NOSUID | ms::NODEV | ms::NOEXEC);
             if want == 0 {
                 continue;
             }
-            if !Path::new(dest).exists() {
+            let target = m
+                .destination
+                .as_deref()
+                .unwrap_or("/")
+                .trim_start_matches('/');
+            let fd = match crun_utils::safe_openat(
+                &root,
+                Some("/"),
+                target,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) if e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) => continue,
+                Err(e) => {
+                    return Err(RuntimeMountError::Message(format!("open `/{target}`: {e}")));
+                }
+            };
+            let sfs = fstatfs(&fd).map_err(|e| {
+                RuntimeMountError::Message(format!(
+                    "statfs `/{target}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
+            let current = mount_flags_from_statfs(sfs.f_flags as u64);
+            if current & want == want {
                 continue;
             }
-            if let Ok(fd) = open(dest, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()) {
-                let mut attr = MountAttr::default();
-                if want & ms::RDONLY != 0 {
-                    attr.attr_set |= MOUNT_ATTR_RDONLY;
-                }
-                if mount_setattr(fd.as_fd(), false, &attr).is_ok() && want == ms::RDONLY {
-                    continue;
-                }
+            match do_mount_setattr(false, target, &fd, 0, want) {
+                Ok(()) => continue,
+                Err(e)
+                    if e.raw_os_error() == Some(Errno::NOSYS.raw_os_error())
+                        || e.raw_os_error() == Some(Errno::INVAL.raw_os_error()) => {}
+                Err(e) => return Err(RuntimeMountError::Message(e.to_string())),
             }
-            let remount = crate::mount_flags::ParsedMountOptions {
-                flags: ms::BIND | ms::REMOUNT | want,
-                ..Default::default()
-            };
-            let _ = crate::mount::mount_bind(dest, dest, &remount);
+            // Without mount_setattr(2) remount through the path; the remount
+            // clears unspecified per-mount flags, so keep the current ones.
+            let path = format!("/{target}");
+            mount_remount(
+                path.as_str(),
+                MountFlags::from_bits_retain((ms::BIND | want | current) as _),
+                "",
+            )
+            .map_err(|e| {
+                RuntimeMountError::Message(format!(
+                    "remount `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                ))
+            })?;
         }
         Ok(())
     })
