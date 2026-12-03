@@ -174,32 +174,33 @@ pub fn cleared_mount_flags(options: &[String]) -> u64 {
 ///
 /// When neither `noatime` nor `relatime` is set, adds `MS_STRICTATIME` (C).
 pub fn mount_flags_from_statfs(f_flags: u64) -> u64 {
-    // ST_* values match MS_* for these bits on Linux.
+    // `statfs.f_flags` carries ST_* values (<sys/statvfs.h>); several differ
+    // from the MS_* bit of the same name.
+    const ST_RDONLY: u64 = 0x0001;
+    const ST_NOSUID: u64 = 0x0002;
+    const ST_NODEV: u64 = 0x0004;
+    const ST_NOEXEC: u64 = 0x0008;
+    const ST_NOATIME: u64 = 0x0400;
+    const ST_NODIRATIME: u64 = 0x0800;
+    const ST_RELATIME: u64 = 0x1000;
+    const ST_NOSYMFOLLOW: u64 = 0x2000;
+    const MS_NOSYMFOLLOW: u64 = 256;
+
+    let map = [
+        (ST_RDONLY, ms::RDONLY),
+        (ST_NOSUID, ms::NOSUID),
+        (ST_NODEV, ms::NODEV),
+        (ST_NOEXEC, ms::NOEXEC),
+        (ST_NOSYMFOLLOW, MS_NOSYMFOLLOW),
+        (ST_NOATIME, ms::NOATIME),
+        (ST_NODIRATIME, ms::NODIRATIME),
+        (ST_RELATIME, ms::RELATIME),
+    ];
     let mut flags = 0u64;
-    if f_flags & ms::RDONLY != 0 {
-        flags |= ms::RDONLY;
-    }
-    if f_flags & ms::NOSUID != 0 {
-        flags |= ms::NOSUID;
-    }
-    if f_flags & ms::NODEV != 0 {
-        flags |= ms::NODEV;
-    }
-    if f_flags & ms::NOEXEC != 0 {
-        flags |= ms::NOEXEC;
-    }
-    // MS_NOSYMFOLLOW == 256
-    if f_flags & 256 != 0 {
-        flags |= 256;
-    }
-    if f_flags & ms::NOATIME != 0 {
-        flags |= ms::NOATIME;
-    }
-    if f_flags & ms::NODIRATIME != 0 {
-        flags |= ms::NODIRATIME;
-    }
-    if f_flags & ms::RELATIME != 0 {
-        flags |= ms::RELATIME;
+    for (st, ms_bit) in map {
+        if f_flags & st != 0 {
+            flags |= ms_bit;
+        }
     }
     if flags & (ms::NOATIME | ms::RELATIME) == 0 {
         flags |= ms::STRICTATIME;
@@ -325,12 +326,28 @@ mod tests {
 
     #[test]
     fn mount_flags_from_statfs_strictatime() {
-        let only_nosuid = mount_flags_from_statfs(ms::NOSUID);
+        const ST_NOSUID: u64 = 0x0002;
+        const ST_RELATIME: u64 = 0x1000;
+        let only_nosuid = mount_flags_from_statfs(ST_NOSUID);
         assert_eq!(only_nosuid & ms::NOSUID, ms::NOSUID);
         assert_eq!(only_nosuid & ms::STRICTATIME, ms::STRICTATIME);
-        let with_relatime = mount_flags_from_statfs(ms::NOSUID | ms::RELATIME);
+        let with_relatime = mount_flags_from_statfs(ST_NOSUID | ST_RELATIME);
         assert_eq!(with_relatime & ms::STRICTATIME, 0);
         assert_eq!(with_relatime & ms::RELATIME, ms::RELATIME);
+    }
+
+    #[test]
+    fn mount_flags_from_statfs_uses_st_values() {
+        // btrfs root as reported by the kernel: ST_VALID | ST_RELATIME.
+        let f = mount_flags_from_statfs(0x0020 | 0x1000);
+        assert_eq!(f, ms::RELATIME);
+        // ST_NOSYMFOLLOW (0x2000) maps to MS_NOSYMFOLLOW (256); ST_APPEND (256) does not.
+        assert_eq!(mount_flags_from_statfs(0x2000 | 0x1000) & 256, 256);
+        assert_eq!(mount_flags_from_statfs(0x0100 | 0x1000) & 256, 0);
+        assert_eq!(
+            mount_flags_from_statfs(0x0001 | 0x0004 | 0x0400),
+            ms::RDONLY | ms::NODEV | ms::NOATIME
+        );
     }
 
     #[test]
