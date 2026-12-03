@@ -111,7 +111,8 @@ impl RegistryClient {
     }
 
     /// Fetch whatever config and layers of the manifest are not stored yet,
-    /// then record the manifest in `index.json` and tag it.
+    /// then record the manifest in `index.json` and tag it. The manifest
+    /// itself is already stored and verified by `fetch_manifest`.
     fn store_image(
         &self,
         store: &ImageStore,
@@ -141,12 +142,6 @@ impl RegistryClient {
             layer_digests.push(digest);
         }
 
-        // fetch_manifest stored the manifest under the digest the registry
-        // reported; storing it under `manifest_digest` checks the two agree.
-        if !store.has_blob(manifest_digest) {
-            store.put_blob_bytes(Some(manifest_digest), manifest_bytes)?;
-        }
-
         store.add_index_manifest(Descriptor {
             media_type: MEDIA_OCI_MANIFEST.to_string(),
             digest: manifest_digest.as_str(),
@@ -164,8 +159,9 @@ impl RegistryClient {
     }
 
     /// The manifest `reference` names, with its digest and media type, stored
-    /// in `store` on the way. A digest reference already in the store is not
-    /// fetched again.
+    /// in `store` on the way. Content that does not hash to the reference's
+    /// digest (or, for a tag, to the digest the registry claims) is rejected.
+    /// A digest reference already in the store is not fetched again.
     fn fetch_manifest(
         &self,
         store: &ImageStore,
@@ -182,16 +178,11 @@ impl RegistryClient {
 
         let url = self.url(reference, "manifests", &reference.reference());
         progress(&format!("GET {url}"));
-        let (bytes, header_digest, media_type) = self.get(&url, MANIFEST_ACCEPT)?;
-        let digest = match header_digest {
-            Some(digest) => digest,
-            None => store.put_blob_bytes(None, &bytes)?.0,
-        };
-        if store.has_blob(&digest) {
-            store.read_blob(&digest)?;
-        } else {
-            store.put_blob_bytes(Some(&digest), &bytes)?;
-        }
+        let (bytes, claimed_digest, media_type) = self.get(&url, MANIFEST_ACCEPT)?;
+        // A digest reference pins the content. Otherwise the registry's claim
+        // is used, and only as far as the bytes really hash to it.
+        let expected = reference.digest.clone().or(claimed_digest);
+        let (digest, _) = store.put_blob_bytes(expected.as_ref(), &bytes)?;
         Ok((bytes, digest, media_type))
     }
 
@@ -406,4 +397,128 @@ fn select_platform<'a>(
         .or_else(|| candidates().find(|(_, platform)| platform.os == want.os))
         .map(|(manifest, _)| manifest)
         .ok_or(RegistryError::NoPlatformMatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    use rustrun_image_store::hash_reader;
+
+    type Routes = HashMap<String, (&'static str, Vec<u8>)>;
+
+    fn digest_of(bytes: &[u8]) -> ContentDigest {
+        hash_reader(bytes).unwrap().0
+    }
+
+    /// Serve `routes` (path → content type and body) over plain HTTP on
+    /// 127.0.0.1, with a truthful `Docker-Content-Digest`. Returns
+    /// `host:port`.
+    fn serve(routes: Routes) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let routes = Arc::new(routes);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let routes = Arc::clone(&routes);
+                std::thread::spawn(move || answer(stream, &routes));
+            }
+        });
+        address
+    }
+
+    fn answer(mut stream: TcpStream, routes: &Routes) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                return;
+            }
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap_or(0) > 0 && header != "\r\n" {
+                header.clear();
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("");
+            let response = match routes.get(path) {
+                Some((content_type, body)) => {
+                    let mut response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                         Docker-Content-Digest: {}\r\nContent-Length: {}\r\n\r\n",
+                        digest_of(body),
+                        body.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(body);
+                    response
+                }
+                None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            };
+            if stream.write_all(&response).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A one-config, no-layer image: its manifest, and routes serving the
+    /// manifest under `manifest_name` (a tag or digest) plus the config.
+    fn image(manifest_name: impl Fn(&ContentDigest) -> String) -> (ContentDigest, Routes) {
+        let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+        let config_digest = digest_of(&config);
+        let manifest = format!(
+            r#"{{"schemaVersion":2,"mediaType":"{MEDIA_OCI_MANIFEST}","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{config_digest}","size":{}}},"layers":[]}}"#,
+            config.len()
+        )
+        .into_bytes();
+        let manifest_digest = digest_of(&manifest);
+        let routes = HashMap::from([
+            (
+                format!("/v2/app/manifests/{}", manifest_name(&manifest_digest)),
+                (MEDIA_OCI_MANIFEST, manifest),
+            ),
+            (
+                format!("/v2/app/blobs/{config_digest}"),
+                ("application/octet-stream", config),
+            ),
+        ]);
+        (manifest_digest, routes)
+    }
+
+    fn pull(image: &str) -> Result<PullResult, RegistryError> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path()).unwrap();
+        RegistryClient::from_config(AuthConfig::default(), RegistriesConfig::default()).pull(
+            &store,
+            image,
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn tag_pull_stores_the_served_manifest() {
+        let (manifest_digest, routes) = image(|_| "v1".to_string());
+        let host = serve(routes);
+        let pulled = pull(&format!("{host}/app:v1")).unwrap();
+        assert_eq!(pulled.manifest_digest, manifest_digest);
+    }
+
+    #[test]
+    fn digest_pinned_pull_accepts_the_pinned_manifest() {
+        let (manifest_digest, routes) = image(|digest| digest.to_string());
+        let host = serve(routes);
+        let pulled = pull(&format!("{host}/app@{manifest_digest}")).unwrap();
+        assert_eq!(pulled.manifest_digest, manifest_digest);
+    }
+
+    #[test]
+    fn digest_pinned_pull_rejects_another_manifest() {
+        let pinned = digest_of(b"the manifest that was pinned");
+        let (_, routes) = image(|_| pinned.to_string());
+        let host = serve(routes);
+        let result = pull(&format!("{host}/app@{pinned}"));
+        assert!(result.is_err(), "pull pinned to {pinned} gave {result:?}");
+    }
 }
