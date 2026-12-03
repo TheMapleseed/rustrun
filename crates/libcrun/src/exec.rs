@@ -237,7 +237,8 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
 
     // C: anonymous session keyring + oom before join so the forked child inherits.
     if !ctx.no_new_keyring && !no_new_keyring {
-        let _ = crun_linux::create_keyring(None, process.selinux_label.as_deref());
+        crun_linux::create_keyring(None, process.selinux_label.as_deref())
+            .map_err(|e| Error::Message(e.to_string()))?;
     }
     if let Some(score) = process.oom_score_adj {
         crun_linux::set_oom_score_adj(score).map_err(|e| Error::Message(e.to_string()))?;
