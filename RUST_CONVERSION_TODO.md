@@ -1362,8 +1362,9 @@ s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
 ## Code review remediation (2026-12-03)
 
 Full review of the Rust crates (security, functionality, dead code, control
-flow) produced 104 findings, tracked in `canvases/rustrun-code-review.canvas.tsx`
-(ids E*, M*, X*, L*, C*, S*, H*, A*, U*). Fixed in batches; each batch must
+flow) produced 104 findings (ids E*, M*, X*, L*, C*, S*, H*, A*, U*). The
+review notes live outside the repository; each batch below lists the ids it
+closes and what changed. Fixed in batches; each batch must
 keep every guest leg at baseline (`docs/TEST-ENVIRONMENT.md`).
 
 - [x] **Batch 1** quick fixes:
