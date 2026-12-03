@@ -1,41 +1,39 @@
-//! OCI runtime-spec types for the Rust conversion.
+//! Serde types for the OCI runtime spec (`config.json`).
 //!
-//! This is the start of replacing libocispec on Rust-owned paths. Types are
-//! intentionally permissive (`deny_unknown_fields` off) to accept engine
-//! extensions and nulls where the C parser did.
+//! Every field is optional and unknown fields are ignored, so configs written
+//! by engines with their own extensions, or with explicit `null`s, still
+//! load. Whether a field is required is decided where it is used.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 
-/// Accept JSON strings or numbers in string lists (suite configs sometimes
-/// pass integer argv elements like `isatty` `0`).
+/// Deserialize a string list that may also hold numbers, booleans or nulls,
+/// as written by tools that build `args` / `env` from untyped values (an
+/// argv of `["isatty", 0]`). Scalars keep their JSON text; null becomes an
+/// empty string.
 fn deserialize_string_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let opt = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?;
-    match opt {
-        None => Ok(None),
-        Some(values) => {
-            let mut out = Vec::with_capacity(values.len());
-            for v in values {
-                match v {
-                    serde_json::Value::String(s) => out.push(s),
-                    serde_json::Value::Number(n) => out.push(n.to_string()),
-                    serde_json::Value::Bool(b) => out.push(b.to_string()),
-                    serde_json::Value::Null => out.push(String::new()),
-                    other => {
-                        return Err(serde::de::Error::custom(format!(
-                            "expected string or number in string list, got {other}"
-                        )));
-                    }
-                }
-            }
-            Ok(Some(out))
-        }
-    }
+    let Some(values) = Option::<Vec<Value>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    values
+        .into_iter()
+        .map(|value| match value {
+            Value::String(s) => Ok(s),
+            Value::Number(n) => Ok(n.to_string()),
+            Value::Bool(b) => Ok(b.to_string()),
+            Value::Null => Ok(String::new()),
+            other => Err(serde::de::Error::custom(format!(
+                "expected string or number in string list, got {other}"
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 /// Top-level OCI runtime configuration (`config.json`).
@@ -53,6 +51,26 @@ pub struct Spec {
     pub annotations: Option<HashMap<String, Option<String>>>,
 }
 
+impl Spec {
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// The value of annotation `key`; an annotation set to `null` counts as
+    /// absent.
+    pub fn annotation(&self, key: &str) -> Option<&str> {
+        self.annotations
+            .as_ref()?
+            .get(key)
+            .and_then(|v| v.as_deref())
+    }
+}
+
+/// OCI `process`: what runs in the container and with which credentials.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Process {
@@ -70,14 +88,23 @@ pub struct Process {
     pub apparmor_profile: Option<String>,
     pub selinux_label: Option<String>,
     pub oom_score_adj: Option<i32>,
-    /// OCI spells this `execCPUAffinity` (acronym), not serde camelCase.
-    #[serde(rename = "execCPUAffinity", default)]
+    #[serde(rename = "execCPUAffinity")]
     pub exec_cpu_affinity: Option<ExecCpuAffinity>,
     pub io_priority: Option<IoPriority>,
     pub scheduler: Option<Scheduler>,
 }
 
-/// OCI `process.execCpuAffinity`.
+impl Process {
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+/// OCI `process.execCPUAffinity`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecCpuAffinity {
@@ -118,7 +145,6 @@ pub struct ConsoleSize {
 pub struct User {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
-    #[serde(default)]
     pub additional_gids: Option<Vec<u32>>,
     pub username: Option<String>,
     /// Process file-creation mask (`process.user.umask`).
@@ -315,6 +341,16 @@ pub struct LinuxResources {
     pub unified: Option<HashMap<String, String>>,
 }
 
+impl LinuxResources {
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinuxMemory {
@@ -389,16 +425,6 @@ pub struct LinuxHugepageLimit {
     pub limit: Option<u64>,
 }
 
-impl LinuxResources {
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
-    }
-
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
-    }
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LinuxDeviceCgroup {
     pub allow: Option<bool>,
@@ -426,33 +452,6 @@ pub struct Hook {
     pub args: Option<Vec<String>>,
     pub env: Option<Vec<String>>,
     pub timeout: Option<i32>,
-}
-
-impl Process {
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
-    }
-
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
-    }
-}
-
-impl Spec {
-    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
-    }
-
-    pub fn to_json(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(self)
-    }
-
-    pub fn annotation(&self, key: &str) -> Option<&str> {
-        self.annotations
-            .as_ref()?
-            .get(key)
-            .and_then(|v| v.as_deref())
-    }
 }
 
 #[cfg(test)]
@@ -492,6 +491,19 @@ mod tests {
         assert_eq!(
             s2.process.as_ref().unwrap().args.as_ref().unwrap()[0],
             "true"
+        );
+    }
+
+    #[test]
+    fn string_lists_accept_scalars() {
+        let p = Process::from_json(r#"{"args": ["isatty", 0, true, null]}"#).expect("parse");
+        assert_eq!(p.args.unwrap(), ["isatty", "0", "true", ""]);
+        assert!(Process::from_json(r#"{"args": [["nested"]]}"#).is_err());
+        assert!(
+            Process::from_json(r#"{"env": null}"#)
+                .unwrap()
+                .env
+                .is_none()
         );
     }
 
