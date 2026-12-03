@@ -47,18 +47,18 @@ impl RuntimeContext {
 
         let dir = store.state_dir(id)?;
         let fifo = exec_fifo_path(&dir);
-        // C `libcrun_status_write_exec_fifo`: open WRONLY, unlink, then write.
+        // C `libcrun_status_write_exec_fifo`: open WRONLY, unlink, write.
         // Presence of exec.fifo is what `resolve_state` uses for `created`.
+        //
+        // The unlink is deferred until the init has released the fifo (its
+        // CLOEXEC read end closes inside `execve`), so `state` never reports
+        // `running` while `/proc/<pid>/cmdline` is still the runtime's (or
+        // empty, mid-exec). C's window is microseconds; ours spans tearing
+        // down the forked runtime's much larger address space.
         let path = fifo.display().to_string();
         let mut f = OpenOptions::new().write(true).open(&fifo).map_err(|e| {
             Error::Message(format!(
                 "cannot open `{path}`: {}",
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
-        std::fs::remove_file(&fifo).map_err(|e| {
-            Error::Message(format!(
-                "unlink `{path}`: {}",
                 crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             ))
         })?;
@@ -68,6 +68,14 @@ impl RuntimeContext {
                 crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             ))
         })?;
+        wait_exec_fifo_released(&f, status.pid);
+        std::fs::remove_file(&fifo).map_err(|e| {
+            Error::Message(format!(
+                "unlink `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        drop(f);
 
         // C: wait for READY=1 before poststart when a notify socket is set.
         if let Some(sock) = notify_sock.as_ref() {
@@ -169,5 +177,55 @@ fn wait_notify_ready_or_exit(
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Wait (bounded) until the container init has dropped its end of `exec.fifo`.
+///
+/// The init holds the only other descriptor (`O_RDWR | O_CLOEXEC`), closed by
+/// `execve`, by an in-process handler's fd sweep, or by its exit. A FIFO write
+/// end then reports `POLLERR`. Afterwards, wait briefly for the new image's
+/// `cmdline`: its `arg_start` is set slightly after the descriptor table is
+/// cleaned up. Neither wait is fatal: a slow `startContainer` hook only delays
+/// the deadline, like C returning before the init reaches `execve`.
+fn wait_exec_fifo_released(fifo: &std::fs::File, pid: i64) {
+    use libcrun_sys::rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use libcrun_sys::rustix::io::Errno;
+    use std::time::Instant;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let timeout = Timespec {
+            tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(left.subsec_nanos()),
+        };
+        let mut fds = [PollFd::new(fifo, PollFlags::empty())];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return,
+            Ok(_) => {
+                if fds[0]
+                    .revents()
+                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                {
+                    break;
+                }
+            }
+            Err(Errno::INTR) => {}
+            Err(_) => return,
+        }
+    }
+    if pid <= 0 {
+        return;
+    }
+    let cmdline_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < cmdline_deadline {
+        match std::fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(c) if c.is_empty() => std::thread::sleep(Duration::from_millis(1)),
+            _ => return,
+        }
     }
 }
