@@ -1836,6 +1836,11 @@ pub fn main() -> ExitCode {
     if let Err(e) = libcrun_sys::restore_default_sigpipe() {
         eprintln!("crun: cannot restore SIGPIPE: {e}");
     }
+    // A caller that ignores SIGCHLD would otherwise make every waited-for
+    // process (container init, exec, CRIU) look like it was never our child.
+    if let Err(e) = libcrun_sys::restore_default_sigchld() {
+        eprintln!("crun: cannot restore SIGCHLD: {e}");
+    }
     let argv0 = env::args().next().unwrap_or_else(|| "rustrun".into());
     let args: Vec<String> = env::args().skip(1).collect();
     let (mut globals, rest) = match parse_global(&args) {

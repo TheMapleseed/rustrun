@@ -423,12 +423,26 @@ pub fn unblock_all_signals() -> Result<(), Errno> {
 /// terminating the process like a C program, and every child inherits the
 /// ignored disposition across `exec`.
 pub fn restore_default_sigpipe() -> Result<(), Errno> {
-    // SAFETY: `sigaction` with `SIG_DFL` and a zeroed mask; no handler runs.
+    set_default_disposition(libc::SIGPIPE)
+}
+
+/// Restore `SIGCHLD` to `SIG_DFL` without `SA_NOCLDWAIT`.
+///
+/// Both are inherited across `exec` from whoever started us. Either one makes
+/// the kernel reap our children itself and discard their exit status, so the
+/// container's exit code is lost (`waitpid` reports `ECHILD`).
+pub fn restore_default_sigchld() -> Result<(), Errno> {
+    set_default_disposition(libc::SIGCHLD)
+}
+
+fn set_default_disposition(signo: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: `sigaction` with `SIG_DFL`, no flags and a zeroed mask; no
+    // handler runs.
     #[allow(unsafe_code)]
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
         act.sa_sigaction = libc::SIG_DFL;
-        if libc::sigaction(libc::SIGPIPE, &act, std::ptr::null_mut()) < 0 {
+        if libc::sigaction(signo, &act, std::ptr::null_mut()) < 0 {
             return Err(errno_last());
         }
     }
@@ -967,6 +981,55 @@ impl Ifreq {
             name,
             flags: (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short,
             _pad: [0; 22],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run in a forked child: the disposition is process-wide and other tests
+    /// wait for their own children concurrently.
+    #[test]
+    #[allow(unsafe_code)]
+    fn restore_default_sigchld_keeps_child_exit_status() {
+        // SAFETY: after fork the child only calls async-signal-safe functions
+        // (sigaction, fork, waitpid, _exit) and never returns into the harness.
+        unsafe {
+            let child = libc::fork();
+            assert!(child >= 0, "fork failed");
+            if child == 0 {
+                let mut ign: libc::sigaction = std::mem::zeroed();
+                ign.sa_sigaction = libc::SIG_IGN;
+                ign.sa_flags = libc::SA_NOCLDWAIT;
+                if libc::sigaction(libc::SIGCHLD, &ign, std::ptr::null_mut()) < 0
+                    || restore_default_sigchld().is_err()
+                {
+                    libc::_exit(2);
+                }
+                let mut now: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut now) < 0
+                    || now.sa_sigaction != libc::SIG_DFL
+                    || now.sa_flags & libc::SA_NOCLDWAIT != 0
+                {
+                    libc::_exit(3);
+                }
+                let grandchild = libc::fork();
+                if grandchild == 0 {
+                    libc::_exit(42);
+                }
+                let mut status = 0;
+                if grandchild < 0 || libc::waitpid(grandchild, &mut status, 0) != grandchild {
+                    libc::_exit(4);
+                }
+                let ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42;
+                libc::_exit(if ok { 0 } else { 5 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            assert!(libc::WIFEXITED(status), "child did not exit: {status:#x}");
+            assert_eq!(libc::WEXITSTATUS(status), 0);
         }
     }
 }
