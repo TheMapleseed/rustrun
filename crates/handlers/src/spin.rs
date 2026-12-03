@@ -100,56 +100,6 @@ impl Handler for SpinHandler {
 }
 
 fn bind_host_path_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::path::PathBuf;
-
-        use libcrun_sys::rustix::mount::{self, MountFlags, MountPropagationFlags};
-
-        let src = Path::new(host);
-        if !src.exists() {
-            return Ok(());
-        }
-        let dest: PathBuf = Path::new(rootfs).join(rel_dest);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                HandlerError::Message(format!(
-                    "mkdir `{}`: {}",
-                    parent.display(),
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
-        }
-        // Ensure a mount target exists for a file bind.
-        if !dest.exists() {
-            std::fs::File::create(&dest).map_err(|e| {
-                HandlerError::Message(format!(
-                    "create file `{}`: {}",
-                    dest.display(),
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
-        }
-        mount::mount_bind_recursive(src, &dest).map_err(|e| {
-            HandlerError::Message(format!(
-                "mount `{}` to `{}`: {}",
-                src.display(),
-                dest.display(),
-                crun_utils::errno_message(e.raw_os_error())
-            ))
-        })?;
-        // Match C options: ro,nosuid,nodev,rprivate (approx via remount + propagation).
-        let _ = mount::mount_remount(
-            &dest,
-            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
-            "",
-        );
-        let _ = mount::mount_change(&dest, MountPropagationFlags::PRIVATE);
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (host, rootfs, rel_dest);
-        Ok(())
-    }
+    // C options: ro,nosuid,nodev,rprivate.
+    crate::host_engine::bind_host_file_into_rootfs(Path::new(host), rootfs, rel_dest)
 }

@@ -91,45 +91,11 @@ fn cookie_host(cookie: Option<&Cookie>) -> Result<&PathBuf> {
 }
 
 fn bind_dir_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::path::{Path, PathBuf};
-
-        use libcrun_sys::rustix::mount::{self, MountFlags, MountPropagationFlags};
-
-        let src = Path::new(host);
-        if !src.is_dir() {
-            // C returns the bind-mount error; tolerate a missing host path so
-            // non-Mono hosts can still select the handler for tests.
-            return Ok(());
-        }
-        let dest: PathBuf = Path::new(rootfs).join(rel_dest);
-        std::fs::create_dir_all(&dest).map_err(|e| {
-            HandlerError::Message(format!(
-                "mkdir `{}`: {}",
-                dest.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
-        mount::mount_bind_recursive(src, &dest).map_err(|e| {
-            HandlerError::Message(format!(
-                "mount `{}` to `{}`: {}",
-                src.display(),
-                dest.display(),
-                crun_utils::errno_message(e.raw_os_error())
-            ))
-        })?;
-        let _ = mount::mount_remount(
-            &dest,
-            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
-            "",
-        );
-        let _ = mount::mount_change(&dest, MountPropagationFlags::PRIVATE);
-        Ok(())
+    let src = std::path::Path::new(host);
+    // C returns the bind-mount error; tolerate a missing host path so
+    // non-Mono hosts can still select the handler for tests.
+    if !src.is_dir() {
+        return Ok(());
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (host, rootfs, rel_dest);
-        Ok(())
-    }
+    crate::host_engine::bind_host_path_into_rootfs(src, rootfs, rel_dest, true)
 }

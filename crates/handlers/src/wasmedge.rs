@@ -104,51 +104,10 @@ fn needs_wasmedge_plugin_mount() -> bool {
 }
 
 fn bind_dir_into_rootfs(host: &str, rootfs: &str, rel_dest: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::path::{Path, PathBuf};
-
-        use libcrun_sys::rustix::mount::{self, MountFlags, MountPropagationFlags};
-
-        let src = Path::new(host);
-        if !src.is_dir() {
-            // C ignores ENOENT for the plugin directory.
-            return Ok(());
-        }
-        let dest: PathBuf = Path::new(rootfs).join(rel_dest);
-        if dest.exists() {
-            return Ok(());
-        }
-        std::fs::create_dir_all(&dest).map_err(|e| {
-            HandlerError::Message(format!(
-                "mkdir `{}`: {}",
-                dest.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
-        match mount::mount_bind_recursive(src, &dest) {
-            Ok(()) => {}
-            Err(e) if e == libcrun_sys::rustix::io::Errno::NOENT => return Ok(()),
-            Err(e) => {
-                return Err(HandlerError::Message(format!(
-                    "mount `{}` to `{}`: {}",
-                    src.display(),
-                    dest.display(),
-                    crun_utils::errno_message(e.raw_os_error())
-                )));
-            }
-        }
-        let _ = mount::mount_remount(
-            &dest,
-            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV,
-            "",
-        );
-        let _ = mount::mount_change(&dest, MountPropagationFlags::PRIVATE);
-        Ok(())
+    let src = std::path::Path::new(host);
+    // C ignores ENOENT for the plugin directory, and keeps one the image ships.
+    if !src.is_dir() || crate::host_engine::open_in_rootfs(rootfs, rel_dest)?.is_some() {
+        return Ok(());
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (host, rootfs, rel_dest);
-        Ok(())
-    }
+    crate::host_engine::bind_host_path_into_rootfs(src, rootfs, rel_dest, true)
 }

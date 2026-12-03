@@ -120,10 +120,6 @@ impl Handler for KrunHandler {
 /// C BeforeUserns: unlink any untrusted `.krun_config.json`, then write the
 /// runtime `state_dir/config.json` contents (CVE-2025-24965).
 fn dump_krun_config(ctx: &ConfigureCtx<'_>) -> Result<()> {
-    let dest = Path::new(ctx.rootfs).join(KRUN_CONFIG_FILE);
-    // Never open an existing path under the user-controlled rootfs.
-    let _ = std::fs::remove_file(&dest);
-
     let bytes = if let Some(src) = ctx.state_config_path {
         std::fs::read(src).map_err(|e| {
             HandlerError::Message(format!(
@@ -136,33 +132,47 @@ fn dump_krun_config(ctx: &ConfigureCtx<'_>) -> Result<()> {
         b"{}\n".to_vec()
     };
 
-    // O_EXCL create: refuse if a race recreated the path.
-    #[cfg(unix)]
+    // Never open an existing path under the user-controlled rootfs: unlink
+    // it relative to the rootfs fd, then O_EXCL|O_NOFOLLOW create (refuse if
+    // a race recreated the path).
+    #[cfg(target_os = "linux")]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o444)
-            .open(&dest)
-            .map_err(|e| {
-                HandlerError::Message(format!(
-                    "open `{}` for writing: {}",
-                    dest.display(),
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
-        f.write_all(&bytes).map_err(|e| {
-            HandlerError::Message(format!(
-                "write to `{}`: {}",
-                dest.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
+        use libcrun_sys::rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
+        use libcrun_sys::rustix::io::Errno;
+
+        let dest = format!("{}/{KRUN_CONFIG_FILE}", ctx.rootfs);
+        let errno_text = |e: Errno| crun_utils::errno_message(e.raw_os_error());
+        let root_fd = open(
+            ctx.rootfs,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| HandlerError::Message(format!("open `{}`: {}", ctx.rootfs, errno_text(e))))?;
+        match unlinkat(&root_fd, KRUN_CONFIG_FILE, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(e) if e == Errno::NOENT => {}
+            Err(e) => {
+                return Err(HandlerError::Message(format!(
+                    "unlink `{dest}`: {}",
+                    errno_text(e)
+                )));
+            }
+        }
+        let fd = openat(
+            &root_fd,
+            KRUN_CONFIG_FILE,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o444),
+        )
+        .map_err(|e| {
+            HandlerError::Message(format!("open `{dest}` for writing: {}", errno_text(e)))
         })?;
+        crun_utils::safe_write(&fd, &dest, &bytes)
+            .map_err(|e| HandlerError::Message(e.to_string()))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
+        let dest = Path::new(ctx.rootfs).join(KRUN_CONFIG_FILE);
         std::fs::write(&dest, &bytes).map_err(|e| {
             HandlerError::Message(format!(
                 "open `{}` for writing: {}",
@@ -214,52 +224,94 @@ fn host_device_present(path: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn spec_has_device_node(rootfs: &str, rel: &str) -> bool {
-    Path::new(rootfs).join(rel).exists()
+    matches!(crate::host_engine::open_in_rootfs(rootfs, rel), Ok(Some(_)))
 }
 
+/// Bind the host node onto `rel` (in-root), else `mknod` it; every step is
+/// relative to an in-root fd of the parent directory.
 #[cfg(target_os = "linux")]
 fn bind_or_mknod_char(rootfs: &str, rel: &str, host: &str, major: u32, minor: u32) -> Result<()> {
-    use std::path::PathBuf;
+    use std::os::fd::AsRawFd;
 
-    use libcrun_sys::rustix::fs::{self as rfs, CWD, FileType, Mode};
+    use libcrun_sys::rustix::fs::{
+        AtFlags, FileType, Mode, OFlags, makedev, mknodat, open, openat, unlinkat,
+    };
+    use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::mount;
 
-    let dest: PathBuf = Path::new(rootfs).join(rel);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            HandlerError::Message(format!(
-                "mkdir `{}`: {}",
-                parent.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
+    let errno_text = |e: Errno| crun_utils::errno_message(e.raw_os_error());
+    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(HandlerError::Message(format!(
+            "invalid device path `/{rel}`"
+        )));
     }
+    let root_fd = open(
+        rootfs,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| HandlerError::Message(format!("open `{rootfs}`: {}", errno_text(e))))?;
+    let dirfd = crun_utils::safe_create_and_open_ref_at(
+        &root_fd,
+        rootfs,
+        parent,
+        true,
+        Mode::from_bits_truncate(0o755),
+    )
+    .map_err(|e| HandlerError::Message(e.to_string()))?;
+
     if Path::new(host).exists() {
-        if !dest.exists() {
-            std::fs::File::create(&dest).map_err(|e| {
-                HandlerError::Message(format!(
-                    "create file `{}`: {}",
-                    dest.display(),
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
-        }
-        if mount::mount_bind(host, &dest).is_ok() {
+        let (target, created) = match openat(
+            &dirfd,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => (fd, false),
+            Err(e) if e == Errno::NOENT => {
+                let fd = openat(
+                    &dirfd,
+                    name,
+                    OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .map_err(|e| {
+                    HandlerError::Message(format!("openat `/{rel}`: {}", errno_text(e)))
+                })?;
+                (fd, true)
+            }
+            Err(e) => {
+                return Err(HandlerError::Message(format!(
+                    "openat `/{rel}`: {}",
+                    errno_text(e)
+                )));
+            }
+        };
+        let fd_path = format!("/proc/self/fd/{}", target.as_raw_fd());
+        if mount::mount_bind(host, fd_path.as_str()).is_ok() {
             return Ok(());
         }
+        if created {
+            unlinkat(&dirfd, name, AtFlags::empty()).map_err(|e| {
+                HandlerError::Message(format!("unlink `/{rel}`: {}", errno_text(e)))
+            })?;
+        }
     }
-    let mode = Mode::from_bits_truncate(0o666);
-    let dev = rfs::makedev(major, minor);
-    if !dest.exists() {
-        rfs::mknodat(CWD, dest.as_os_str(), FileType::CharacterDevice, mode, dev).map_err(|e| {
-            HandlerError::Message(format!(
-                "mknodat `{}`: {}",
-                dest.display(),
-                crun_utils::errno_message(e.raw_os_error())
-            ))
-        })?;
+    match mknodat(
+        &dirfd,
+        name,
+        FileType::CharacterDevice,
+        Mode::from_bits_truncate(0o666),
+        makedev(major, minor),
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::EXIST => Ok(()),
+        Err(e) => Err(HandlerError::Message(format!(
+            "mknodat `/{rel}`: {}",
+            errno_text(e)
+        ))),
     }
-    Ok(())
 }
 
 fn allow_host_char_device(spec: &mut crun_oci_spec::Spec, path: &str, type_ch: &str) -> Result<()> {
