@@ -249,6 +249,17 @@ copied into the guest. Building it inside the guest under TCG is much slower.
     wrote `userns-wait` through a **path** under the state directory, and a path walk
     through a directory owned by an unmapped id fails (`EACCES`). The init now uses the
     state directory fd it opened before the clone (as C does with its sync socket).
+31. **Flakes are measured against the oracle with a loop, not a single run.** A rare
+    failure is only meaningful next to the oracle's rate on the same guest. Run one test
+    many times as root from `/home/fedora/crun` (`mount --make-rshared /` first, like the
+    harness), with `PYTHONPATH=tests OCI_RUNTIME=<binary> INIT=tests/init
+    RUN_TESTS=<name> python3 tests/<file>.py`, and keep the TAP log of each failure.
+    `checkpoint-restore` this way: oracle 0/1500, rustrun 3/1500 (`first_cmdline` empty
+    or still the runtime's), and 1500/1500 after the `start` fix (open items, CP.9).
+    `checkpoint-restore-with-runc-config` fails on every run on the 1.30.1 oracle (it
+    does not hand `/etc/criu/runc.conf` to CRIU), so that one only measures rustrun.
+    Under TCG, `pkill -f <pattern>` over `ssh` also matches the remote shell whose
+    command line contains the pattern; anchor it (`pkill -f "^sh /tmp/loop"`).
 
 ## Harness changes (runner scripts and build files)
 
@@ -313,11 +324,24 @@ crun rejects by design.
 
 ## Open items
 
-- One flake remains in `test_checkpoint_restore.py`: `checkpoint-restore-with-runc-config`
-  failed about 1 run in 40 to 100 (`log file not found .../runc-dump.log`: CRIU did not
-  use the `log-file=` of `/etc/criu/runc.conf` for the dump). The config file path and
-  contents handed to CRIU were correct in every traced run, and 260 consecutive runs
-  with tracing (also under CPU load) passed, so the cause is not yet known.
+- Fixed: the `test_checkpoint_restore.py` flake (CP.9). The tests start the container
+  with `run --detach` without waiting for it, poll `state` until `running`, then read
+  `/proc/<pid>/cmdline`. `start` unlinked `exec.fifo` (which makes `state` say
+  `running`) before the init had even woken up, and inside `execve` the kernel tears
+  down the forked runtime's address space, which is far larger than C crun's and takes
+  milliseconds under TCG. The cmdline read then saw the runtime's argv or an empty one.
+  `start` now writes the fifo, waits until the init drops its `O_CLOEXEC` end (`POLLERR`
+  on the write end) and the new cmdline is in place, and only then unlinks. Measured
+  with item 31: 3/1500 before, 1500/1500 after (oracle 0/1500). The earlier
+  `runc-dump.log not found` reports were the same race seen through another test.
+- Fixed: `rustrun --version | head -1` panicked on `EPIPE`, and `> /dev/full` panicked
+  on `ENOSPC`. The Rust runtime ignores `SIGPIPE`; rustrun now restores `SIG_DFL` at
+  startup (also for every child it spawns) and its CLI output ignores write errors like
+  C `printf`. Both now match the oracle (exit 141, exit 0).
+- Not reproduced (CP.13): leaked `/init memhog 10` processes after failed CRIU tests.
+  With `ENOSPC` injected into the pre-dump test at several tmpfs sizes, neither rustrun
+  nor the oracle left a process or a container behind, and 3 full CRIU file runs left
+  none. The earlier leaks were from manually killed runs and a full `/tmp` (item 25).
 - The TTY, systemd, selinux, rootless and v1 legs are all part of `guest-run.sh` now.
 - Tests that cannot pass on any runtime as written (test defects, reported rather than
   edited): `sysctl-kernel-hostname` and `sysctl-multiple` (skip on the always-rejected
@@ -327,6 +351,3 @@ crun rejects by design.
 - `process-apparmor-profile*` run in the Ubuntu guest (item 30), not in the Fedora
   guest. `cgroup-cpu-realtime` needs a kernel with `CONFIG_RT_GROUP_SCHED` (neither
   Fedora's nor Ubuntu's stock kernel has it).
-- `rustrun --version | head -1` panics on `EPIPE` (print to a closed stdout).
-- The CRIU tests can leave `/init memhog 10` processes behind when a test fails;
-  whether a rustrun restore/delete path leaks them is not yet investigated.

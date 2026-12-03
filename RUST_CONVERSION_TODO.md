@@ -932,11 +932,12 @@ environment. Details, skip audit and environment changes:
 | **CP.6** | Re-run the full suite on rustrun and record the final numbers | **done 2026-12-02**: rustrun 540 ok / **0 not ok** / 38 skip (`rustrun_exit=0`). Oracle 1.30.1: 493 / 47 / 39 |
 | **CP.7** | `test_checkpoint_restore.py`: `rustrun checkpoint --pre-dump` hung in `criu swrk` (socket leak in rust-criu) | **fixed**: vendored rust-criu patch, CRIU 4.3.1, SELinux module v1.1, ext-ns CLOEXEC, `wait` vs `waitpid(None)`, pre-dump `track_mem` / parent path, post-restore mount restrictions, cgroup cleanup on failed restore, `run --detach` waits for exec. 15/15 in 10 consecutive guest runs |
 | **CP.8** | Run the binary-level suite in the x86-64 QEMU guest for both rustrun and the upstream 1.30.1 oracle, with no manual kills (see [docs/TEST-ENVIRONMENT.md](docs/TEST-ENVIRONMENT.md)). Earlier amd64-container results are invalid (arm64 `tests/init`) | **done** 2026-12-02 (oracle binary GPG-verified against `crun.keyring`) |
-| **CP.9** | Flake: `checkpoint-restore-with-runc-config` fails about 1 run in 40–100 (`runc-dump.log` not found) | open: cause unknown, not reproduced with tracing in 260 runs |
+| **CP.9** | Flake: CRIU tests read `/proc/<pid>/cmdline` right after `state` says `running` and got the runtime's argv or an empty one (3/1500; oracle 0/1500) | **fixed**: `start` unlinks `exec.fifo` only after the init dropped its CLOEXEC fifo end and has its new cmdline; 1500/1500 |
 | **CP.10** | cgroup **v1** writers (`devices.allow/deny`, `net_cls`/`net_prio`), per-hierarchy enter/mount, `disableOOMKiller` parsing, CRIU v1 external mounts | done: hybrid-guest v1 leg 537 ok, the only 3 failures also fail on the 1.30.1 oracle |
 | **CP.11** | Guest legs: PTY, systemd, selinux, rootless, v1 | done: `.oracle/vm/guest-run.sh` (see `docs/TEST-ENVIRONMENT.md` item 26) |
 | **CP.12** | AppArmor leg (3 tests): Ubuntu 24.04 guest, `.oracle/vm/start-vm-ubuntu.sh` + `apparmor-leg.sh` | done: all 3 pass on rustrun and oracle. `cgroup-cpu-realtime` still needs a kernel with `RT_GROUP_SCHED` (open) |
-| **CP.13** | Possible leak of `/init memhog` processes after failed CRIU tests | open: not investigated |
+| **CP.13** | Possible leak of `/init memhog` processes after failed CRIU tests | not reproduced: `ENOSPC` fault injection leaves nothing behind on rustrun or the oracle; earlier leaks came from killed runs and a full `/tmp` |
+| **CP.14** | `rustrun --version \| head -1` panicked (`EPIPE`); `> /dev/full` panicked (`ENOSPC`) | **fixed**: `SIGPIPE` back to `SIG_DFL` at startup, CLI output ignores write errors (exit 141 / 0 like the oracle) |
 
 **Fixed this pass (2026-12-02):**
 
