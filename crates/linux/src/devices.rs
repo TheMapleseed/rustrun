@@ -718,52 +718,48 @@ fn create_dev_symlinks(devfd: impl std::os::fd::AsFd) -> Result<(), DeviceError>
         ("pts/ptmx", "ptmx", true),
     ];
 
+    // C `retry_unlink`: unlink (rmdir on EISDIR); on EBUSY detach the covering
+    // mount and retry. Each retry follows a successful detach, which removes
+    // one mount, so the loop is bounded by the mount stack on the entry.
+    let remove_entry = |name: &str| -> bool {
+        loop {
+            let ret = match unlinkat(&devfd, name, AtFlags::empty()) {
+                Err(e) if e == Errno::ISDIR => unlinkat(&devfd, name, AtFlags::REMOVEDIR),
+                r => r,
+            };
+            match ret {
+                Ok(()) => return true,
+                Err(e) if e == Errno::BUSY => {
+                    let Ok(tfd) = openat(
+                        &devfd,
+                        name,
+                        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                        Mode::empty(),
+                    ) else {
+                        return false;
+                    };
+                    let procpath = format!("/proc/self/fd/{}", tfd.as_fd().as_raw_fd());
+                    if unmount(procpath.as_str(), UnmountFlags::DETACH).is_err() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    };
+
     for &(target, name, force) in LINKS {
         loop {
             match libcrun_sys::rustix::fs::symlinkat(target, &devfd, name) {
                 Ok(()) => break,
                 Err(e) if e == Errno::EXIST && !force => break,
-                Err(e) if e == Errno::EXIST && force => {
-                    // C: unlink; on EISDIR use AT_REMOVEDIR; on EBUSY peel
-                    // a covering mount via `/proc/self/fd/<tfd>` then retry.
-                    match unlinkat(&devfd, name, AtFlags::empty()) {
-                        Ok(()) => continue,
-                        Err(ue) if ue == Errno::ISDIR => {
-                            match unlinkat(&devfd, name, AtFlags::REMOVEDIR) {
-                                Ok(()) => continue,
-                                Err(ue2) if ue2 == Errno::BUSY => {}
-                                Err(ue2) => {
-                                    return Err(DeviceError::Message(format!(
-                                        "symlinkat `/dev/{name}`: {e} (unlink: {ue2})"
-                                    )));
-                                }
-                            }
-                        }
-                        Err(ue) if ue == Errno::BUSY => {}
-                        Err(ue) => {
-                            return Err(DeviceError::Message(format!(
-                                "symlinkat `/dev/{name}`: {e} (unlink: {ue})"
-                            )));
-                        }
-                    }
-                    if let Ok(tfd) = openat(
-                        &devfd,
-                        name,
-                        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                        Mode::empty(),
-                    ) {
-                        let procpath = format!("/proc/self/fd/{}", tfd.as_raw_fd());
-                        let _ = unmount(procpath.as_str(), UnmountFlags::DETACH);
-                        let _ = tfd.as_fd();
-                        continue;
-                    }
-                    return Err(DeviceError::Message(format!(
-                        "symlinkat `/dev/{name}`: {e}"
-                    )));
-                }
+                // A removed entry is replaced on the next pass; a recreated
+                // conflicting entry needs a fresh successful removal again.
+                Err(e) if e == Errno::EXIST && remove_entry(name) => {}
                 Err(e) => {
                     return Err(DeviceError::Message(format!(
-                        "symlinkat `/dev/{name}`: {e}"
+                        "symlinkat `/dev/{name}`: {}",
+                        crun_utils::errno_message(e.raw_os_error())
                     )));
                 }
             }
