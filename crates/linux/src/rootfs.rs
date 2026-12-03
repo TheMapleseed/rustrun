@@ -563,24 +563,30 @@ fn prepare_sysfs_or_proc_mount(rootfs: &Path, dest_rel: &str) -> Result<(), Root
                 "invalid target `{rel}`: it must be mounted at the root"
             )));
         }
-        ensure_dest(rootfs, &rootfs.join(rel), false)
+        ensure_dest_in_root(rootfs, &rootfs.join(rel), false).map(|_| ())
     }
 }
 
 /// Ensure mount destination exists (directory for most mounts).
 ///
 /// Matches C `crun_safe_create_and_open_ref_at`: dangling symlinks on the way
-/// are resolved within `rootfs` and their targets created.
-fn ensure_dest(rootfs: &Path, path: &Path, is_file_like: bool) -> Result<(), RootfsError> {
+/// are resolved within `rootfs` and their targets created. Returns the
+/// destination as resolved inside `rootfs`, so later path-based calls never
+/// follow a rootfs symlink out to the host.
+fn ensure_dest_in_root(
+    rootfs: &Path,
+    path: &Path,
+    is_file_like: bool,
+) -> Result<Option<PathBuf>, RootfsError> {
     let mode = libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o755);
     if let Ok(rel) = path.strip_prefix(rootfs) {
         let rel_s = rel.to_string_lossy();
         if rel_s.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let _ = crun_utils::safe_create_and_open_ref_under(rootfs, &rel_s, !is_file_like, mode)
+        let fd = crun_utils::safe_create_and_open_ref_under(rootfs, &rel_s, !is_file_like, mode)
             .map_err(|e| RootfsError::Message(e.to_string()))?;
-        return Ok(());
+        return in_root_target(rootfs, &fd, &rel_s).map(Some);
     }
     if is_file_like {
         if let Some(parent) = path.parent() {
@@ -608,7 +614,39 @@ fn ensure_dest(rootfs: &Path, path: &Path, is_file_like: bool) -> Result<(), Roo
             ))
         })?;
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Host path of an fd opened inside `rootfs`, re-rooted on `rootfs` so later
+/// path-based mount calls hit the same in-root object (C `real_target` =
+/// `/proc/self/fd/N`). Fails when the object is not below the rootfs.
+fn in_root_target(rootfs: &Path, fd: &OwnedFd, dest: &str) -> Result<PathBuf, RootfsError> {
+    let outside = || {
+        RootfsError::Message(format!(
+            "mount destination `/{dest}` resolves outside the rootfs"
+        ))
+    };
+    let real = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|e| {
+        RootfsError::Message(format!(
+            "readlink mount destination `/{dest}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    let canonical_root = fs::canonicalize(rootfs).map_err(|e| {
+        RootfsError::Message(format!(
+            "realpath `{}`: {}",
+            rootfs.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    let rel = real.strip_prefix(&canonical_root).map_err(|_| outside())?;
+    if rel
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(outside());
+    }
+    Ok(rootfs.join(rel))
 }
 
 /// True when this is a non-bind `proc` mount (C `is_proc_mount`).
@@ -2042,39 +2080,63 @@ pub fn apply_mount_with_opts(
     };
     // C `prepare_sysfs_or_proc_mount` before generic ensure for proc/sysfs.
     let is_sysfs_or_proc = matches!(fstype, "proc" | "sysfs") && !bind;
-    if is_sysfs_or_proc {
+    let target = if is_sysfs_or_proc {
         prepare_sysfs_or_proc_mount(rootfs, dest_s)?;
+        target
     } else if dest_nofollow {
         // C `OPTION_DEST_NOFOLLOW`: destination must already exist; do not
         // follow or recreate through a dangling symlink. Also reject overlays
         // of proc/sysfs/devpts (`check_valid_no_follow_file_system`).
         #[cfg(target_os = "linux")]
         {
-            use libcrun_sys::rustix::fs::{Mode, OFlags, open};
-            let fd = open(
-                &target,
-                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| {
-                RootfsError::Message(format!(
-                    "dest-nofollow: cannot open `{}`: {e}",
-                    target.display()
-                ))
-            })?;
+            use libcrun_sys::rustix::fs::{Mode, OFlags};
             let dest_check = dest_s.trim_start_matches('/');
-            check_valid_no_follow_file_system(&fd, dest_check)?;
+            if dest_check.is_empty() {
+                target
+            } else {
+                let root_s = rootfs.to_string_lossy();
+                let root_fd = libcrun_sys::rustix::fs::open(
+                    rootfs,
+                    OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    RootfsError::Message(format!(
+                        "open `{}`: {}",
+                        rootfs.display(),
+                        crun_utils::errno_message(e.raw_os_error())
+                    ))
+                })?;
+                let fd = crun_utils::safe_openat(
+                    &root_fd,
+                    Some(&root_s),
+                    dest_check,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    RootfsError::Message(format!(
+                        "dest-nofollow: cannot open `{}`: {e}",
+                        target.display()
+                    ))
+                })?;
+                check_valid_no_follow_file_system(&fd, dest_check)?;
+                in_root_target(rootfs, &fd, dest_check)?
+            }
         }
         #[cfg(not(target_os = "linux"))]
-        if fs::symlink_metadata(&target).is_err() {
-            return Err(RootfsError::Message(format!(
-                "dest-nofollow: `{}` does not exist",
-                target.display()
-            )));
+        {
+            if fs::symlink_metadata(&target).is_err() {
+                return Err(RootfsError::Message(format!(
+                    "dest-nofollow: `{}` does not exist",
+                    target.display()
+                )));
+            }
+            target
         }
     } else {
-        ensure_dest(rootfs, &target, file_dest)?;
-    }
+        ensure_dest_in_root(rootfs, &target, file_dest)?.unwrap_or(target)
+    };
 
     // C `append_tmpfs_mode_if_missing`: inherit destination mode when unset.
     if fstype == "tmpfs" && !options.data.iter().any(|d| d.starts_with("mode=")) {
@@ -2902,6 +2964,27 @@ mod tests {
         cgroups_create_symlinks(&tmp).unwrap(); // EEXIST ignored
         assert!(tmp.join("cpu").is_symlink());
         assert!(tmp.join("cpuacct").is_symlink());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_destination_symlink_resolves_in_root() {
+        let tmp = std::env::temp_dir().join(format!("crun-dest-in-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let host_dir = tmp.join("host-dir");
+        let rootfs = tmp.join("rootfs");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+        // Absolute link naming a host directory that also exists on the host.
+        std::os::unix::fs::symlink(&host_dir, rootfs.join("link")).unwrap();
+
+        let resolved = ensure_dest_in_root(&rootfs, &rootfs.join("link"), false)
+            .unwrap()
+            .unwrap();
+        let rel = host_dir.strip_prefix("/").unwrap();
+        assert_eq!(resolved, rootfs.join(rel));
+        assert!(rootfs.join(rel).is_dir());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
