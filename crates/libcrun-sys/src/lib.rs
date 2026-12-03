@@ -125,8 +125,8 @@ pub use linux_sched::{
 pub use linux_seccomp::{
     SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_FILTER_FLAG_SPEC_ALLOW,
     SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV, SECCOMP_SET_MODE_FILTER,
-    SeccompNotifSizes, seccomp_get_notif_sizes, seccomp_notif_recv, seccomp_notif_reply_enotsup,
-    seccomp_notif_send, seccomp_set_mode_filter,
+    SeccompNotifBuffers, SeccompNotifResponse, SeccompNotifSizes, seccomp_get_notif_sizes,
+    seccomp_notif_reply_enotsup, seccomp_set_mode_filter,
 };
 #[cfg(target_os = "linux")]
 pub use linux_seccomp_notify::{

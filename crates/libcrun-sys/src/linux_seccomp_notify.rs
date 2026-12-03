@@ -11,11 +11,8 @@ use std::ptr;
 use rustix::io::Errno;
 
 use crate::linux_seccomp::{
-    SeccompNotifSizes, seccomp_get_notif_sizes, seccomp_notif_recv, seccomp_notif_send,
+    SeccompNotifBuffers, SeccompNotifResponse, SeccompNotifSizes, seccomp_get_notif_sizes,
 };
-
-/// `SECCOMP_USER_NOTIF_FLAG_CONTINUE` (linux/seccomp.h).
-const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
 
 /// How a plugin handled one notification (C `RUN_OCI_SECCOMP_NOTIFY_HANDLE_*`).
 pub const NOTIFY_HANDLE_NOT_HANDLED: c_int = 0;
@@ -54,8 +51,7 @@ struct Plugin {
 pub struct SeccompNotifyContext {
     plugins: Vec<Plugin>,
     sizes: libc::seccomp_notif_sizes,
-    sreq: Vec<u8>,
-    sresp: Vec<u8>,
+    bufs: SeccompNotifBuffers,
 }
 
 /// Configuration strings for plugin `start` (C `libcrun_load_seccomp_notify_conf_s`).
@@ -85,14 +81,16 @@ impl SeccompNotifyContext {
                 let msg = full.split(" (os error").next().unwrap_or(full.as_str());
                 format!("seccomp GET_NOTIF_SIZES: {msg}")
             })?;
-        let sreq = vec![0_u8; sizes.seccomp_notif as usize];
-        let sresp = vec![0_u8; sizes.seccomp_notif_resp as usize];
+        let bufs = SeccompNotifBuffers::with_sizes(SeccompNotifSizes {
+            notif: sizes.seccomp_notif,
+            notif_resp: sizes.seccomp_notif_resp,
+            data: sizes.seccomp_data,
+        });
 
         let mut ctx = Self {
             plugins: Vec::new(),
             sizes,
-            sreq,
-            sresp,
+            bufs,
         };
 
         if plugins.trim().is_empty() {
@@ -240,32 +238,25 @@ impl SeccompNotifyContext {
     ///
     /// Returns `Ok(false)` on `ENOENT` (spurious wake / already answered).
     pub fn handle(&mut self, seccomp_fd: RawFd) -> Result<bool, Errno> {
-        self.sreq.fill(0);
-        self.sresp.fill(0);
-
-        match seccomp_notif_recv(seccomp_fd, &mut self.sreq) {
+        match self.bufs.recv(seccomp_fd) {
             Ok(()) => {}
             Err(e) if e == Errno::NOENT => return Ok(false),
             Err(e) => return Err(e),
         }
 
-        enum Action {
-            DefaultEnotsup,
-            Send,
-            SendContinue,
-        }
-        let mut action = Action::DefaultEnotsup;
-
+        let mut response = SeccompNotifResponse::Enotsup;
+        let (req, resp) = self.bufs.raw_parts();
         for plugin in &self.plugins {
             let mut handled: c_int = 0;
-            // SAFETY: buffers sized from GET_NOTIF_SIZES; plugin ABI matches C.
+            // SAFETY: aligned buffers sized from GET_NOTIF_SIZES (and no smaller
+            // than the libc structs); plugin ABI matches C.
             #[allow(unsafe_code)]
             let ret = unsafe {
                 (plugin.handle_request)(
                     plugin.opaque,
                     &mut self.sizes,
-                    self.sreq.as_mut_ptr() as *mut libc::seccomp_notif,
-                    self.sresp.as_mut_ptr() as *mut libc::seccomp_notif_resp,
+                    req,
+                    resp,
                     seccomp_fd,
                     &mut handled,
                 )
@@ -276,42 +267,21 @@ impl SeccompNotifyContext {
             match handled {
                 NOTIFY_HANDLE_NOT_HANDLED => {}
                 NOTIFY_HANDLE_SEND_RESPONSE => {
-                    action = Action::Send;
+                    response = SeccompNotifResponse::AsPrepared;
                     break;
                 }
                 NOTIFY_HANDLE_DELAYED_RESPONSE => {
                     return Ok(true);
                 }
                 NOTIFY_HANDLE_SEND_RESPONSE_AND_CONTINUE => {
-                    action = Action::SendContinue;
+                    response = SeccompNotifResponse::Continue;
                     break;
                 }
                 _ => return Err(Errno::INVAL),
             }
         }
 
-        match action {
-            Action::DefaultEnotsup => {
-                if self.sreq.len() >= 8 && self.sresp.len() >= 16 {
-                    self.sresp[..8].copy_from_slice(&self.sreq[..8]);
-                    let err = (-libc::ENOTSUP).to_ne_bytes();
-                    self.sresp[8..12].copy_from_slice(&err);
-                }
-            }
-            Action::Send | Action::SendContinue => {
-                if self.sreq.len() >= 8 && self.sresp.len() >= 8 {
-                    self.sresp[..8].copy_from_slice(&self.sreq[..8]);
-                }
-                if matches!(action, Action::SendContinue) && self.sresp.len() >= 20 {
-                    // flags at offset 16 (u64 id + s32 error + u32 val).
-                    let flags = u32::from_ne_bytes(self.sresp[16..20].try_into().unwrap_or([0; 4]))
-                        | SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                    self.sresp[16..20].copy_from_slice(&flags.to_ne_bytes());
-                }
-            }
-        }
-
-        match seccomp_notif_send(seccomp_fd, &self.sresp) {
+        match self.bufs.send(seccomp_fd, response) {
             Ok(()) => Ok(true),
             Err(e) if e == Errno::NOENT => Ok(false),
             Err(e) => Err(e),
@@ -320,11 +290,7 @@ impl SeccompNotifyContext {
 
     /// Query sizes used for the notify buffers.
     pub fn sizes(&self) -> SeccompNotifSizes {
-        SeccompNotifSizes {
-            notif: self.sizes.seccomp_notif,
-            notif_resp: self.sizes.seccomp_notif_resp,
-            data: self.sizes.seccomp_data,
-        }
+        self.bufs.sizes()
     }
 
     pub fn plugin_count(&self) -> usize {
