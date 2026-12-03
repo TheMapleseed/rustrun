@@ -189,6 +189,7 @@ pub struct Linux {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinuxIntelRdt {
+    #[serde(rename = "closID")]
     pub clos_id: Option<String>,
     #[serde(rename = "l3CacheSchema")]
     pub l3_cache_schema: Option<String>,
@@ -306,6 +307,7 @@ pub struct LinuxResources {
     pub memory: Option<LinuxMemory>,
     pub cpu: Option<LinuxCpu>,
     pub pids: Option<LinuxPids>,
+    #[serde(rename = "blockIO")]
     pub block_io: Option<LinuxBlockIo>,
     pub hugepage_limits: Option<Vec<LinuxHugepageLimit>>,
     pub network: Option<serde_json::Value>,
@@ -320,6 +322,7 @@ pub struct LinuxMemory {
     pub reservation: Option<i64>,
     pub swap: Option<i64>,
     pub kernel: Option<i64>,
+    #[serde(rename = "kernelTCP")]
     pub kernel_tcp: Option<i64>,
     pub swappiness: Option<u64>,
     #[serde(rename = "disableOOMKiller")]
@@ -352,6 +355,31 @@ pub struct LinuxPids {
 pub struct LinuxBlockIo {
     pub weight: Option<u16>,
     pub leaf_weight: Option<u16>,
+    pub weight_device: Option<Vec<LinuxWeightDevice>>,
+    pub throttle_read_bps_device: Option<Vec<LinuxThrottleDevice>>,
+    pub throttle_write_bps_device: Option<Vec<LinuxThrottleDevice>>,
+    #[serde(rename = "throttleReadIOPSDevice")]
+    pub throttle_read_iops_device: Option<Vec<LinuxThrottleDevice>>,
+    #[serde(rename = "throttleWriteIOPSDevice")]
+    pub throttle_write_iops_device: Option<Vec<LinuxThrottleDevice>>,
+}
+
+/// OCI `linux.resources.blockIO.weightDevice` entry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxWeightDevice {
+    pub major: i64,
+    pub minor: i64,
+    pub weight: Option<u16>,
+    pub leaf_weight: Option<u16>,
+}
+
+/// OCI `linux.resources.blockIO.throttle*Device` entry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinuxThrottleDevice {
+    pub major: i64,
+    pub minor: i64,
+    pub rate: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -512,5 +540,58 @@ mod tests {
         assert_eq!(maps[1].container_id, Some(1000));
         assert_eq!(maps[1].host_id, Some(2000));
         assert_eq!(maps[1].size, Some(1000));
+    }
+
+    #[test]
+    fn oci_acronym_field_names() {
+        let j = r#"{
+            "ociVersion": "1.0.0",
+            "linux": {
+                "intelRdt": {"closID": "clos1"},
+                "resources": {
+                    "memory": {"kernelTCP": 1048576},
+                    "blockIO": {
+                        "weight": 500,
+                        "leafWeight": 300,
+                        "weightDevice": [{"major": 8, "minor": 0, "weight": 400, "leafWeight": 200}],
+                        "throttleReadBpsDevice": [{"major": 8, "minor": 0, "rate": 1}],
+                        "throttleWriteBpsDevice": [{"major": 8, "minor": 0, "rate": 2}],
+                        "throttleReadIOPSDevice": [{"major": 8, "minor": 0, "rate": 3}],
+                        "throttleWriteIOPSDevice": [{"major": 8, "minor": 0, "rate": 4}]
+                    }
+                }
+            }
+        }"#;
+        let s = Spec::from_json(j).expect("parse");
+        let linux = s.linux.as_ref().unwrap();
+        assert_eq!(
+            linux.intel_rdt.as_ref().unwrap().clos_id.as_deref(),
+            Some("clos1")
+        );
+        let res = linux.resources.as_ref().unwrap();
+        assert_eq!(res.memory.as_ref().unwrap().kernel_tcp, Some(1048576));
+        let bio = res.block_io.as_ref().unwrap();
+        assert_eq!(bio.weight, Some(500));
+        assert_eq!(bio.leaf_weight, Some(300));
+        let wd = &bio.weight_device.as_ref().unwrap()[0];
+        assert_eq!(
+            (wd.major, wd.minor, wd.weight, wd.leaf_weight),
+            (8, 0, Some(400), Some(200))
+        );
+        assert_eq!(bio.throttle_read_bps_device.as_ref().unwrap()[0].rate, 1);
+        assert_eq!(bio.throttle_write_bps_device.as_ref().unwrap()[0].rate, 2);
+        assert_eq!(bio.throttle_read_iops_device.as_ref().unwrap()[0].rate, 3);
+        assert_eq!(bio.throttle_write_iops_device.as_ref().unwrap()[0].rate, 4);
+
+        let back = s.to_json().unwrap();
+        for key in [
+            "\"closID\"",
+            "\"kernelTCP\"",
+            "\"blockIO\"",
+            "\"throttleReadIOPSDevice\"",
+            "\"throttleWriteIOPSDevice\"",
+        ] {
+            assert!(back.contains(key), "{key} missing from {back}");
+        }
     }
 }
