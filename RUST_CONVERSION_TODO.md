@@ -1356,3 +1356,35 @@ s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
 | Spin | Host `/usr/local/bin/spin` bind + exec | Done |
 | krun | libkrun is Rust; wire crates.io `libkrun` native API when it covers create/configure/start (not C 1.x dlopen) | Configure done; `run` pending |
 | Seccomp notify `.so` plugins | C plugin ABI requires `dlopen` in `libcrun-sys` only | Keep (parity) |
+
+---
+
+## Code review remediation (2026-12-03)
+
+Full review of the Rust crates (security, functionality, dead code, control
+flow) produced 104 findings, tracked in `canvases/rustrun-code-review.canvas.tsx`
+(ids E*, M*, X*, L*, C*, S*, H*, A*, U*). Fixed in batches; each batch must
+keep every guest leg at baseline (`docs/TEST-ENVIRONMENT.md`).
+
+- [x] **Batch 1** quick fixes:
+  - **U2, U3:** OCI names `kernelTCP`/`closID`/`blockIO` and blockIO devices; blockIO applied on cgroup v1 and v2.
+  - **L4:** state, pid and seccomp.bpf files are created with mode 0700.
+  - **L7, L8:** the container id is reserved with `mkdir` 0700 ("already exists"), and capi validates the id.
+  - **S3:** the seccomp notify reply uses the `seccomp_notif_resp` layout on aligned buffers.
+  - **L2:** exec fails when the state config cannot be read.
+  - **M4, M5:** remount and propagation errors are fatal.
+  - **C1:** `..` is rejected in `cgroupsPath` and the systemd subgroup. This is stricter than crun.
+  - **U1:** kill and exec route OCI ids to the OCI path.
+  - Two latent bugs that M4 exposed are also fixed:
+    - `mount_flags_from_statfs` read ST_* as MS_*, so a readonly rootfs in a user namespace was never remounted read-only.
+    - **M1, mount part:** mount destinations are resolved in-root. Before this, a symlinked destination was mounted over the host path.
+- [ ] **Batch 2** seccomp (S1, S2, S4–S6)
+- [ ] **Batch 3** in-root fd helper for devices, masks, sysctl, CRIU, handlers (M2, M7, X8, L1, H1, H2)
+- [ ] **Batch 4** swallowed security errors (X1, X2, X5, M3, M6, M8–M11, L11, C6, C8, C10, A5)
+- [ ] **Batch 5** lifecycle (L3, L5, L6, L9–L22)
+- [ ] **Batch 6** cgroup (C2–C9)
+- [ ] **Batch 7** exec / userns (X3, X4, X6, X7, X10)
+- [ ] **Batch 8** sys / capi (A1–A8)
+- [ ] **Batch 9** CLI / utils (U4–U9)
+- [ ] **Batch 10** engine (E1–E22)
+- [ ] **Batch 11** dead code and `create_linux` split (E23, M15, X9, L23, L24, C11, U10)
