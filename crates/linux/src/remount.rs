@@ -48,10 +48,13 @@ impl RemountQueue {
         #[cfg(target_os = "linux")]
         {
             use libcrun_sys::rustix::fs::{Mode, OFlags, open};
-            let fd = open(target, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok();
+            // The queue runs after pivot_root, where `target` no longer
+            // resolves; without the fd the remount cannot be applied.
+            let fd = open(target, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+                .map_err(|e| MountError::syscall(format!("open `{target}`"), e.raw_os_error()))?;
             self.items.push(DeferredRemount {
                 target: target.to_string(),
-                target_fd: fd,
+                target_fd: Some(fd),
                 flags,
             });
             Ok(())
@@ -201,15 +204,20 @@ fn remount_path(target: &str, flags: u64) -> Result<(), MountError> {
     use libcrun_sys::rustix::fs::statfs;
     use libcrun_sys::rustix::mount::{self, MountFlags};
 
-    let mf = MountFlags::from_bits_truncate((flags & !ms::REC) as u32);
-    if mount::mount_remount(target, mf, "").is_ok() {
+    let remount = |f: u64| {
+        mount::mount_remount(
+            target,
+            MountFlags::from_bits_truncate((f & !ms::REC) as u32),
+            "",
+        )
+    };
+    let Err(mut err) = remount(flags) else {
         return Ok(());
-    }
+    };
 
     // C: merge locked flags from current mount and retry.
-    let Ok(sfs) = statfs(target) else {
-        return Err(MountError::Message(format!("remount `{target}` failed")));
-    };
+    let sfs = statfs(target)
+        .map_err(|e| MountError::syscall(format!("statfs `{target}`"), e.raw_os_error()))?;
     let current = crate::mount_flags::mount_flags_from_statfs(sfs.f_flags as u64);
     let mut remount_flags = current & (ms::NOSUID | ms::NODEV | ms::NOEXEC | 256/* NOSYMFOLLOW */);
     let atime = ms::NOATIME | ms::NODIRATIME | ms::RELATIME | ms::STRICTATIME;
@@ -217,20 +225,21 @@ fn remount_path(target: &str, flags: u64) -> Result<(), MountError> {
         remount_flags |= current & atime;
     }
     if (flags | remount_flags) != flags {
-        let merged = MountFlags::from_bits_truncate(((flags | remount_flags) & !ms::REC) as u32);
-        if mount::mount_remount(target, merged, "").is_ok() {
-            return Ok(());
+        match remount(flags | remount_flags) {
+            Ok(()) => return Ok(()),
+            Err(e) => err = e,
         }
         if current & ms::RDONLY != 0 {
-            let with_ro = MountFlags::from_bits_truncate(
-                ((flags | remount_flags | ms::RDONLY) & !ms::REC) as u32,
-            );
-            if mount::mount_remount(target, with_ro, "").is_ok() {
-                return Ok(());
+            match remount(flags | remount_flags | ms::RDONLY) {
+                Ok(()) => return Ok(()),
+                Err(e) => err = e,
             }
         }
     }
-    Err(MountError::Message(format!("remount `{target}`")))
+    Err(MountError::syscall(
+        format!("remount `{target}`"),
+        err.raw_os_error(),
+    ))
 }
 
 #[cfg(test)]

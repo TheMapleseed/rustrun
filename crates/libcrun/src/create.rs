@@ -2622,10 +2622,10 @@ fn create_linux(
                             flags |= crun_linux::mount_flags_from_statfs(sfs.f_flags as u64);
                             flags |= crun_linux::ms::RDONLY;
                         }
-                        let _ =
-                            remount_queue
-                                .borrow_mut()
-                                .schedule_or_do(path.as_ref(), flags, true);
+                        remount_queue
+                            .borrow_mut()
+                            .schedule_or_do(path.as_ref(), flags, true)
+                            .map_err(|e| Error::Message(e.to_string()))?;
                     }
                     // createContainer hooks run after mounts, before pivot (OCI /
                     // C libcrun_finalize_mounts deferred-pivot path).
@@ -2828,7 +2828,9 @@ fn create_linux(
                 // via kept O_PATH fds (mount_setattr) with mount(2) fallback.
                 if has_mnt {
                     let queue = remount_queue.replace(crun_linux::RemountQueue::new());
-                    let _ = queue.finalize();
+                    queue
+                        .finalize()
+                        .map_err(|e| Error::Message(e.to_string()))?;
                 }
 
                 // C `libcrun_set_hostname` / `libcrun_set_domainname`: require

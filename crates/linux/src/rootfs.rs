@@ -873,7 +873,7 @@ fn apply_fsopen_mount_flags(
 
         // Prefer a filesystem remount (no MS_BIND); fall back to bind remount.
         if mount_fs(source, target, fstype, &remount).is_err() {
-            let _ = crate::mount::mount_remount(target, &remount);
+            crate::mount::mount_remount(target, &remount)?;
         }
     }
     // C: RDONLY, or proc with mount data → `needs_remount` (+ `single_instance`).
@@ -882,7 +882,7 @@ fn apply_fsopen_mount_flags(
         defer_or_do_rdonly_remount(target, options.flags, remounts, fstype == "proc")?;
     }
     if options.propagation != 0 {
-        let _ = crate::mount::mount_set_propagation(target, options.propagation);
+        crate::mount::mount_set_propagation(target, options.propagation)?;
     }
     apply_recursive_mount_attrs(target, None, options)?;
     Ok(())
@@ -910,7 +910,7 @@ fn defer_or_do_rdonly_remount(
             has_flag_options: true,
             ..Default::default()
         };
-        let _ = crate::mount::mount_remount(target, &remount);
+        crate::mount::mount_remount(target, &remount)?;
     }
     Ok(())
 }
