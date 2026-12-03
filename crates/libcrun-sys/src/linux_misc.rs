@@ -450,29 +450,57 @@ fn set_default_disposition(signo: libc::c_int) -> Result<(), Errno> {
 }
 
 static FORWARD_TO_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// pidfd of [`FORWARD_TO_PID`], or -1 when the kernel has no pidfds.
+static FORWARD_TO_PIDFD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// Signal handler that re-sends the signal to [`FORWARD_TO_PID`].
+/// Signal handler that re-sends the signal to the forwarding target.
+///
+/// Through its pidfd when there is one: that can only ever reach the process
+/// it was opened for, never a later process that reused the pid.
 #[allow(unsafe_code)]
 extern "C" fn forward_signal_handler(sig: libc::c_int) {
     use std::sync::atomic::Ordering;
-    let pid = FORWARD_TO_PID.load(Ordering::SeqCst);
-    if pid > 0 {
-        // SAFETY: kill a positive pid with the same signal we received.
+    // SAFETY: errno is thread-local; saved and restored so the interrupted
+    // code does not see the forwarding syscall's error.
+    let saved_errno = unsafe { *libc::__errno_location() };
+    let pidfd = FORWARD_TO_PIDFD.load(Ordering::SeqCst);
+    if pidfd >= 0 {
+        // SAFETY: async-signal-safe raw syscall; a closed or reused fd number
+        // only makes it fail (EBADF, or EINVAL for a non-pidfd).
         unsafe {
-            libc::kill(pid, sig);
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd,
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            );
+        }
+    } else {
+        let pid = FORWARD_TO_PID.load(Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: kill a positive pid with the same signal we received.
+            unsafe {
+                libc::kill(pid, sig);
+            }
         }
     }
+    // SAFETY: see above.
+    unsafe { *libc::__errno_location() = saved_errno };
 }
 
 /// Holds the signal-forwarding target for the lifetime of a wait loop.
 ///
-/// Dropping it clears the target, so once the forwarded-to process has been
-/// reaped no later signal is sent to its (possibly reused) pid.
+/// Dropping it clears the target; drop it as soon as the forwarded-to process
+/// has been reaped (C stops forwarding then too).
 #[must_use = "the forwarding target is cleared when this guard is dropped"]
-pub struct SignalForwarder(());
+pub struct SignalForwarder {
+    _pidfd: Option<std::os::fd::OwnedFd>,
+}
 
 impl Drop for SignalForwarder {
     fn drop(&mut self) {
+        // Before the pidfd itself is closed (fields drop after this).
         clear_signal_forwarder();
     }
 }
@@ -484,8 +512,19 @@ impl Drop for SignalForwarder {
 /// stay blocked for the signalfd wait loop. The returned guard clears the
 /// target on drop.
 pub fn install_signal_forwarder(pid: i32) -> Result<SignalForwarder, Errno> {
+    use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
+    if pid <= 0 {
+        return Err(Errno::INVAL);
+    }
+    // ENOSYS before Linux 5.3: fall back to kill(pid).
+    let pidfd = crate::linux_pidfd::pidfd_open(pid, 0).ok();
     FORWARD_TO_PID.store(pid, Ordering::SeqCst);
+    FORWARD_TO_PIDFD.store(
+        pidfd.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
+        Ordering::SeqCst,
+    );
+    let forwarder = SignalForwarder { _pidfd: pidfd };
     let signals = [
         libc::SIGINT,
         libc::SIGTERM,
@@ -524,12 +563,13 @@ pub fn install_signal_forwarder(pid: i32) -> Result<SignalForwarder, Errno> {
             return Err(errno_last());
         }
     }
-    Ok(SignalForwarder(()))
+    Ok(forwarder)
 }
 
 /// Clear the forwarder target (after wait completes).
 fn clear_signal_forwarder() {
     use std::sync::atomic::Ordering;
+    FORWARD_TO_PIDFD.store(-1, Ordering::SeqCst);
     FORWARD_TO_PID.store(0, Ordering::SeqCst);
 }
 
@@ -1025,6 +1065,49 @@ mod tests {
                 }
                 let ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42;
                 libc::_exit(if ok { 0 } else { 5 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(child, &mut status, 0), child);
+            assert!(libc::WIFEXITED(status), "child did not exit: {status:#x}");
+            assert_eq!(libc::WEXITSTATUS(status), 0);
+        }
+    }
+
+    /// Run in a forked child: the handlers and the target are process-wide.
+    #[test]
+    #[allow(unsafe_code)]
+    fn signal_forwarder_forwards_until_dropped() {
+        // SAFETY: after fork the child only calls async-signal-safe functions
+        // and syscall wrappers that do not allocate, then `_exit`s.
+        unsafe {
+            let child = libc::fork();
+            assert!(child >= 0, "fork failed");
+            if child == 0 {
+                let target = libc::fork();
+                if target == 0 {
+                    libc::pause();
+                    libc::_exit(0);
+                }
+                if target < 0 {
+                    libc::_exit(2);
+                }
+                let Ok(forwarder) = install_signal_forwarder(target) else {
+                    libc::kill(target, libc::SIGKILL);
+                    libc::_exit(3);
+                };
+                libc::raise(libc::SIGUSR1);
+                let mut status = 0;
+                if libc::waitpid(target, &mut status, 0) != target
+                    || !libc::WIFSIGNALED(status)
+                    || libc::WTERMSIG(status) != libc::SIGUSR1
+                {
+                    libc::_exit(4);
+                }
+                drop(forwarder);
+                // The handler is still installed but has no target: this
+                // must neither kill us nor reach anything else.
+                libc::raise(libc::SIGUSR1);
+                libc::_exit(0);
             }
             let mut status = 0;
             assert_eq!(libc::waitpid(child, &mut status, 0), child);

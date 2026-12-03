@@ -3598,13 +3598,15 @@ pub(crate) fn wait_for_process(
         ))
     })?;
     // Forward async signals via handlers (unblocks USR1/INT/…); SIGCHLD stays
-    // on the signalfd for the wait loop.
-    let _signal_forwarder = libcrun_sys::install_signal_forwarder(pid as i32).map_err(|e| {
-        Error::Message(format!(
-            "signal forwarder: {}",
-            crun_utils::errno_message(e.raw_os_error())
-        ))
-    })?;
+    // on the signalfd for the wait loop. Dropped once `main` is reaped.
+    let mut signal_forwarder = Some(libcrun_sys::install_signal_forwarder(pid as i32).map_err(
+        |e| {
+            Error::Message(format!(
+                "signal forwarder: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        },
+    )?);
 
     let mut seccomp_ctx = match plugins.as_deref() {
         Some(spec) if !spec.is_empty() && seccomp_notify.is_some() => Some(
@@ -3713,6 +3715,9 @@ pub(crate) fn wait_for_process(
             )));
         }
     }
+    if main.is_none() {
+        drop(signal_forwarder.take());
+    }
 
     let mut event_list = Vec::with_capacity(4);
     loop {
@@ -3743,6 +3748,9 @@ pub(crate) fn wait_for_process(
                                     crun_utils::errno_message(e.raw_os_error())
                                 )));
                             }
+                        }
+                        if main.is_none() {
+                            drop(signal_forwarder.take());
                         }
                     } else if signo == libcrun_sys::signal_number::WINCH {
                         // Terminal resize handled when a pty is present.

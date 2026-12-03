@@ -115,8 +115,8 @@ pub fn wait_with_terminal_proxy_full(
             crun_utils::errno_message(e.raw_os_error())
         ))
     })?;
-    // Held until this function returns, i.e. after the child has been reaped.
-    let _signal_forwarder =
+    // Dropped as soon as the child has been reaped.
+    let mut signal_forwarder =
         libcrun_sys::install_signal_forwarder(child.as_raw_nonzero().get()).ok();
 
     // C dups the terminal so it can be registered twice with different masks.
@@ -181,6 +181,9 @@ pub fn wait_with_terminal_proxy_full(
                 crun_utils::errno_message(e.raw_os_error())
             )));
         }
+    }
+    if main.is_none() {
+        drop(signal_forwarder.take());
     }
 
     let epoll_fd = epoll::create(CreateFlags::CLOEXEC).map_err(|e| {
@@ -334,6 +337,9 @@ pub fn wait_with_terminal_proxy_full(
                                         crun_utils::errno_message(e.raw_os_error())
                                     )));
                                 }
+                            }
+                            if main.is_none() {
+                                drop(signal_forwarder.take());
                             }
                         } else if signo == libcrun_sys::signal_number::WINCH {
                             if let Ok(ws) = tcgetwinsize(stdin()) {
