@@ -1391,11 +1391,24 @@ keep every guest leg at baseline (`docs/TEST-ENVIRONMENT.md`).
   - **X8:** sysctls are written relative to a procfs-verified `/proc/sys` fd. Config order is still pending under X10.
   - **L1:** CRIU restore mountpoints are ensured, bound and unmounted through in-root fds.
   - **H1, H2:** handler engine binds are in-root, applied ro/nosuid/nodev/rprivate atomically, and errors are returned.
-- [ ] **Batch 4** swallowed security errors (X1, X2, X5, M3, M6, M8–M11, L11, C6, C8, C10, A5)
+- [x] **Batch 4** swallowed security errors:
+  - **X1, X2:** SELinux/AppArmor are detected once on the host before clone/setns (C `initialize_security`). Labels and profiles are written through a procfs-verified `thread-self/attr` fd; a missing attribute file or an unloaded AppArmor profile is an error.
+  - **X5:** the keyring label goes through a verified procfs fd (only ENOENT ignored), and exec propagates `create_keyring` errors.
+  - **M3:** a `pivot_root` failure is fatal; `--no-pivot` uses `move_root` whenever there is a mount namespace; locked `/proc` and `/sys` that cannot be hidden are errors.
+  - **M6:** idmapped binds take the regular move + remount path, so flag remount errors are fatal. The tmpfs copy of the volume under the host `$TMPDIR` is gone; an unsupported file system fails like C.
+  - **M8:** `mounts add` resolves targets in-root, skips only missing ones, keeps the current statfs flags in the fallback remount, and reports every failure.
+  - **M9:** the forced `/dev/ptmx` symlink is retried only after a successful unlink or unmount.
+  - **M10, M11:** the cgroup v1 bind falls back only on ENOENT; cgroup2 follows `do_mount_cgroup_v2`; the sysfs userns fallback and the `/sys/fs/cgroup` read-only step report their errors.
+  - **M16** (found while fixing M11, not in the original review): when `fsopen` rejected an overlay, its upperdir was copied into a tmpfs inside the rootfs and writes never reached the real upperdir. Overlays now fall back to mount(2) with the original options.
+  - **L11, C6:** `update_cgroup_resources` errors are fatal on the CLONE_INTO_CGROUP path and for systemd `update`.
+  - **C8:** only a rootless container (not euid 0, or in a user namespace) without `cgroupsPath` may run without a cgroup, with C's warning when there is also no private PID namespace. The cgroup chown is fatal.
+  - **C10:** precreate is v2-only and skips only when the directories cannot be created. `is_frozen` reports non-ENOENT errors. Destroy follows C's retry loop and reports the busy path. Only the controllers crun manages are enabled.
+  - **A5:** `fsopen_mount` fails when the SELinux context is rejected, and callers retry without the label or use mount(2).
 - [ ] **Batch 5** lifecycle (L3, L5, L6, L9–L22)
 - [ ] **Batch 6** cgroup (C2–C9)
 - [ ] **Batch 7** exec / userns (X3, X4, X6, X7, X10)
+- [ ] **Batch 7b** rootfs order (M12 cgroup mounts in config order, M13 recursive atime options, M14 masked/readonly paths applied once)
 - [ ] **Batch 8** sys / capi (A1–A8)
 - [ ] **Batch 9** CLI / utils (U4–U9)
-- [ ] **Batch 10** engine (E1–E22)
+- [ ] **Batch 10** engine and handlers (E1–E22, H3)
 - [ ] **Batch 11** dead code and `create_linux` split (E23, M15, X9, L23, L24, C11, U10)
