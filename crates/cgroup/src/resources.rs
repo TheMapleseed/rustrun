@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crun_oci_spec::{
     LinuxCpu, LinuxDeviceCgroup, LinuxHugepageLimit, LinuxMemory, LinuxPids, LinuxResources,
+    LinuxThrottleDevice,
 };
 
 use crate::mode::{CGROUP_ROOT, CgroupError, CgroupMode, cgroup_mode};
@@ -458,6 +459,128 @@ fn write_unified(dir: &Path, resources: &LinuxResources) -> Result<(), CgroupErr
     Ok(())
 }
 
+const ENOENT: i32 = libcrun_sys::rustix::io::Errno::NOENT.raw_os_error();
+const EPERM: i32 = libcrun_sys::rustix::io::Errno::PERM.raw_os_error();
+const EACCES: i32 = libcrun_sys::rustix::io::Errno::ACCESS.raw_os_error();
+
+fn open_for_write(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().write(true).open(path)
+}
+
+fn open_error(name: &str, e: &std::io::Error) -> CgroupError {
+    CgroupError::Message(format!(
+        "open `{name}`: {}",
+        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+    ))
+}
+
+fn write_error(name: &str, e: &std::io::Error) -> CgroupError {
+    CgroupError::Message(format!(
+        "write `{name}`: {}",
+        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+    ))
+}
+
+/// C `check_cgroup_v2_controller_available_wrapper`: when a v2 control file
+/// cannot be opened, report a disabled controller instead of the raw errno.
+fn controller_error(dir: &Path, name: &str, e: &std::io::Error) -> CgroupError {
+    let original = open_error(name, e);
+    let errno = e.raw_os_error().unwrap_or(0);
+    if errno != ENOENT && errno != EPERM && errno != EACCES {
+        return original;
+    }
+    let Some((key, _)) = name.split_once('.') else {
+        return CgroupError::Message(format!(
+            "the specified key has not the form CONTROLLER.VALUE `{name}`"
+        ));
+    };
+    if key == "cgroup" {
+        return original;
+    }
+    let Ok(controllers) = fs::read_to_string(dir.join("cgroup.controllers")) else {
+        return original;
+    };
+    if controllers.split([' ', '\n']).any(|c| c == key) {
+        return original;
+    }
+    match dir.join("cgroup.controllers").canonicalize() {
+        Ok(abs) => CgroupError::Message(format!(
+            "controller `{key}` is not available under {}",
+            abs.display()
+        )),
+        Err(_) => CgroupError::Message(format!(
+            "the requested cgroup controller `{key}` is not available"
+        )),
+    }
+}
+
+/// Open `name`, or `alias` when `name` does not exist (C `openat_with_alias`).
+fn open_with_alias<'a>(
+    dir: &Path,
+    name: &'a str,
+    alias: &'a str,
+) -> Result<(fs::File, &'a str), CgroupError> {
+    match open_for_write(&dir.join(name)) {
+        Ok(f) => Ok((f, name)),
+        Err(e) if e.raw_os_error() == Some(ENOENT) => open_for_write(&dir.join(alias))
+            .map(|f| (f, alias))
+            .map_err(|e| open_error(name, &e)),
+        Err(e) => Err(open_error(name, &e)),
+    }
+}
+
+fn write_line(f: &mut fs::File, name: &str, line: &str) -> Result<(), CgroupError> {
+    f.write_all(line.as_bytes())
+        .map_err(|e| write_error(name, &e))
+}
+
+/// C `write_cgroup_file_or_alias`.
+fn write_file_or_alias(dir: &Path, name: &str, alias: &str, data: &str) -> Result<(), CgroupError> {
+    let (mut f, used) = open_with_alias(dir, name, alias)?;
+    write_line(&mut f, used, data)
+}
+
+/// C linear conversion of a blkio weight in [10, 1000] to `io.weight` [1, 10000].
+fn blkio_weight_to_io_weight(weight: u16) -> u32 {
+    let w = u32::from(weight);
+    1 + w.saturating_sub(10) * 9999 / 990
+}
+
+fn write_throttle_v1(
+    dir: &Path,
+    name: &str,
+    devices: Option<&[LinuxThrottleDevice]>,
+) -> Result<(), CgroupError> {
+    let Some(devices) = devices else {
+        return Ok(());
+    };
+    let mut f = open_for_write(&dir.join(name)).map_err(|e| open_error(name, &e))?;
+    for d in devices {
+        write_line(
+            &mut f,
+            name,
+            &format!("{}:{} {}\n", d.major, d.minor, d.rate),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_throttle_v2(
+    f: &mut fs::File,
+    key: &str,
+    devices: Option<&[LinuxThrottleDevice]>,
+) -> Result<(), CgroupError> {
+    for d in devices.unwrap_or_default() {
+        write_line(
+            f,
+            key,
+            &format!("{}:{} {key}={}\n", d.major, d.minor, d.rate),
+        )?;
+    }
+    Ok(())
+}
+
+/// C `write_blkio_resources`.
 fn write_block_io(
     dir: &Path,
     cgroup2: bool,
@@ -466,20 +589,90 @@ fn write_block_io(
     let Some(ref bio) = resources.block_io else {
         return Ok(());
     };
-    if let Some(w) = bio.weight {
-        let name = if cgroup2 {
-            "io.bfq.weight"
+    if let Some(w) = bio.weight.filter(|w| *w != 0) {
+        if !cgroup2 {
+            write_file_or_alias(dir, "blkio.weight", "blkio.bfq.weight", &w.to_string())?;
         } else {
-            "blkio.weight"
-        };
-        // Prefer bfq on v2; fall back silently if missing.
+            let bfq = dir.join("io.bfq.weight");
+            match open_for_write(&bfq) {
+                Ok(mut f) => write_line(&mut f, "io.bfq.weight", &w.to_string())?,
+                Err(e) if e.raw_os_error() == Some(ENOENT) => write_file(
+                    &dir.join("io.weight"),
+                    &blkio_weight_to_io_weight(w).to_string(),
+                )?,
+                Err(e) => {
+                    return Err(CgroupError::Message(format!(
+                        "open `{}` for writing: {}",
+                        bfq.display(),
+                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(lw) = bio.leaf_weight.filter(|w| *w != 0) {
         if cgroup2 {
-            if write_file(&dir.join(name), &format!("default {w}")).is_err() {
-                write_file_ignore_enoent(&dir.join("io.weight"), &format!("default {w}"))?;
+            return Err(CgroupError::Message(
+                "cannot set leaf_weight with cgroupv2".into(),
+            ));
+        }
+        write_file(&dir.join("blkio.leaf_weight"), &lw.to_string())?;
+    }
+    if let Some(devices) = bio.weight_device.as_deref().filter(|d| !d.is_empty()) {
+        if cgroup2 {
+            let mut f = open_for_write(&dir.join("io.bfq.weight"))
+                .map_err(|e| open_error("io.bfq.weight", &e))?;
+            for d in devices {
+                let line = format!("{}:{} {}\n", d.major, d.minor, d.weight.unwrap_or(0));
+                write_line(&mut f, "io.bfq.weight", &line)?;
             }
         } else {
-            write_file(&dir.join(name), &w.to_string())?;
+            let (mut wf, wname) =
+                open_with_alias(dir, "blkio.weight_device", "blkio.bfq.weight_device")?;
+            let mut leaf = open_with_alias(
+                dir,
+                "blkio.leaf_weight_device",
+                "blkio.bfq.leaf_weight_device",
+            )
+            .ok();
+            for d in devices {
+                let line = format!("{}:{} {}\n", d.major, d.minor, d.weight.unwrap_or(0));
+                write_line(&mut wf, wname, &line)?;
+                if let Some((lf, lname)) = leaf.as_mut() {
+                    let line = format!("{}:{} {}\n", d.major, d.minor, d.leaf_weight.unwrap_or(0));
+                    write_line(lf, lname, &line)?;
+                }
+            }
         }
+    }
+    if cgroup2 {
+        let mut f =
+            open_for_write(&dir.join("io.max")).map_err(|e| controller_error(dir, "io.max", &e))?;
+        write_throttle_v2(&mut f, "rbps", bio.throttle_read_bps_device.as_deref())?;
+        write_throttle_v2(&mut f, "wbps", bio.throttle_write_bps_device.as_deref())?;
+        write_throttle_v2(&mut f, "riops", bio.throttle_read_iops_device.as_deref())?;
+        write_throttle_v2(&mut f, "wiops", bio.throttle_write_iops_device.as_deref())?;
+    } else {
+        write_throttle_v1(
+            dir,
+            "blkio.throttle.read_bps_device",
+            bio.throttle_read_bps_device.as_deref(),
+        )?;
+        write_throttle_v1(
+            dir,
+            "blkio.throttle.write_bps_device",
+            bio.throttle_write_bps_device.as_deref(),
+        )?;
+        write_throttle_v1(
+            dir,
+            "blkio.throttle.read_iops_device",
+            bio.throttle_read_iops_device.as_deref(),
+        )?;
+        write_throttle_v1(
+            dir,
+            "blkio.throttle.write_iops_device",
+            bio.throttle_write_iops_device.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -824,6 +1017,114 @@ mod tests {
             "lo 5\n"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn blkio_dir(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crun-blkio-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        dir
+    }
+
+    fn throttle(major: i64, minor: i64, rate: u64) -> Option<Vec<LinuxThrottleDevice>> {
+        Some(vec![LinuxThrottleDevice { major, minor, rate }])
+    }
+
+    #[test]
+    fn blkio_v2_scales_io_weight_and_writes_io_max() {
+        let dir = blkio_dir("v2", &["io.weight", "io.max"]);
+        let r = LinuxResources {
+            block_io: Some(crun_oci_spec::LinuxBlockIo {
+                weight: Some(500),
+                throttle_read_bps_device: throttle(8, 0, 1000),
+                throttle_write_iops_device: throttle(8, 16, 20),
+                ..Default::default()
+            }),
+            ..LinuxResources::default()
+        };
+        write_block_io(&dir, true, &r).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("io.weight")).unwrap(), "4950");
+        assert_eq!(
+            fs::read_to_string(dir.join("io.max")).unwrap(),
+            "8:0 rbps=1000\n8:16 wiops=20\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blkio_v2_prefers_bfq_weight_and_rejects_leaf_weight() {
+        let dir = blkio_dir("v2bfq", &["io.bfq.weight", "io.weight", "io.max"]);
+        let mut bio = crun_oci_spec::LinuxBlockIo {
+            weight: Some(300),
+            ..Default::default()
+        };
+        let r = LinuxResources {
+            block_io: Some(bio.clone()),
+            ..LinuxResources::default()
+        };
+        write_block_io(&dir, true, &r).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("io.bfq.weight")).unwrap(),
+            "300"
+        );
+        assert_eq!(fs::read_to_string(dir.join("io.weight")).unwrap(), "");
+
+        bio.leaf_weight = Some(10);
+        let r = LinuxResources {
+            block_io: Some(bio),
+            ..LinuxResources::default()
+        };
+        assert!(write_block_io(&dir, true, &r).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blkio_v1_uses_bfq_aliases_and_throttle_files() {
+        let dir = blkio_dir(
+            "v1",
+            &[
+                "blkio.bfq.weight",
+                "blkio.bfq.weight_device",
+                "blkio.throttle.read_bps_device",
+            ],
+        );
+        let r = LinuxResources {
+            block_io: Some(crun_oci_spec::LinuxBlockIo {
+                weight: Some(200),
+                weight_device: Some(vec![crun_oci_spec::LinuxWeightDevice {
+                    major: 8,
+                    minor: 0,
+                    weight: Some(100),
+                    leaf_weight: Some(50),
+                }]),
+                throttle_read_bps_device: throttle(8, 0, 4096),
+                ..Default::default()
+            }),
+            ..LinuxResources::default()
+        };
+        write_block_io(&dir, false, &r).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("blkio.bfq.weight")).unwrap(),
+            "200"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("blkio.bfq.weight_device")).unwrap(),
+            "8:0 100\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("blkio.throttle.read_bps_device")).unwrap(),
+            "8:0 4096\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blkio_weight_scaling_matches_c() {
+        assert_eq!(blkio_weight_to_io_weight(10), 1);
+        assert_eq!(blkio_weight_to_io_weight(1000), 10000);
     }
 
     #[test]
