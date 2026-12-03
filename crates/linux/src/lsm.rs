@@ -1,8 +1,7 @@
 //! SELinux / AppArmor label application (C `utils.c` LSM helpers).
 
 use std::fs;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::Read;
 use std::sync::OnceLock;
 
 use crun_oci_spec::Process;
@@ -22,26 +21,94 @@ impl std::fmt::Display for LsmError {
 
 impl std::error::Error for LsmError {}
 
-/// C `libcrun_initialize_selinux` / `libcrun_is_selinux_enabled`: true when
-/// `/proc/self/mounts` mentions `selinux` (cached).
-pub fn is_selinux_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        fs::read_to_string("/proc/self/mounts")
-            .map(|s| s.contains("selinux"))
-            .unwrap_or(false)
-    })
+static SELINUX_ENABLED: OnceLock<bool> = OnceLock::new();
+static APPARMOR_ENABLED: OnceLock<bool> = OnceLock::new();
+
+/// C `libcrun_initialize_selinux`: SELinux is enabled when the verified
+/// procfs `mounts` mentions `selinux`.
+fn detect_selinux() -> Result<bool, LsmError> {
+    #[cfg(target_os = "linux")]
+    {
+        let fd = open_verified_proc("mounts", libcrun_sys::rustix::fs::OFlags::RDONLY)?;
+        let mut out = String::new();
+        fs::File::from(fd).read_to_string(&mut out).map_err(|e| {
+            LsmError::Message(format!(
+                "read from `mounts`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        Ok(out.contains("selinux"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(false)
 }
 
-/// C `libcrun_initialize_apparmor` / `libcrun_is_apparmor_enabled`.
+/// C `libcrun_initialize_apparmor`: a missing parameter file means disabled.
+fn detect_apparmor() -> Result<bool, LsmError> {
+    const PATH: &str = "/sys/module/apparmor/parameters/enabled";
+    match fs::File::open(PATH) {
+        Ok(mut f) => {
+            let mut buf = [0_u8; 1];
+            let n = f.read(&mut buf).unwrap_or(0);
+            Ok(n > 0 && buf[0] == b'Y')
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(LsmError::Message(format!(
+            "open `{PATH}`: {}",
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))),
+    }
+}
+
+/// C `initialize_security` LSM part: must run on the host before the
+/// container's mounts and `pivot_root` (or before joining it for exec), so the
+/// detection never looks at the container's view of `/proc` or `/sys`.
+/// AppArmor is only probed when the process asks for a profile.
+pub fn initialize_security(process: Option<&Process>) -> Result<(), LsmError> {
+    let Some(process) = process else {
+        return Ok(());
+    };
+    if process.apparmor_profile.is_some() && APPARMOR_ENABLED.get().is_none() {
+        let enabled = detect_apparmor()?;
+        let _ = APPARMOR_ENABLED.set(enabled);
+    }
+    if SELINUX_ENABLED.get().is_none() {
+        let enabled = detect_selinux()?;
+        let _ = SELINUX_ENABLED.set(enabled);
+    }
+    Ok(())
+}
+
+/// C `libcrun_is_selinux_enabled`. Uses the value from
+/// [`initialize_security`]; callers outside container setup detect on first
+/// use (a detection error counts as disabled there).
+pub fn is_selinux_enabled() -> bool {
+    *SELINUX_ENABLED.get_or_init(|| detect_selinux().unwrap_or(false))
+}
+
+/// C `libcrun_is_apparmor_enabled`; see [`is_selinux_enabled`].
 pub fn is_apparmor_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(
-        || match fs::read("/sys/module/apparmor/parameters/enabled") {
-            Ok(buf) => buf.first().copied() == Some(b'Y'),
-            Err(_) => false,
-        },
-    )
+    *APPARMOR_ENABLED.get_or_init(|| detect_apparmor().unwrap_or(false))
+}
+
+/// C `libcrun_open_proc_file` + `check_proc_super_magic`.
+#[cfg(target_os = "linux")]
+fn open_verified_proc(
+    path: &str,
+    flags: libcrun_sys::rustix::fs::OFlags,
+) -> Result<std::os::fd::OwnedFd, LsmError> {
+    let fd = libcrun_sys::open_proc_file(path, flags).map_err(|e| {
+        LsmError::Message(format!(
+            "open `/proc/{path}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    libcrun_sys::check_proc_super_magic(&fd).map_err(|_| {
+        LsmError::Message(format!(
+            "the file `{path}` is not on a `procfs` file system"
+        ))
+    })?;
+    Ok(fd)
 }
 
 /// C `get_mount_label_how` / LABEL_* for mount labeling.
@@ -106,73 +173,101 @@ pub fn apply_selinux_xattr(target: &str, label: Option<&str>) {
     let _ = (target, label);
 }
 
-/// Resolve `/proc/self/attr/...` path preferring the scoped LSM interface
-/// (C `lsm_attr_path` with `thread-self` ≈ `self` for the current thread).
-fn attr_path(lsm: Option<&str>, fname: &str) -> PathBuf {
-    if let Some(lsm) = lsm {
-        let scoped = PathBuf::from(format!("/proc/self/attr/{lsm}/{fname}"));
-        if scoped.exists() {
-            return scoped;
-        }
-    }
-    PathBuf::from(format!("/proc/self/attr/{fname}"))
-}
+/// C `lsm_attr_path`: `thread-self/attr/<lsm>/<fname>` when the scoped
+/// interface exists, else `thread-self/attr/<fname>` (relative to procfs).
+#[cfg(target_os = "linux")]
+fn lsm_attr_path(lsm: Option<&str>, fname: &str) -> Result<String, LsmError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, openat};
+    use libcrun_sys::rustix::io::Errno;
 
-fn write_attr(path: &Path, value: &str, apparmor_profile: Option<&str>) -> Result<(), LsmError> {
-    let mut f = match fs::OpenOptions::new().write(true).open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(LsmError::Message(format!(
-                "open `{}`: {}",
-                path.display(),
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            )));
-        }
-    };
-    match f.write_all(value.as_bytes()) {
-        Ok(()) => Ok(()),
-        // ENOENT from AppArmor write means the named profile is not loaded.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(profile) = apparmor_profile {
-                Err(LsmError::Message(format!(
-                    "apply apparmor profile `{profile}`: profile not loaded"
-                )))
-            } else {
-                Err(LsmError::Message(format!(
-                    "write to file `{}`: {}",
-                    path.display(),
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                )))
+    let attr_dir = open_verified_proc("thread-self/attr", OFlags::DIRECTORY | OFlags::PATH)?;
+    if let Some(lsm) = lsm {
+        match openat(
+            &attr_dir,
+            lsm,
+            OFlags::DIRECTORY | OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(_) => return Ok(format!("thread-self/attr/{lsm}/{fname}")),
+            Err(e) if e == Errno::NOENT => {}
+            Err(e) => {
+                return Err(LsmError::Message(format!(
+                    "open `/proc/thread-self/attr/{lsm}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
             }
         }
-        Err(e) => Err(LsmError::Message(format!(
-            "write to file `{}`: {}",
-            path.display(),
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))),
+    }
+    Ok(format!("thread-self/attr/{fname}"))
+}
+
+/// C `set_security_attr`: write `data` to the LSM attribute through a
+/// procfs-verified fd. A missing attribute file is an error.
+#[cfg(target_os = "linux")]
+fn set_security_attr(lsm: Option<&str>, fname: &str, data: &str) -> Result<(), LsmError> {
+    use libcrun_sys::rustix::fs::OFlags;
+    use libcrun_sys::rustix::io::{Errno, write};
+
+    let path = lsm_attr_path(lsm, fname)?;
+    let fd = open_verified_proc(&path, OFlags::WRONLY)?;
+    loop {
+        match write(&fd, data.as_bytes()) {
+            Ok(_) => return Ok(()),
+            Err(e) if e == Errno::INTR => continue,
+            // ENOENT from an AppArmor write: the profile ("<op> <profile>") is unknown.
+            Err(e) if e == Errno::NOENT && lsm == Some("apparmor") => {
+                let profile = data.split_once(' ').map_or(data, |(_, p)| p);
+                return Err(LsmError::Message(format!(
+                    "apply apparmor profile `{profile}`: profile not loaded"
+                )));
+            }
+            Err(e) => {
+                return Err(LsmError::Message(format!(
+                    "write to file `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
+            }
+        }
     }
 }
 
-/// C `is_current_process_confined` — `true` when AppArmor current ≠ unconfined.
-fn is_current_process_confined() -> bool {
+#[cfg(not(target_os = "linux"))]
+fn set_security_attr(_lsm: Option<&str>, _fname: &str, _data: &str) -> Result<(), LsmError> {
+    Err(LsmError::Message("LSM labels require Linux".into()))
+}
+
+/// C `is_current_process_confined` — `true` unless the AppArmor `current`
+/// attribute is exactly `unconfined` (optionally followed by a delimiter).
+#[cfg(target_os = "linux")]
+fn is_current_process_confined() -> Result<bool, LsmError> {
+    use libcrun_sys::rustix::fs::OFlags;
+    use libcrun_sys::rustix::io::{Errno, read};
+
     const UNCONFINED: &[u8] = b"unconfined";
-    let path = attr_path(Some("apparmor"), "current");
-    let Ok(mut f) = fs::File::open(&path) else {
-        // Missing attr → treat as confined (safe default, C fails hard).
-        return true;
-    };
+    let path = lsm_attr_path(Some("apparmor"), "current")?;
+    let fd = open_verified_proc(&path, OFlags::RDONLY)?;
     let mut buf = [0_u8; UNCONFINED.len() + 1];
-    let Ok(n) = f.read(&mut buf) else {
-        return true;
+    let n = loop {
+        match read(&fd, &mut buf) {
+            Ok(n) => break n,
+            Err(e) if e == Errno::INTR => continue,
+            Err(e) => {
+                return Err(LsmError::Message(format!(
+                    "read from `{path}`: {}",
+                    crun_utils::errno_message(e.raw_os_error())
+                )));
+            }
+        }
     };
     if n < UNCONFINED.len() || buf[..UNCONFINED.len()] != *UNCONFINED {
-        return true;
+        return Ok(true);
     }
-    if n == UNCONFINED.len() || buf[UNCONFINED.len()] == b'\n' || buf[UNCONFINED.len()] == b' ' {
-        return false;
-    }
-    true
+    Ok(!(n == UNCONFINED.len() || buf[UNCONFINED.len()] == b'\n' || buf[UNCONFINED.len()] == b' '))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_current_process_confined() -> Result<bool, LsmError> {
+    Ok(true)
 }
 
 /// Set the process SELinux label (C `set_selinux_label`).
@@ -185,9 +280,7 @@ pub fn set_selinux_label(process: &Process, now: bool) -> Result<(), LsmError> {
     if label.is_empty() || !is_selinux_enabled() {
         return Ok(());
     }
-    let fname = if now { "current" } else { "exec" };
-    let path = attr_path(None, fname);
-    write_attr(&path, label, None)
+    set_security_attr(None, if now { "current" } else { "exec" }, label)
 }
 
 /// Set the AppArmor profile (C `set_apparmor_profile`).
@@ -202,7 +295,9 @@ pub fn set_apparmor_profile(process: &Process, now: bool) -> Result<(), LsmError
         return Ok(());
     }
     let no_new_privileges = process.no_new_privileges.unwrap_or(false);
-    let op = if no_new_privileges && is_current_process_confined() {
+    // C: the confinement probe runs (and can fail) whenever AppArmor is on.
+    let confined = is_current_process_confined()?;
+    let op = if no_new_privileges && confined {
         "stack"
     } else if now {
         "changeprofile"
@@ -210,9 +305,11 @@ pub fn set_apparmor_profile(process: &Process, now: bool) -> Result<(), LsmError
         "exec"
     };
     let payload = format!("{op} {profile}");
-    let fname = if now { "current" } else { "exec" };
-    let path = attr_path(Some("apparmor"), fname);
-    write_attr(&path, &payload, Some(profile))
+    set_security_attr(
+        Some("apparmor"),
+        if now { "current" } else { "exec" },
+        &payload,
+    )
 }
 
 /// Apply both LSM labels from an OCI process.

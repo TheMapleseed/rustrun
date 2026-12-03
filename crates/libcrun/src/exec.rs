@@ -226,6 +226,9 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         process.env = Some(env);
     }
 
+    // C `initialize_security`: detect the LSMs on the host before joining.
+    crun_linux::initialize_security(Some(&process)).map_err(|e| Error::Message(e.to_string()))?;
+
     // C: rlimits + mempolicy before join so the forked child inherits them.
     if let Some(ref rl) = process.rlimits {
         crun_linux::set_rlimits(rl).map_err(|e| Error::Message(e.to_string()))?;

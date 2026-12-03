@@ -73,8 +73,8 @@ pub use io_priority::{IoPriorityError, set_io_priority};
 pub use keyring::{KeyringError, create_keyring};
 pub use lsm::{
     LsmError, MountLabelHow, add_selinux_mount_label, apply_process_lsm, apply_selinux_xattr,
-    get_mount_label_how, is_apparmor_enabled, is_selinux_enabled, set_apparmor_profile,
-    set_selinux_label,
+    get_mount_label_how, initialize_security, is_apparmor_enabled, is_selinux_enabled,
+    set_apparmor_profile, set_selinux_label,
 };
 pub use mempolicy::{MempolicyError, set_mempolicy};
 pub use mount::{

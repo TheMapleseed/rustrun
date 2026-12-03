@@ -1093,6 +1093,11 @@ fn create_linux(
         seccomp_cfg.and_then(|s| s.listener_path.as_deref()),
     )?;
 
+    // C `initialize_security`: detect the LSMs on the host, before the child
+    // mounts the rootfs and pivots (the clone inherits the result).
+    crun_linux::initialize_security(prepared.container.spec.process.as_ref())
+        .map_err(|e| Error::Message(e.to_string()))?;
+
     // C `setup_container_keyring` before block_signals/clone — init inherits
     // the session keyring (exec already creates it in the parent).
     if !no_new_keyring {
