@@ -41,9 +41,8 @@ impl RuntimeContext {
         let freezer = freezer_cgroup_path(&status.cgroup_path);
 
         // Load OCI config for dump-side external mounts / namespace keys (C).
-        let bundle = PathBuf::from(&status.bundle);
-        let config_path = bundle.join("config.json");
         // C reads the state config unconditionally; a missing one is an error.
+        let config_path = self.store().state_dir(id)?.join("config.json");
         let c = Container::from_file(&config_path).map_err(|e| Error::Message(e.to_string()))?;
         let mut external_mounts = cgroup_v1_external_mounts(&c, false)?;
         external_mounts.extend(collect_dump_external_mounts(&c, &rootfs));
