@@ -955,7 +955,7 @@ environment. Details, skip audit and environment changes:
 - [x] Failed `restore` now removes the cgroup it created (`checkpoint-restore-failed-cgroup-cleanup`).
 - [x] Lean-build warnings (`--no-default-features`, `crun-cgroup` without `systemd`, `crun-seccomp` without `native`) fixed by feature-gating code and optional dependencies, nothing removed. `cargo clippy --workspace --all-targets -D warnings` and the lean `cargo build` are clean.
 - [x] Unit test `recursive_options_feed_rec_clear_set` asserted behavior C does not have; corrected to match C `get_mount_flags`.
-- [ ] `cargo test -p crun-seccomp --features native` fails 2 notify tests in the amd64 build container (`seccomp GET_NOTIF_SIZES: EINVAL`, emulated kernel); not run in the guest yet.
+- [x] `cargo test -p crun-seccomp --features native` fails 2 notify tests in the amd64 build container (`seccomp GET_NOTIF_SIZES: EINVAL`, emulated kernel). The same test binary passes 18/18 in the guest (kernel 6.11), as root and as a user, so the failure is specific to that environment.
 - [x] Warnings: about 40 clippy findings fixed without removing behavior (let-chains, `Reverse` sort keys, `expect` → let-else, `too_many_arguments` allow on `run_hook_process`, wrong BPF constant docs). `cargo clippy --workspace -D warnings` and `cargo build -p rustrun` are clean.
 
 **Other items found in this pass (not part of the binary target but still open):**
