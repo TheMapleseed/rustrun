@@ -914,92 +914,11 @@ fn defer_or_do_rdonly_remount(
     }
     Ok(())
 }
-/// When overlay `upperdir`/`workdir` sit on overlayfs (nested Docker), stage
-/// them onto a tmpfs under `rootfs` so the backing store survives pivot_root.
-/// `lowerdir` may remain on overlay. Staging stays mounted for the container
-/// lifetime (cleaned with the mount namespace).
-#[cfg(target_os = "linux")]
-fn stage_overlay_upper_work_on_tmpfs(rootfs: &Path, data: &[String]) -> Option<Vec<String>> {
-    let mut lower = None;
-    let mut upper = None;
-    let mut work = None;
-    let mut rest = Vec::new();
-    for opt in data {
-        if let Some(v) = opt.strip_prefix("lowerdir=") {
-            lower = Some(v.to_string());
-        } else if let Some(v) = opt.strip_prefix("upperdir=") {
-            upper = Some(v.to_string());
-        } else if let Some(v) = opt.strip_prefix("workdir=") {
-            work = Some(v.to_string());
-        } else {
-            rest.push(opt.clone());
-        }
-    }
-    let (Some(lower), Some(upper), Some(_work)) = (lower, upper, work) else {
-        return None;
-    };
-    let stage_mnt = rootfs.join(".crun-ovl-stage");
-    fs::create_dir_all(&stage_mnt).ok()?;
-    let tmp_opts = ParsedMountOptions {
-        data: vec!["mode=0755".into()],
-        ..Default::default()
-    };
-    mount_fs("tmpfs", &stage_mnt.to_string_lossy(), "tmpfs", &tmp_opts).ok()?;
-    let new_upper = stage_mnt.join("upper");
-    let new_work = stage_mnt.join("work");
-    fs::create_dir_all(&new_upper).ok()?;
-    fs::create_dir_all(&new_work).ok()?;
-    // Best-effort: copy existing upper files (tests usually start empty).
-    if let Ok(entries) = fs::read_dir(&upper) {
-        for ent in entries.flatten() {
-            let from = ent.path();
-            let to = new_upper.join(ent.file_name());
-            if ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let _ = fs::copy(&from, &to);
-            }
-        }
-    }
-    // Prefer realpaths so fsconfig sees stable absolute paths.
-    let upper_s = new_upper
-        .canonicalize()
-        .unwrap_or(new_upper)
-        .to_string_lossy()
-        .into_owned();
-    let work_s = new_work
-        .canonicalize()
-        .unwrap_or_else(|_| stage_mnt.join("work"))
-        .to_string_lossy()
-        .into_owned();
-    let mut staged = rest;
-    staged.push(format!("lowerdir={lower}"));
-    staged.push(format!("upperdir={upper_s}"));
-    staged.push(format!("workdir={work_s}"));
-    Some(staged)
-}
 
+/// C `do_mount` new-API attempt: `fsopen`/`fsmount` + `move_mount`. Any
+/// failure returns `Ok(false)` so the caller falls back to mount(2), like C.
 #[cfg(target_os = "linux")]
 fn try_fsopen_move(
-    fstype: &str,
-    source: &str,
-    target: &str,
-    context_type: Option<&str>,
-    mount_label: Option<&str>,
-    data: &[String],
-) -> Result<bool, RootfsError> {
-    try_fsopen_move_under(
-        None,
-        fstype,
-        source,
-        target,
-        context_type,
-        mount_label,
-        data,
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn try_fsopen_move_under(
-    rootfs: Option<&Path>,
     fstype: &str,
     source: &str,
     target: &str,
@@ -1021,33 +940,11 @@ fn try_fsopen_move_under(
         (None, None)
     };
     let src = if source.is_empty() { fstype } else { source };
-    let fd = match libcrun_sys::fsopen_mount_with_data(fstype, Some(src), ctx_key, ctx_val, data) {
-        Ok(fd) => fd,
-        Err(_) if fstype == "overlay" => {
-            let Some(root) = rootfs else {
-                return Ok(false);
-            };
-            let Some(staged_data) = stage_overlay_upper_work_on_tmpfs(root, data) else {
-                return Ok(false);
-            };
-            match libcrun_sys::fsopen_mount_with_data(
-                fstype,
-                Some(src),
-                ctx_key,
-                ctx_val,
-                &staged_data,
-            ) {
-                Ok(fd) => fd,
-                Err(_) => return Ok(false),
-            }
-        }
-        Err(_) => return Ok(false),
+    let Ok(fd) = libcrun_sys::fsopen_mount_with_data(fstype, Some(src), ctx_key, ctx_val, data)
+    else {
+        return Ok(false);
     };
-    // move_mount can EPERM inside a fresh user namespace; fall back to mount(2).
-    match move_mount_fd_to_path(fd.as_fd(), target) {
-        Ok(()) => Ok(true),
-        Err(_) => Ok(false),
-    }
+    Ok(move_mount_fd_to_path(fd.as_fd(), target).is_ok())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1060,19 +957,6 @@ fn try_fsopen_move(
     _data: &[String],
 ) -> Result<bool, RootfsError> {
     Ok(false)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn try_fsopen_move_under(
-    _rootfs: Option<&Path>,
-    fstype: &str,
-    source: &str,
-    target: &str,
-    context_type: Option<&str>,
-    mount_label: Option<&str>,
-    data: &[String],
-) -> Result<bool, RootfsError> {
-    try_fsopen_move(fstype, source, target, context_type, mount_label, data)
 }
 
 /// C `setup_mount_namespace` bind hole-fill: detached `get_bind_mount` while the
@@ -1112,7 +996,6 @@ pub fn premount_bind_fds(rootfs: &Path, mounts: &[Mount], preopened: &mut [Optio
 pub fn premount_bind_fds(_rootfs: &Path, _mounts: &[Mount], _preopened: &mut [Option<OwnedFd>]) {}
 
 /// C premount loop: fill remaining holes for overlay (`fsopen`) and binds.
-/// Overlay staging mounts under `rootfs` — call only after `unshare(NEWNS)`.
 #[cfg(target_os = "linux")]
 pub fn premount_fill_fds(rootfs: &Path, mounts: &[Mount], preopened: &mut [Option<OwnedFd>]) {
     premount_bind_fds(rootfs, mounts, preopened);
@@ -1139,10 +1022,6 @@ pub fn premount_fill_fds(rootfs: &Path, mounts: &[Mount], preopened: &mut [Optio
             Some(source)
         };
         if let Ok(fd) = libcrun_sys::fsopen_mount_with_data(fstype, src, None, None, &opts.data) {
-            preopened[i] = Some(fd);
-        } else if let Some(staged) = stage_overlay_upper_work_on_tmpfs(rootfs, &opts.data)
-            && let Ok(fd) = libcrun_sys::fsopen_mount_with_data(fstype, src, None, None, &staged)
-        {
             preopened[i] = Some(fd);
         }
     }
@@ -2791,8 +2670,7 @@ pub fn apply_mount_with_opts(
                     (None, None)
                 };
             if opts.prefer_fsopen
-                && try_fsopen_move_under(
-                    Some(rootfs),
+                && try_fsopen_move(
                     other,
                     src,
                     &target_s,
