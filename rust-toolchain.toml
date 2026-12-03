@@ -1,5 +1,5 @@
 [toolchain]
-# MSRV for edition 2024 is 1.85 (see workspace rust-version). Prefer current
-# stable locally; CI may pin a specific version later.
+# The minimum supported version is the workspace `rust-version` in Cargo.toml.
+# Prefer current stable locally; CI may pin a specific version later.
 channel = "stable"
 components = ["rustfmt", "clippy"]
