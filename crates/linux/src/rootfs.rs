@@ -266,13 +266,23 @@ fn move_bind_onto_dest(
     })?;
     // Drop the shadowed pre-move fd; reopen the path (C `open_mount_target`).
     drop(target_fd);
+    reopen_mount_target(target)
+}
+
+/// C `open_mount_target`: a fresh `O_PATH` fd for `target` after something was
+/// mounted onto it (the pre-mount fd still refers to the covered directory).
+#[cfg(target_os = "linux")]
+fn reopen_mount_target(target: &Path) -> Result<OwnedFd, RootfsError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
+
     let reopen = OFlags::PATH | OFlags::CLOEXEC;
     open(target, reopen | OFlags::DIRECTORY, Mode::empty())
         .or_else(|_| open(target, reopen, Mode::empty()))
         .map_err(|e| {
             RootfsError::Message(format!(
-                "reopen target `{}` after move_mount: {e}",
-                target.display()
+                "open mount target `{}`: {}",
+                target.display(),
+                crun_utils::errno_message(e.raw_os_error())
             ))
         })
 }
@@ -771,39 +781,6 @@ fn finish_tmpcopyup(
     _target: &str,
 ) -> Result<(), RootfsError> {
     Ok(())
-}
-
-/// Fstype of the topmost mount covering `path`, from `/proc/self/mountinfo`.
-#[cfg(target_os = "linux")]
-fn topmost_fstype(path: &str) -> Option<String> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let canon = std::fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_string());
-    // mountinfo is ordered such that later entries are on top of earlier ones
-    // when mountpoints nest/stack; keep the last exact match.
-    let mut found = None;
-    for line in info.lines() {
-        let parts: Vec<&str> = line.split(' ').collect();
-        if parts.len() < 9 {
-            continue;
-        }
-        if parts[4] != path && parts[4] != canon.as_str() {
-            continue;
-        }
-        if let Some(dash) = parts.iter().position(|p| *p == "-")
-            && let Some(fstype) = parts.get(dash + 1)
-        {
-            found = Some((*fstype).to_string());
-        }
-    }
-    found
-}
-
-/// True when the topmost mount at `path` is `cgroup` / `cgroup2`.
-#[cfg(target_os = "linux")]
-fn path_is_cgroup_mount(path: &str) -> bool {
-    matches!(topmost_fstype(path).as_deref(), Some("cgroup" | "cgroup2"))
 }
 
 /// Split mounts into early vs deferred-proc when `defer_proc` is set.
@@ -1640,22 +1617,17 @@ fn mount_oci_cgroup_v1(
                 flags: ms::BIND | (options.flags & !ms::BIND),
                 ..Default::default()
             };
+            use libcrun_sys::rustix::io::Errno;
             match mount_bind(&source_path, &subsystem_path, &bind) {
                 Ok(()) => true,
-                Err(_) => {
-                    // Nested container: bind the subsystem root.
-                    match mount_bind(&source_subsystem, &subsystem_path, &bind) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            use libcrun_sys::rustix::io::Errno;
-                            if mount_err_is(&e, Errno::NOENT) {
-                                false
-                            } else {
-                                return Err(e.into());
-                            }
-                        }
-                    }
-                }
+                Err(e) if !mount_err_is(&e, Errno::NOENT) => return Err(e.into()),
+                // We might already be in a container: bind the subsystem
+                // root; a controller that no longer exists is skipped.
+                Err(_) => match mount_bind(&source_subsystem, &subsystem_path, &bind) {
+                    Ok(()) => true,
+                    Err(e) if mount_err_is(&e, Errno::NOENT) => false,
+                    Err(e) => return Err(e.into()),
+                },
             }
         };
         if mounted {
@@ -1671,15 +1643,16 @@ fn mount_oci_cgroup_v1(
 
 /// OCI `type=cgroup` / `cgroup2` (C `do_mount_cgroup` / `do_mount_cgroup_v2`).
 ///
-/// Prefer a fresh `cgroup2` mount (correct after `enter_cgroup_ns`). On
-/// `EPERM`/`EBUSY`, try a tiny tmpfs underlay then `cgroup2`, then bind-mount
-/// `src_cgroup` (process cgroup when namespaced, else host root).
+/// Mount a fresh `cgroup2`. On `EBUSY` stack it over a tiny tmpfs underlay;
+/// on `EPERM`/`EBUSY` bind-mount `src_cgroup` (the process cgroup when
+/// namespaced, else the host root) with the requested flags.
 #[cfg(target_os = "linux")]
 fn mount_oci_cgroup_from(
     target: &str,
     options: &crate::mount_flags::ParsedMountOptions,
     opts: &ApplyMountsOpts<'_>,
 ) -> Result<(), RootfsError> {
+    use libcrun_sys::rustix::io::Errno;
     use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
 
     if opts.cgroup_legacy {
@@ -1698,118 +1671,47 @@ fn mount_oci_cgroup_from(
         data: options.data.clone(),
         ..Default::default()
     };
-    // C `do_mount` uses fsopen/fsmount/move_mount first: unlike mount(2) it can
-    // stack a new cgroup2 over an existing one (e.g. from an rbind of `/sys`).
-    if try_fsopen_move("cgroup2", "cgroup2", target, None, None, &options.data)? {
-        // cgroup mounts run after the deferred remount queue was flushed, so
-        // apply the read-only remount right away.
-        apply_fsopen_mount_flags(target, "cgroup2", "cgroup2", &cg2, None)?;
-        return Ok(());
-    }
-    let direct_bind: bool;
-    match mount_fs("cgroup2", target, "cgroup2", &cg2) {
-        Ok(()) => return Ok(()),
-        Err(e) => {
-            // Match C strerror (not Rust `(os error N)`).
-            use libcrun_sys::rustix::io::Errno;
-            let busy = mount_err_is(&e, Errno::BUSY);
-            let perm = mount_err_is(&e, Errno::PERM) || mount_err_is(&e, Errno::ACCESS);
-            let inval = mount_err_is(&e, Errno::INVAL);
-            // C: EPERM/EBUSY fall back. Some hosts (rbind of /sys covering
-            // /sys/fs/cgroup as sysfs) return EINVAL instead of EBUSY — treat
-            // that like busy when there are no cgroup data options (invalid
-            // options must still fail; see cgroup-v2-mount-options).
-            let cover_inval = inval && options.data.is_empty();
-            // C: on EBUSY (a cgroup mount already covers the target, e.g. via
-            // an rbind of `/sys`) stack a fresh cgroup2 over a tmpfs underlay;
-            // on EPERM go straight to the bind fallback, which stacks a bind
-            // of the container's cgroup over whatever is mounted there.
-            direct_bind = perm && !busy;
-            let try_underlay = busy || cover_inval;
-            if !perm && !busy && !cover_inval {
-                return Err(e.into());
-            }
-            if try_underlay {
-                // C: `mount tmpfs … MS_PRIVATE, "nr_blocks=1,nr_inodes=1"`.
-                // Keep PRIVATE in `propagation` (not mount flags).
-                let tmpfs = crate::mount_flags::ParsedMountOptions {
-                    flags: 0,
-                    propagation: ms::PRIVATE,
-                    data: vec!["nr_blocks=1".into(), "nr_inodes=1".into()],
-                    ..Default::default()
-                };
-                if mount_fs("tmpfs", target, "tmpfs", &tmpfs).is_ok() {
-                    let _ = crate::mount::mount_set_propagation(target, ms::PRIVATE);
-                    match mount_fs("cgroup2", target, "cgroup2", &cg2) {
-                        Ok(()) => return Ok(()),
-                        Err(e2) => {
-                            // Invalid options must still fail after underlay.
-                            if mount_err_is(&e2, Errno::INVAL) {
-                                let _ = unmount(target, UnmountFlags::DETACH);
-                                return Err(e2.into());
-                            }
-                            // Peel the tmpfs when possible (C `try_umount`).
-                            let _ = unmount(target, UnmountFlags::DETACH);
-                            // In a user namespace umount may EPERM — if a tmpfs
-                            // underlay remains, remount it read-only so
-                            // `/sys/fs/cgroup` is still `ro` (mount-ro-cgroup).
-                            if topmost_fstype(target).as_deref() == Some("tmpfs")
-                                && options.flags & ms::RDONLY != 0
-                            {
-                                let remount = crate::mount_flags::ParsedMountOptions {
-                                    flags: ms::BIND | ms::REMOUNT | ms::RDONLY,
-                                    has_flag_options: true,
-                                    ..Default::default()
-                                };
-                                let _ = mount_bind(target, target, &remount);
-                                return Ok(());
-                            }
-                        }
-                    }
-                } else if !perm && !busy {
-                    return Err(e.into());
-                }
-            }
+    // C `do_mount`: fsopen/fsmount/move_mount first, mount(2) as the fallback.
+    // The cgroup mounts run after the deferred remount queue was flushed, so
+    // the read-only remount is applied right away.
+    let mount_cgroup2 = || -> Result<(), RootfsError> {
+        if try_fsopen_move("cgroup2", "cgroup2", target, None, None, &options.data)? {
+            return apply_fsopen_mount_flags(target, "cgroup2", "cgroup2", &cg2, None);
         }
-    }
-
-    // If a cgroup/cgroup2 is already mounted here (e.g. via rbind of `/sys` or
-    // after peeling a failed tmpfs underlay), remount flags in place. Binding
-    // the path onto itself can peel the stack and expose the underlying sysfs.
-    if !direct_bind && path_is_cgroup_mount(target) {
-        if options.flags & !(ms::BIND | ms::REC) != 0 || options.has_flag_options {
-            let remount = crate::mount_flags::ParsedMountOptions {
-                flags: (options.flags | ms::BIND | ms::REMOUNT) & !ms::REC,
-                has_flag_options: true,
-                ..options.clone()
-            };
-            let _ = mount_bind(target, target, &remount);
-        }
-        return Ok(());
-    }
-
-    let v1 = crate::mount_flags::ParsedMountOptions {
-        flags,
-        data: options.data.clone(),
-        ..options.clone()
+        mount_fs("cgroup2", target, "cgroup2", &cg2).map_err(RootfsError::from)
     };
-    if mount_fs("cgroup", target, "cgroup", &v1).is_ok() {
-        return Ok(());
+    let err = match mount_cgroup2() {
+        Ok(()) => return Ok(()),
+        Err(RootfsError::Mount(e)) => e,
+        Err(e) => return Err(e),
+    };
+    let busy = mount_err_is(&err, Errno::BUSY);
+    if !busy && !mount_err_is(&err, Errno::PERM) {
+        return Err(err.into());
     }
-
-    let src = src_cgroup.unwrap_or("/sys/fs/cgroup");
-    // Prefer open_tree + MOUNT_ATTR_RDONLY (avoids remount EPERM on a sysfs
-    // bind under a user namespace).
-    {
-        let rdonly = options.flags & ms::RDONLY != 0;
-        if let Ok(fd) = crate::mount::get_bind_mount(None, src, true, rdonly, false, ms::PRIVATE)
-            && move_bind_onto_dest(&fd, Path::new(target), false).is_ok()
-        {
-            return Ok(());
+    if busy {
+        // A cgroup file system already covers the target and another one
+        // cannot be stacked on it: mount a tmpfs below the new cgroup mount.
+        let tmpfs = crate::mount_flags::ParsedMountOptions {
+            propagation: ms::PRIVATE,
+            data: vec!["nr_blocks=1".into(), "nr_inodes=1".into()],
+            ..Default::default()
+        };
+        if mount_fs("tmpfs", target, "tmpfs", &tmpfs).is_ok() {
+            if mount_cgroup2().is_ok() {
+                return Ok(());
+            }
+            // Best-effort cleanup of the tmpfs (C `try_umount`).
+            let _ = unmount(target, UnmountFlags::DETACH);
         }
     }
+
+    // If everything else failed, bind mount from the current cgroup.
+    let src = src_cgroup.unwrap_or("/sys/fs/cgroup");
     let bind = crate::mount_flags::ParsedMountOptions {
-        flags: ms::BIND | ms::REC,
+        flags: ms::BIND | options.flags,
+        has_flag_options: options.has_flag_options,
+        propagation: options.propagation,
         ..Default::default()
     };
     match mount_bind(src, target, &bind) {
@@ -2546,8 +2448,6 @@ pub fn apply_mount_with_opts(
                         if !(rdonly && in_user_namespace()) {
                             return Err(e.into());
                         }
-                        let orig = e.to_string();
-                        let mut sysfd: Option<OwnedFd> = None;
                         // Prefer create-time cached host `/` (before OPEN_TREE
                         // setns); else lazy open (classic path still has host `/`).
                         let lazy_old_root = if opts.old_root_fd.is_none() {
@@ -2555,9 +2455,12 @@ pub fn apply_mount_with_opts(
                         } else {
                             None
                         };
-                        let opened = with_old_root_fd(opts.old_root_fd, |cached| {
+                        // The bind brings the host mounts below /sys along and
+                        // the later remount only affects the top mount, so make
+                        // the whole tree read-only here (C).
+                        let mountfd = with_old_root_fd(opts.old_root_fd, |cached| {
                             let old = cached.or(lazy_old_root.as_ref())?;
-                            let fd = crate::mount::get_bind_mount(
+                            crate::mount::get_bind_mount(
                                 Some(old.as_fd()),
                                 "sys",
                                 true,
@@ -2565,77 +2468,66 @@ pub fn apply_mount_with_opts(
                                 false,
                                 ms::PRIVATE,
                             )
-                            .ok()?;
-                            move_bind_onto_dest(&fd, &target, false).ok()
-                        });
-                        if let Some(reopened) = opened {
-                            sysfd = Some(reopened);
-                        }
-                        if sysfd.is_none()
-                            && let Ok(fd) = crate::mount::get_bind_mount(
-                                None,
-                                "/sys",
-                                true,
-                                true,
-                                false,
-                                ms::PRIVATE,
-                            )
-                            && let Ok(reopened) = move_bind_onto_dest(&fd, &target, false)
-                        {
-                            sysfd = Some(reopened);
-                        }
-                        if sysfd.is_none() {
-                            use std::os::fd::AsRawFd;
-                            let bind = crate::mount_flags::ParsedMountOptions {
-                                flags: ms::BIND | ms::REC | ms::RDONLY,
-                                has_flag_options: true,
-                                ..Default::default()
-                            };
-                            let via_old = with_old_root_fd(opts.old_root_fd, |cached| {
-                                cached
-                                    .or(lazy_old_root.as_ref())
-                                    .map(|fd| format!("/proc/self/fd/{}/sys", fd.as_raw_fd()))
-                            });
-                            let src = via_old.as_deref().unwrap_or("/sys");
-                            mount_bind(src, &target_s, &bind).map_err(|_| {
-                                RootfsError::Message(format!("sysfs userns fallback: {orig}"))
-                            })?;
-                            // C `open_mount_target` after classic bind.
-                            let reopen = libcrun_sys::rustix::fs::OFlags::PATH
-                                | libcrun_sys::rustix::fs::OFlags::CLOEXEC;
-                            sysfd = libcrun_sys::rustix::fs::open(
-                                &target,
-                                reopen | libcrun_sys::rustix::fs::OFlags::DIRECTORY,
-                                libcrun_sys::rustix::fs::Mode::empty(),
-                            )
-                            .or_else(|_| {
-                                libcrun_sys::rustix::fs::open(
-                                    &target,
-                                    reopen,
-                                    libcrun_sys::rustix::fs::Mode::empty(),
+                            .ok()
+                        })
+                        .map_or_else(
+                            || {
+                                crate::mount::get_bind_mount(
+                                    None,
+                                    "/sys",
+                                    true,
+                                    true,
+                                    false,
+                                    ms::PRIVATE,
                                 )
-                            })
-                            .ok();
-                        }
+                            },
+                            Ok,
+                        );
+                        let sysfd = if !opts.has_sys_fs_cgroup_mount {
+                            match mountfd {
+                                Ok(fd) => {
+                                    move_bind_onto_dest(&fd, &target, false).map_err(|err| {
+                                        RootfsError::Message(format!(
+                                            "move mount `/sys` to `{target_s}`: {err}"
+                                        ))
+                                    })?
+                                }
+                                Err(_) => {
+                                    use std::os::fd::AsRawFd;
+                                    let bind = crate::mount_flags::ParsedMountOptions {
+                                        flags: ms::BIND | ms::REC,
+                                        ..Default::default()
+                                    };
+                                    let via_old = with_old_root_fd(opts.old_root_fd, |cached| {
+                                        cached.or(lazy_old_root.as_ref()).map(|fd| {
+                                            format!("/proc/self/fd/{}/sys", fd.as_raw_fd())
+                                        })
+                                    });
+                                    let src = via_old.as_deref().unwrap_or("/sys");
+                                    mount_bind(src, &target_s, &bind).map_err(|err| {
+                                        RootfsError::Message(format!(
+                                            "bind mount `/sys` from the host: {err}"
+                                        ))
+                                    })?;
+                                    reopen_mount_target(&target)?
+                                }
+                            }
+                        } else {
+                            let fd =
+                                mountfd.map_err(|err| RootfsError::Message(err.to_string()))?;
+                            move_bind_onto_dest(&fd, &target, false).map_err(|err| {
+                                RootfsError::Message(format!("move mount to `{target_s}`: {err}"))
+                            })?
+                        };
                         // C `do_remount` after reopen (flags without propagation).
-                        if let Some(ref fd) = sysfd {
-                            let remount_flags = (ms::REMOUNT | ms::BIND | options.flags)
-                                & !(ms::SHARED
-                                    | ms::SLAVE
-                                    | ms::PRIVATE
-                                    | ms::UNBINDABLE
-                                    | ms::REC);
-                            crate::remount::do_remount(Some(fd), &target_s, remount_flags)
-                                .map_err(|err| {
-                                    RootfsError::Message(format!(
-                                        "sysfs userns remount `{}`: {err}",
-                                        target.display()
-                                    ))
-                                })?;
-                        }
+                        let remount_flags = (ms::REMOUNT | ms::BIND | options.flags)
+                            & !(ms::SHARED | ms::SLAVE | ms::PRIVATE | ms::UNBINDABLE | ms::REC);
+                        crate::remount::do_remount(Some(&sysfd), &target_s, remount_flags)
+                            .map_err(|err| RootfsError::Message(err.to_string()))?;
                         // C: no `/sys/fs/cgroup` mount, or that mount is ro/rro.
                         if !opts.has_sys_fs_cgroup_mount || opts.sys_fs_cgroup_readonly {
-                            let _ = crate::paths::readonly_path(rootfs, "/sys/fs/cgroup");
+                            crate::paths::readonly_path(rootfs, "/sys/fs/cgroup")
+                                .map_err(|err| RootfsError::Message(err.to_string()))?;
                         }
                     }
                     #[cfg(not(target_os = "linux"))]
