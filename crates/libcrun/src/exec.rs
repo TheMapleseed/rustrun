@@ -136,51 +136,37 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         memory_policy,
         personality,
     ) = {
+        // C `read_container_config_from_state`: a missing or invalid state
+        // config is fatal, never an exec without the container's security setup.
         let config_path = ctx.store().state_dir(id)?.join("config.json");
-        match std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|j| crate::oci_spec::Spec::from_json(&j).ok())
-        {
-            Some(spec) => {
-                let ns_list = spec.linux.as_ref().and_then(|l| l.namespaces.as_ref());
-                let ns: Vec<String> = ns_list
-                    .map(|list| list.iter().filter_map(|n| n.r#type.clone()).collect())
-                    .unwrap_or_default();
-                let has_explicit = ns_list.is_some_and(|list| {
-                    list.iter()
-                        .any(|n| n.path.as_ref().is_some_and(|p| !p.is_empty()))
-                });
-                let linux = spec.linux.as_ref();
-                let seccomp = linux.and_then(|l| l.seccomp.clone());
-                let rdt = linux.and_then(|l| l.intel_rdt.clone());
-                let mem = linux.and_then(|l| l.memory_policy.clone());
-                let persona = linux.and_then(|l| l.personality.clone());
-                (
-                    spec.annotations,
-                    spec.process,
-                    spec.linux,
-                    ns,
-                    has_explicit,
-                    status.no_new_keyring,
-                    seccomp,
-                    rdt,
-                    mem,
-                    persona,
-                )
-            }
-            None => (
-                None,
-                None,
-                None,
-                Vec::new(),
-                false,
-                status.no_new_keyring,
-                None,
-                None,
-                None,
-                None,
-            ),
-        }
+        let spec = crate::container_api::Container::from_file(&config_path)
+            .map_err(|e| Error::Message(e.to_string()))?
+            .spec;
+        let ns_list = spec.linux.as_ref().and_then(|l| l.namespaces.as_ref());
+        let ns: Vec<String> = ns_list
+            .map(|list| list.iter().filter_map(|n| n.r#type.clone()).collect())
+            .unwrap_or_default();
+        let has_explicit = ns_list.is_some_and(|list| {
+            list.iter()
+                .any(|n| n.path.as_ref().is_some_and(|p| !p.is_empty()))
+        });
+        let linux = spec.linux.as_ref();
+        let seccomp = linux.and_then(|l| l.seccomp.clone());
+        let rdt = linux.and_then(|l| l.intel_rdt.clone());
+        let mem = linux.and_then(|l| l.memory_policy.clone());
+        let persona = linux.and_then(|l| l.personality.clone());
+        (
+            spec.annotations,
+            spec.process,
+            spec.linux,
+            ns,
+            has_explicit,
+            status.no_new_keyring,
+            seccomp,
+            rdt,
+            mem,
+            persona,
+        )
     };
     let container_env = container_process
         .as_ref()
