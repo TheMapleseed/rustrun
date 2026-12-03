@@ -312,7 +312,7 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
 
-    use rust_criu::{CgMode, Criu};
+    use rust_criu::CgMode;
 
     if !is_root() {
         return Err(CriuError::Message("checkpointing requires root".into()));
@@ -379,7 +379,7 @@ fn checkpoint_native(req: &CheckpointRequest) -> Result<()> {
         None => None,
     };
 
-    let mut criu = Criu::new().map_err(|e| CriuError::Message(format!("CRIU init failed: {e}")))?;
+    let mut criu = new_criu()?;
     criu.set_images_dir_fd(image_dir.as_raw_fd());
     criu.set_log_level(4);
     criu.set_log_file("dump.log".into());
@@ -564,7 +564,7 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
     use std::fs::{self, OpenOptions};
     use std::os::fd::AsRawFd;
 
-    use rust_criu::{CgMode, Criu};
+    use rust_criu::CgMode;
 
     if !is_root() {
         return Err(CriuError::Message("restoring requires root".into()));
@@ -634,8 +634,7 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
     let result = (|| {
         prepare_restore_mounts(&criu_root, &req.prepare_mounts)?;
 
-        let mut criu =
-            Criu::new().map_err(|e| CriuError::Message(format!("CRIU init failed: {e}")))?;
+        let mut criu = new_criu()?;
         criu.set_images_dir_fd(image_dir.as_raw_fd());
         criu.set_log_level(4);
         criu.set_log_file("restore.log".into());
@@ -913,9 +912,117 @@ fn is_root() -> bool {
     libcrun_sys::rustix::process::getuid().as_raw() == 0
 }
 
+/// `PATH` used when the environment has none (the usual root search order).
+#[cfg(all(feature = "native", target_os = "linux"))]
+const DEFAULT_CRIU_SEARCH_PATH: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn new_criu() -> Result<rust_criu::Criu> {
+    let binary = criu_binary()?;
+    rust_criu::Criu::new_with_criu_path(binary.to_string_lossy().into_owned())
+        .map_err(|e| CriuError::Message(format!("CRIU init failed: {e}")))
+}
+
+/// Locate `criu` the way libcriu does (the first executable `criu` on
+/// `PATH`), but only run it if nobody other than root or the caller could
+/// have replaced it: it runs with the caller's full privileges. Relative
+/// `PATH` entries are skipped, since they would resolve against the bundle.
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn criu_binary() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let search = std::env::var_os("PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| DEFAULT_CRIU_SEARCH_PATH.into());
+    for dir in std::env::split_paths(&search) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join("criu");
+        match std::fs::metadata(&candidate) {
+            Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => {
+                return trusted_executable(&candidate);
+            }
+            _ => continue,
+        }
+    }
+    Err(CriuError::Message("cannot find `criu` in PATH".into()))
+}
+
+/// Resolve `candidate` to its real path and require that the file and every
+/// directory above it is owned by root or the caller and not writable by
+/// others (nor by a group other than root). The resolved path is what gets
+/// executed, so a symlink in a less trusted directory cannot be swapped later.
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn trusted_executable(candidate: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let real = std::fs::canonicalize(candidate).map_err(|e| {
+        CriuError::Message(format!(
+            "cannot resolve `{}`: {}",
+            candidate.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    let euid = libcrun_sys::rustix::process::geteuid().as_raw();
+    let mut next = Some(real.as_path());
+    while let Some(path) = next {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            CriuError::Message(format!(
+                "cannot stat `{}`: {}",
+                path.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(CriuError::Message(format!(
+                "refusing to run `{}`: `{}` is owned by uid {}",
+                candidate.display(),
+                path.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.mode();
+        if mode & 0o002 != 0 || (mode & 0o020 != 0 && meta.gid() != 0) {
+            return Err(CriuError::Message(format!(
+                "refusing to run `{}`: `{}` is writable by other users",
+                candidate.display(),
+                path.display()
+            )));
+        }
+        next = path.parent();
+    }
+    Ok(real)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    #[test]
+    fn trusted_executable_accepts_system_binary() {
+        let real = trusted_executable(Path::new("/bin/sh")).unwrap();
+        assert!(real.is_absolute());
+    }
+
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    #[test]
+    fn trusted_executable_rejects_world_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("criu-trust-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let bin = dir.join("criu");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = trusted_executable(&bin).unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("writable by other users"), "{err}");
+    }
 
     #[test]
     fn parse_cgroups_modes() {
