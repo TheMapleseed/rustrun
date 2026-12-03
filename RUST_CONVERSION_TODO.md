@@ -1385,7 +1385,12 @@ keep every guest leg at baseline (`docs/TEST-ENVIRONMENT.md`).
   - **S4:** the listener fd is sent by a `CLONE_FILES` helper created before the filter; numeric syscall names must be below the x32 bit.
   - **S5:** endian-correct argument offsets; 32-bit architectures compare the low word only.
   - **S6:** `flags: []` means no flags; `errnoRet` only for ERRNO/TRACE; MASKED_EQ uses `value` as mask and `valueTwo` as the expected value. Without a listener, EINVAL retries the load without flags.
-- [ ] **Batch 3** in-root fd helper for devices, masks, sysctl, CRIU, handlers (M2, M7, X8, L1, H1, H2)
+- [x] **Batch 3** in-root fds:
+  - **M2:** device nodes are created, checked, chmodded and chowned through in-root fds, and binds go onto in-root fds. A reproducer with `/dev/net` symlinked to a host directory now creates the node inside the rootfs.
+  - **M7:** the masked-directory tmpfs mounts on the target fd with the SELinux label. Classic bind fallbacks for readonly paths and masked files remount through a fresh in-root fd.
+  - **X8:** sysctls are written relative to a procfs-verified `/proc/sys` fd. Config order is still pending under X10.
+  - **L1:** CRIU restore mountpoints are ensured, bound and unmounted through in-root fds.
+  - **H1, H2:** handler engine binds are in-root, applied ro/nosuid/nodev/rprivate atomically, and errors are returned.
 - [ ] **Batch 4** swallowed security errors (X1, X2, X5, M3, M6, M8–M11, L11, C6, C8, C10, A5)
 - [ ] **Batch 5** lifecycle (L3, L5, L6, L9–L22)
 - [ ] **Batch 6** cgroup (C2–C9)
