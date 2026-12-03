@@ -43,52 +43,25 @@ impl PortPublish {
             (spec, Proto::Tcp)
         };
 
-        let parts: Vec<&str> = spec.split(':').collect();
-        match parts.as_slice() {
-            [c] => {
-                let p: u16 = c
-                    .parse()
-                    .map_err(|_| NetError::BadPublish(spec.to_string()))?;
-                Ok(Self {
-                    host_ip: None,
-                    host_port: p,
-                    container_port: p,
-                    protocol,
-                })
-            }
-            [h, c] => {
-                let host_port: u16 = h
-                    .parse()
-                    .map_err(|_| NetError::BadPublish(spec.to_string()))?;
-                let container_port: u16 = c
-                    .parse()
-                    .map_err(|_| NetError::BadPublish(spec.to_string()))?;
-                Ok(Self {
-                    host_ip: None,
-                    host_port,
-                    container_port,
-                    protocol,
-                })
-            }
-            [ip, h, c] => {
-                let host_ip: IpAddr = ip
-                    .parse()
-                    .map_err(|_| NetError::BadPublish(spec.to_string()))?;
-                let host_port: u16 = h
-                    .parse()
-                    .map_err(|_| NetError::BadPublish(spec.to_string()))?;
-                let container_port: u16 = c
-                    .parse()
-                    .map_err(|_| NetError::BadPublish(spec.to_string()))?;
-                Ok(Self {
-                    host_ip: Some(host_ip),
-                    host_port,
-                    container_port,
-                    protocol,
-                })
-            }
-            _ => Err(NetError::BadPublish(spec.to_string())),
-        }
+        let bad = || NetError::BadPublish(spec.to_string());
+        let port = |s: &str| s.parse::<u16>().map_err(|_| bad());
+        let (host_ip, host_port, container_port) =
+            match spec.split(':').collect::<Vec<_>>().as_slice() {
+                [both] => (None, port(both)?, port(both)?),
+                [host, container] => (None, port(host)?, port(container)?),
+                [ip, host, container] => (
+                    Some(ip.parse::<IpAddr>().map_err(|_| bad())?),
+                    port(host)?,
+                    port(container)?,
+                ),
+                _ => return Err(bad()),
+            };
+        Ok(Self {
+            host_ip,
+            host_port,
+            container_port,
+            protocol,
+        })
     }
 }
 

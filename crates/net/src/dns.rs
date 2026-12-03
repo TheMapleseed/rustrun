@@ -6,11 +6,9 @@ use std::path::Path;
 
 use crate::error::NetError;
 
-/// Write DNS config.
-///
-/// Prefer the host's `nameserver` lines (outbound via NAT). Fall back to
-/// public resolvers. The bridge gateway is recorded as a comment until an
-/// embedded stub (aardvark-class) lands.
+/// Write the container's `resolv.conf`: the host's nameservers (reached
+/// through NAT), or public resolvers when the host has none usable. The
+/// gateway is only noted in a comment; there is no DNS server on it.
 pub fn inject_resolv_conf(rootfs: &Path, gateway: Ipv4Addr) -> Result<(), NetError> {
     let etc = rootfs.join("etc");
     fs::create_dir_all(&etc)?;
@@ -28,29 +26,22 @@ pub fn inject_resolv_conf(rootfs: &Path, gateway: Ipv4Addr) -> Result<(), NetErr
     Ok(())
 }
 
+/// The host's nameservers, minus loopback ones (a local stub such as
+/// systemd-resolved's 127.0.0.53), which are unreachable from the container's
+/// network namespace.
 fn host_nameservers() -> Vec<String> {
     let Ok(text) = fs::read_to_string("/etc/resolv.conf") else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("nameserver") {
-            let ns = rest.trim();
-            // Skip loopback / link-local stubs that won't work from a netns
-            // without a userspace forwarder.
-            if ns == "127.0.0.1" || ns == "::1" || ns.starts_with("127.") {
-                continue;
-            }
-            if !ns.is_empty() {
-                out.push(ns.to_string());
-            }
-        }
-    }
-    out
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .map(str::trim)
+        .filter(|ns| !ns.is_empty() && *ns != "::1" && !ns.starts_with("127."))
+        .map(str::to_string)
+        .collect()
 }
 
-/// Minimal hosts file with container hostname.
+/// A hosts file with localhost and the container's own address.
 pub fn inject_hosts(rootfs: &Path, container_ip: Ipv4Addr, hostname: &str) -> Result<(), NetError> {
     let etc = rootfs.join("etc");
     fs::create_dir_all(&etc)?;

@@ -1,91 +1,55 @@
-//! nftables NAT / DNAT for the engine bridge.
+//! nftables NAT / DNAT for the engine bridge, all in table `inet rustrun`.
 
 use std::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
 
-use crate::bridge::BRIDGE_NAME;
+use crate::bridge::{BRIDGE_NAME, enable_sysctl};
 use crate::error::NetError;
-use crate::exec::{run, run_ignore, run_ok};
+use crate::exec::nft;
 use crate::publish::PortPublish;
 
 const TABLE: &str = "rustrun";
 
-/// Ensure base nat table + postrouting masquerade for the bridge subnet.
+/// Create the table and its NAT chains, and masquerade traffic leaving the
+/// bridge subnet for anywhere but the bridge. Safe to call repeatedly.
 pub fn ensure_nat(subnet: Ipv4Net) -> Result<(), NetError> {
-    if run("nft", &["list", "table", "inet", TABLE]).is_err() {
-        run_ok("nft", &["add", "table", "inet", TABLE])?;
+    if nft(&format!("list table inet {TABLE}")).is_err() {
+        nft(&format!("add table inet {TABLE}"))?;
     }
     ensure_chain(
         "postrouting",
-        &[
-            "{",
-            "type",
-            "nat",
-            "hook",
-            "postrouting",
-            "priority",
-            "srcnat;",
-            "}",
-        ],
+        "{ type nat hook postrouting priority srcnat; }",
     )?;
     ensure_chain(
         "prerouting",
-        &[
-            "{",
-            "type",
-            "nat",
-            "hook",
-            "prerouting",
-            "priority",
-            "dstnat;",
-            "}",
-        ],
+        "{ type nat hook prerouting priority dstnat; }",
     )?;
-    ensure_chain(
-        "output",
-        &[
-            "{", "type", "nat", "hook", "output", "priority", "dstnat;", "}",
-        ],
-    )?;
+    ensure_chain("output", "{ type nat hook output priority dstnat; }")?;
 
-    let listed = run("nft", &["list", "chain", "inet", TABLE, "postrouting"]).unwrap_or_default();
-    if !listed.contains("masquerade") {
-        run_ok(
-            "nft",
-            &[
-                "add",
-                "rule",
-                "inet",
-                TABLE,
-                "postrouting",
-                "ip",
-                "saddr",
-                &subnet.to_string(),
-                "oifname",
-                "!=",
-                BRIDGE_NAME,
-                "masquerade",
-            ],
-        )?;
+    let rules = nft(&format!("list chain inet {TABLE} postrouting")).unwrap_or_default();
+    if !rules.contains("masquerade") {
+        nft(&format!(
+            "add rule inet {TABLE} postrouting ip saddr {subnet} oifname != {BRIDGE_NAME} masquerade"
+        ))?;
     }
     Ok(())
 }
 
-fn ensure_chain(name: &str, def: &[&str]) -> Result<(), NetError> {
-    if run("nft", &["list", "chain", "inet", TABLE, name]).is_ok() {
+fn ensure_chain(name: &str, definition: &str) -> Result<(), NetError> {
+    if nft(&format!("list chain inet {TABLE} {name}")).is_ok() {
         return Ok(());
     }
-    let mut args = vec!["add", "chain", "inet", TABLE, name];
-    args.extend_from_slice(def);
-    run_ok("nft", &args)
+    nft(&format!("add chain inet {TABLE} {name} {definition}")).map(drop)
 }
 
-/// Install DNAT rules for published ports to `container_ip`.
+/// Forward each published port to `container_ip`.
 ///
-/// Also installs hairpin SNAT (host→container via published port) so replies
-/// return to the gateway rather than 127.0.0.1 inside the netns, and ensures
-/// bridge forward accepts for the engine table.
+/// Per port: DNAT in `prerouting` (traffic from outside) and `output`
+/// (traffic from the host itself), plus a hairpin SNAT to the gateway so a
+/// connection the host made to its own published port gets the reply back
+/// through the bridge. Every rule is tagged with [`rule_comment`] so it can
+/// be removed again.
 pub fn publish_ports(
     container_id: &str,
     container_ip: Ipv4Addr,
@@ -93,193 +57,102 @@ pub fn publish_ports(
     ports: &[PortPublish],
 ) -> Result<(), NetError> {
     ensure_forward_accept()?;
-    enable_route_localnet()?;
-    for (i, p) in ports.iter().enumerate() {
-        let comment = format!("rustrun-{container_id}-{i}");
-        let proto = p.protocol.as_str();
-        let dport = p.host_port.to_string();
-        let cport = p.container_port.to_string();
-        let to = format!("{container_ip}:{}", p.container_port);
+    // Lets host traffic to 127.0.0.1:<published port> be DNATed onto the
+    // bridge instead of being dropped as a martian.
+    enable_sysctl("/proc/sys/net/ipv4/conf/all/route_localnet")?;
+    enable_sysctl(&format!(
+        "/proc/sys/net/ipv4/conf/{BRIDGE_NAME}/route_localnet"
+    ))?;
 
-        add_dnat(
-            "prerouting",
-            proto,
-            &dport,
-            p.host_ip.map(|ip| ip.to_string()),
-            &to,
-            &comment,
-        )?;
-        add_dnat(
-            "output",
-            proto,
-            &dport,
-            p.host_ip.map(|ip| ip.to_string()),
-            &to,
-            &comment,
-        )?;
-        // Hairpin: rewrite source so the container can reply to host-originated
-        // connections that DNATed through 127.0.0.1 / localhost.
-        add_hairpin_snat(
-            proto,
-            &container_ip.to_string(),
-            &cport,
-            &gateway.to_string(),
-            &comment,
-        )?;
-    }
-    Ok(())
-}
-
-fn ensure_forward_accept() -> Result<(), NetError> {
-    ensure_chain(
-        "forward",
-        &[
-            "{", "type", "filter", "hook", "forward", "priority", "filter;", "}",
-        ],
-    )?;
-    let listed = run("nft", &["list", "chain", "inet", TABLE, "forward"]).unwrap_or_default();
-    if !listed.contains(BRIDGE_NAME) {
-        run_ok(
-            "nft",
-            &[
-                "add",
-                "rule",
-                "inet",
-                TABLE,
-                "forward",
-                "ct",
-                "state",
-                "related,established",
-                "accept",
-            ],
-        )?;
-        run_ok(
-            "nft",
-            &[
-                "add",
-                "rule",
-                "inet",
-                TABLE,
-                "forward",
-                "iifname",
-                BRIDGE_NAME,
-                "accept",
-            ],
-        )?;
-        run_ok(
-            "nft",
-            &[
-                "add",
-                "rule",
-                "inet",
-                TABLE,
-                "forward",
-                "oifname",
-                BRIDGE_NAME,
-                "accept",
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-fn enable_route_localnet() -> Result<(), NetError> {
-    for path in [
-        "/proc/sys/net/ipv4/conf/all/route_localnet",
-        &format!("/proc/sys/net/ipv4/conf/{BRIDGE_NAME}/route_localnet"),
-    ] {
-        let p = std::path::Path::new(path);
-        if p.exists() {
-            let _ = std::fs::write(p, b"1");
+    for (index, port) in ports.iter().enumerate() {
+        let comment = rule_comment(container_id, index);
+        let proto = port.protocol.as_str();
+        let host_port = port.host_port;
+        let container_port = port.container_port;
+        let only_to = port
+            .host_ip
+            .map(|ip| format!("ip daddr {ip} "))
+            .unwrap_or_default();
+        for chain in ["prerouting", "output"] {
+            nft(&format!(
+                "add rule inet {TABLE} {chain} {only_to}{proto} dport {host_port} \
+                 dnat ip to {container_ip}:{container_port} comment {comment}"
+            ))?;
         }
+        nft(&format!(
+            "add rule inet {TABLE} postrouting ip daddr {container_ip} {proto} dport {container_port} \
+             snat ip to {gateway} comment {comment}"
+        ))?;
     }
     Ok(())
 }
 
-fn add_hairpin_snat(
-    proto: &str,
-    container_ip: &str,
-    cport: &str,
-    gateway: &str,
-    comment: &str,
-) -> Result<(), NetError> {
-    run_ok(
-        "nft",
-        &[
-            "add",
-            "rule",
-            "inet",
-            TABLE,
-            "postrouting",
-            "ip",
-            "daddr",
-            container_ip,
-            proto,
-            "dport",
-            cport,
-            "snat",
-            "ip",
-            "to",
-            gateway,
-            "comment",
-            comment,
-        ],
-    )
-}
-
-fn add_dnat(
-    chain: &str,
-    proto: &str,
-    dport: &str,
-    host_ip: Option<String>,
-    to: &str,
-    comment: &str,
-) -> Result<(), NetError> {
-    let mut args = vec![
-        "add".into(),
-        "rule".into(),
-        "inet".into(),
-        TABLE.into(),
-        chain.into(),
-    ];
-    if let Some(ip) = &host_ip {
-        args.extend(["ip".into(), "daddr".into(), ip.clone()]);
+/// Let established traffic and anything to or from the bridge through the
+/// forward hook (added once, with the first published port).
+fn ensure_forward_accept() -> Result<(), NetError> {
+    ensure_chain("forward", "{ type filter hook forward priority filter; }")?;
+    let rules = nft(&format!("list chain inet {TABLE} forward")).unwrap_or_default();
+    if !rules.contains(BRIDGE_NAME) {
+        nft(&format!(
+            "add rule inet {TABLE} forward ct state related,established accept"
+        ))?;
+        nft(&format!(
+            "add rule inet {TABLE} forward iifname {BRIDGE_NAME} accept"
+        ))?;
+        nft(&format!(
+            "add rule inet {TABLE} forward oifname {BRIDGE_NAME} accept"
+        ))?;
     }
-    args.extend([
-        proto.into(),
-        "dport".into(),
-        dport.into(),
-        "dnat".into(),
-        "ip".into(),
-        "to".into(),
-        to.into(),
-        "comment".into(),
-        comment.into(),
-    ]);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_ok("nft", &arg_refs)
+    Ok(())
 }
 
-/// Remove DNAT rules tagged with this container id.
+/// The comment tagging the rules for port `index` of `container_id`.
+fn rule_comment(container_id: &str, index: usize) -> String {
+    format!("rustrun-{container_id}-{index}")
+}
+
+/// Remove every rule [`publish_ports`] added for `container_id`. Rules that
+/// are already gone are not an error.
 pub fn unpublish_ports(container_id: &str) {
-    let needle = format!("rustrun-{container_id}-");
     for chain in ["prerouting", "output", "postrouting"] {
-        let Ok(listed) = run("nft", &["-a", "list", "chain", "inet", TABLE, chain]) else {
+        let Ok(rules) = nft(&format!("-a list chain inet {TABLE} {chain}")) else {
             continue;
         };
-        for line in listed.lines() {
-            if !line.contains(&needle) || !line.contains("handle") {
-                continue;
-            }
-            if let Some(rest) = line.split("handle").nth(1) {
-                let h = rest.split_whitespace().next().unwrap_or("");
-                if !h.is_empty() {
-                    run_ignore(
-                        "nft",
-                        &["delete", "rule", "inet", TABLE, chain, "handle", h],
-                    );
-                }
-            }
+        for handle in rules
+            .lines()
+            .filter(|line| is_rule_of(line, container_id))
+            .filter_map(rule_handle)
+        {
+            let _ = nft(&format!("delete rule inet {TABLE} {chain} handle {handle}"));
         }
+    }
+}
+
+/// Whether a `nft -a list` line is one of `container_id`'s rules.
+fn is_rule_of(line: &str, container_id: &str) -> bool {
+    line.contains(&format!("rustrun-{container_id}-"))
+}
+
+/// The handle `nft -a` prints at the end of a rule line (`… # handle 12`).
+fn rule_handle(line: &str) -> Option<&str> {
+    line.split("handle").nth(1)?.split_whitespace().next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LISTING: &str = r#"
+        tcp dport 8080 dnat ip to 10.89.0.2:80 comment "rustrun-web-0" # handle 7
+        tcp dport 8081 dnat ip to 10.89.0.3:80 comment "rustrun-db-0" # handle 9"#;
+
+    #[test]
+    fn rules_are_found_by_comment_and_handle() {
+        let handles: Vec<_> = LISTING
+            .lines()
+            .filter(|line| is_rule_of(line, "web"))
+            .filter_map(rule_handle)
+            .collect();
+        assert_eq!(handles, ["7"]);
     }
 }

@@ -1,7 +1,8 @@
-//! Engine networking for rustrun (bridge / host / none, publish, DNS files).
+//! Engine networking for rustrun (bridge / host / none / pasta, published
+//! ports, DNS files).
 //!
-//! First cut uses host `ip` and `nft` CLIs (same practical surface as many
-//! CNI plugins). Netlink-native replacements can land behind the same API.
+//! Drives the host `ip` and `nft` tools, as many CNI plugins do; a netlink
+//! implementation could replace them behind the same API.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -16,6 +17,7 @@ mod portalloc;
 mod publish;
 mod setup;
 
+pub use bridge::delete_bridge;
 pub use error::NetError;
 pub use ipam::{default_subnet, state_dir};
 pub use portalloc::{allocate_host_port, parse_expose_key};

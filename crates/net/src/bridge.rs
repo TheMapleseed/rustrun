@@ -1,55 +1,51 @@
 //! Engine bridge (`rustrun0`) lifecycle.
 
+use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
 use ipnet::Ipv4Net;
 
 use crate::error::NetError;
-use crate::exec::{run, run_ignore, run_ok};
+use crate::exec::{ip, ip_ignore_failure};
 
 pub const BRIDGE_NAME: &str = "rustrun0";
 
-/// Ensure the bridge exists, is up, and has the gateway address.
+/// Make sure the bridge exists, is up and carries the gateway address, and
+/// that the host forwards IPv4. Safe to call repeatedly.
 pub fn ensure_bridge(subnet: Ipv4Net, gateway: Ipv4Addr) -> Result<(), NetError> {
-    if !link_exists(BRIDGE_NAME)? {
-        run_ok(
-            "ip",
-            &["link", "add", "name", BRIDGE_NAME, "type", "bridge"],
-        )?;
+    if !link_exists(BRIDGE_NAME) {
+        ip(&format!("link add name {BRIDGE_NAME} type bridge"))?;
     }
-    let cidr = format!("{gateway}/{}", subnet.prefix_len());
-    // Add address if missing (ignore "File exists").
-    match run("ip", &["addr", "add", &cidr, "dev", BRIDGE_NAME]) {
+    match ip(&format!(
+        "addr add {gateway}/{} dev {BRIDGE_NAME}",
+        subnet.prefix_len()
+    )) {
         Ok(_) => {}
         Err(NetError::Command { detail, .. })
-            if detail.contains("File exists")
-                || detail.contains("exists")
-                || detail.contains("Address already assigned") => {}
+            if detail.contains("exists") || detail.contains("Address already assigned") => {}
         Err(e) => return Err(e),
     }
-    run_ok("ip", &["link", "set", BRIDGE_NAME, "up"])?;
-    enable_ip_forward()?;
-    Ok(())
+    ip(&format!("link set {BRIDGE_NAME} up"))?;
+    enable_sysctl("/proc/sys/net/ipv4/ip_forward")
 }
 
-pub fn link_exists(name: &str) -> Result<bool, NetError> {
-    match run("ip", &["link", "show", "dev", name]) {
-        Ok(_) => Ok(true),
-        Err(_) => Ok(false),
-    }
+pub fn link_exists(name: &str) -> bool {
+    ip(&format!("link show dev {name}")).is_ok()
 }
 
-fn enable_ip_forward() -> Result<(), NetError> {
-    let path = Path::new("/proc/sys/net/ipv4/ip_forward");
+/// Set a boolean sysctl to 1 when the kernel has it. Best effort: a host
+/// that does not allow the write keeps its current setting.
+pub(crate) fn enable_sysctl(path: &str) -> Result<(), NetError> {
+    let path = Path::new(path);
     if path.exists() {
-        let _ = std::fs::write(path, b"1");
+        let _ = fs::write(path, b"1");
     }
     Ok(())
 }
 
-/// Best-effort bridge delete (unused in normal path).
-#[allow(dead_code)]
+/// Remove the engine bridge, for cleaning up a host; containers create it
+/// again on demand.
 pub fn delete_bridge() {
-    run_ignore("ip", &["link", "delete", BRIDGE_NAME]);
+    ip_ignore_failure(&format!("link delete {BRIDGE_NAME}"));
 }

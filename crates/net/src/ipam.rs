@@ -1,6 +1,6 @@
-//! Simple file-backed IPAM for the engine bridge subnet.
+//! File-backed address allocation for the engine bridge subnet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -14,10 +14,11 @@ const LEASES_FILE: &str = "ipam-leases.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct LeaseFile {
-    /// container id → ipv4 string
+    /// Container id → IPv4 address.
     leases: BTreeMap<String, String>,
 }
 
+/// Leases in `<dir>/ipam-leases.json`: one address per container id.
 #[derive(Debug, Clone)]
 pub struct Ipam {
     path: PathBuf,
@@ -40,16 +41,8 @@ impl Ipam {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn gateway(&self) -> Ipv4Addr {
-        self.gateway
-    }
-
-    #[allow(dead_code)]
-    pub fn subnet(&self) -> Ipv4Net {
-        self.subnet
-    }
-
+    /// The address leased to `container_id`, leasing the lowest free one in
+    /// the subnet (never the gateway) if it has none yet.
     pub fn allocate(&self, container_id: &str) -> Result<Ipv4Addr, NetError> {
         let mut file = self.load()?;
         if let Some(existing) = file.leases.get(container_id) {
@@ -57,22 +50,19 @@ impl Ipam {
                 .parse()
                 .map_err(|e| NetError::Msg(format!("corrupt lease for {container_id}: {e}")));
         }
-        let used: std::collections::BTreeSet<Ipv4Addr> = file
+        let used: BTreeSet<Ipv4Addr> = file
             .leases
             .values()
             .filter_map(|s| s.parse().ok())
             .collect();
-        for ip in self.subnet.hosts() {
-            if ip == self.gateway {
-                continue;
-            }
-            if !used.contains(&ip) {
-                file.leases.insert(container_id.to_string(), ip.to_string());
-                self.save(&file)?;
-                return Ok(ip);
-            }
-        }
-        Err(NetError::IpamExhausted(self.subnet.to_string()))
+        let ip = self
+            .subnet
+            .hosts()
+            .find(|ip| *ip != self.gateway && !used.contains(ip))
+            .ok_or_else(|| NetError::IpamExhausted(self.subnet.to_string()))?;
+        file.leases.insert(container_id.to_string(), ip.to_string());
+        self.save(&file)?;
+        Ok(ip)
     }
 
     pub fn release(&self, container_id: &str) -> Result<(), NetError> {
@@ -106,6 +96,7 @@ pub fn default_subnet() -> (Ipv4Net, Ipv4Addr) {
     (net, gw)
 }
 
+/// Where network state (leases, published ports) lives under the store.
 pub fn state_dir(store_root: &Path) -> PathBuf {
     store_root.join("network")
 }

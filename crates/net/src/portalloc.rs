@@ -25,8 +25,8 @@ pub fn allocate_host_port(
     })
 }
 
+/// A port the kernel reports free right now (bind to port 0, read it back).
 fn find_free_port() -> Result<u16, NetError> {
-    // Bind to port 0 to ask the kernel for a free ephemeral port.
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| NetError::Msg(format!("allocate host port: {e}")))?;
     let port = listener
