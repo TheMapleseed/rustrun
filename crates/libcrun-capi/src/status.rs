@@ -231,7 +231,10 @@ pub unsafe extern "C" fn libcrun_get_state_dir(
     let root = unsafe { cstr_opt(state_root) };
     let run = resolve_run_directory(root);
     let path = match unsafe { cstr_opt(id) } {
-        Some(id) => container_state_directory(&run, id),
+        Some(id) => match container_state_directory(&run, id) {
+            Ok(p) => p,
+            Err(e) => return unsafe { set_error_from_display(err, &e) },
+        },
         None => run,
     };
     match malloc_cstring(&path.to_string_lossy()) {

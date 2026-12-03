@@ -555,12 +555,7 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
 
             // C `write_pid_file`: `"%d"` only, after ready (no trailing `\n`).
             if let Some(ref path) = pid_file {
-                std::fs::write(path, format!("{gpid_i32}")).map_err(|e| {
-                    Error::Message(format!(
-                        "write pid-file `{path}`: {}",
-                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                    ))
-                })?;
+                crate::create::write_pid_file_at(path, i64::from(gpid_i32))?;
             }
 
             // C: after ready, receive NEW_LISTENER over the plugin socketpair

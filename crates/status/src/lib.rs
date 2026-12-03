@@ -169,12 +169,14 @@ pub fn default_run_directory(xdg_runtime_dir: Option<&str>) -> String {
     }
 }
 
-pub fn container_state_directory(run_dir: &Path, id: &str) -> PathBuf {
-    run_dir.join(id)
+/// C `libcrun_get_state_directory`: `<run_dir>/<id>` for a validated id.
+pub fn container_state_directory(run_dir: &Path, id: &str) -> Result<PathBuf, StatusError> {
+    validate_id(id)?;
+    Ok(run_dir.join(id))
 }
 
-pub fn container_status_path(run_dir: &Path, id: &str) -> PathBuf {
-    run_dir.join(id).join("status")
+pub fn container_status_path(run_dir: &Path, id: &str) -> Result<PathBuf, StatusError> {
+    Ok(container_state_directory(run_dir, id)?.join("status"))
 }
 
 /// C `get_shared_empty_directory_path` path component under the run dir.
@@ -227,13 +229,28 @@ impl StatusStore {
     }
 
     pub fn state_dir(&self, id: &str) -> Result<PathBuf, StatusError> {
-        validate_id(id)?;
-        Ok(container_state_directory(&self.run_dir, id))
+        container_state_directory(&self.run_dir, id)
     }
 
     pub fn status_path(&self, id: &str) -> Result<PathBuf, StatusError> {
-        validate_id(id)?;
-        Ok(container_status_path(&self.run_dir, id))
+        container_status_path(&self.run_dir, id)
+    }
+
+    /// C `libcrun_status_check_directories`: atomically reserve the id by
+    /// creating its state directory with mode `0700`.
+    pub fn create_state_dir(&self, id: &str) -> Result<PathBuf, StatusError> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = self.state_dir(id)?;
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(StatusError::Message(
+                format!("container `{id}` already exists"),
+            )),
+            Err(e) => Err(StatusError::Message(format!(
+                "cannot create state directory for `{id}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))),
+        }
     }
 
     pub fn read_status(&self, id: &str) -> Result<StatusFile, StatusError> {
@@ -249,13 +266,20 @@ impl StatusStore {
 
     /// Atomic write via `status.tmp` then rename (matches C).
     pub fn write_status(&self, id: &str, status: &StatusFile) -> Result<(), StatusError> {
+        use std::os::unix::fs::OpenOptionsExt;
         let dir = self.state_dir(id)?;
-        fs::create_dir_all(&dir)?;
         let path = dir.join("status");
         let tmp = dir.join("status.tmp");
         let body = status.to_json_pretty()?;
         {
-            let mut f = fs::File::create(&tmp)?;
+            // C: `open (file_tmp, O_CREAT | O_WRONLY | O_CLOEXEC, 0700)`.
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o700)
+                .custom_flags(libcrun_sys::rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&tmp)?;
             f.write_all(body.as_bytes())?;
             f.write_all(b"\n")?;
             f.sync_all()?;
@@ -792,6 +816,13 @@ mod tests {
         assert!(validate_id("").is_err());
         assert!(validate_id(".hidden").is_err());
         assert!(validate_id("bad/id").is_err());
+        let run = Path::new("/run/crun");
+        assert!(container_state_directory(run, "../etc").is_err());
+        assert!(container_status_path(run, "a/b").is_err());
+        assert_eq!(
+            container_state_directory(run, "ok").unwrap(),
+            run.join("ok")
+        );
     }
 
     #[test]
@@ -815,7 +846,18 @@ mod tests {
             created: "t".into(),
             ..StatusFile::default()
         };
+        let state_dir = store.create_state_dir("demo").expect("reserve");
+        assert!(matches!(
+            store.create_state_dir("demo"),
+            Err(StatusError::Message(m)) if m == "container `demo` already exists"
+        ));
         store.write_status("demo", &status).expect("write");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&state_dir), 0o700);
+            assert_eq!(mode(&state_dir.join("status")), 0o700);
+        }
         let loaded = store.read_status("demo").expect("read");
         assert_eq!(loaded.bundle, "/b");
         let ids = store.list_ids().expect("list");

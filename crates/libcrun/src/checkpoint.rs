@@ -124,9 +124,11 @@ impl RuntimeContext {
         // C `libcrun_container_restore` calls `check_config_file` before CRIU.
         crate::create::check_config_file(self, &container, &bundle)?;
 
-        let state_dir = store.state_dir(id)?;
-        fs::create_dir_all(&state_dir)?;
-        fs::write(state_dir.join("config.json"), container.config_json())?;
+        let (reservation, state_dir) = crate::create::StateDirReservation::reserve(&store, id)?;
+        crate::create::write_state_file(
+            &state_dir.join("config.json"),
+            container.config_json().as_bytes(),
+        )?;
 
         // C regenerates seccomp.bpf so later `exec` can reload the filter.
         write_restore_seccomp_bpf(&container, &state_dir)?;
@@ -292,6 +294,7 @@ impl RuntimeContext {
             let _ = store.delete_status(id);
             return Err(e.into());
         }
+        reservation.keep();
         self.write_pid_file(i64::from(pid))?;
 
         if detach {
@@ -475,7 +478,7 @@ fn write_restore_seccomp_bpf(container: &Container, state_dir: &Path) -> Result<
     let bpf = crun_seccomp::export_seccomp_bpf(seccomp, fail_unknown)
         .map_err(|e| Error::Message(e.to_string()))?;
     let bpf_path = state_dir.join("seccomp.bpf");
-    fs::write(&bpf_path, bpf).map_err(|e| {
+    crun_utils::write_file(&bpf_path, &bpf).map_err(|e| {
         Error::Message(format!(
             "open `{}` for writing: {}",
             bpf_path.display(),

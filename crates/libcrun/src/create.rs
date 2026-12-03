@@ -81,15 +81,17 @@ impl RuntimeContext {
         check_config_file(self, &container, &bundle_abs)?;
 
         store.ensure_run_dir()?;
-        let state_dir = store.state_dir(id)?;
-        fs::create_dir_all(&state_dir)?;
+        let (reservation, state_dir) = StateDirReservation::reserve(&store, id)?;
         create_exec_fifo(&state_dir)?;
-        fs::write(state_dir.join("config.json"), container.config_json())?;
-
-        fs::write(
-            state_dir.join("bundle"),
+        write_state_file(
+            &state_dir.join("config.json"),
+            container.config_json().as_bytes(),
+        )?;
+        write_state_file(
+            &state_dir.join("bundle"),
             bundle_abs.to_string_lossy().as_bytes(),
         )?;
+        reservation.keep();
 
         Ok(PreparedCreate {
             id: id.to_string(),
@@ -132,14 +134,24 @@ impl RuntimeContext {
         mut prepared: PreparedCreate,
         oci_create: bool,
     ) -> Result<CreateResult> {
-        validate_terminal_options(self, &prepared, oci_create)?;
-        let no_open_tree = self.apply_handler_before_create(&mut prepared.container)?;
+        // C validates these before reserving the state directory; release the
+        // reservation so the id stays free.
+        let no_open_tree = match validate_terminal_options(self, &prepared, oci_create)
+            .and_then(|()| self.apply_handler_before_create(&mut prepared.container))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.store().delete_status(&prepared.id);
+                return Err(e);
+            }
+        };
         // Persist config.json if a handler rewrote the OCI spec.
-        let _ = fs::write(
-            prepared.state_dir.join("config.json"),
-            prepared.container.config_json(),
-        );
-        match create_linux(self, &prepared, no_open_tree) {
+        let created = write_state_file(
+            &prepared.state_dir.join("config.json"),
+            prepared.container.config_json().as_bytes(),
+        )
+        .and_then(|()| create_linux(self, &prepared, no_open_tree));
+        match created {
             Ok(result) => Ok(result),
             Err(e) => {
                 // C `container_delete_internal` with a live container pointer
@@ -299,13 +311,7 @@ impl RuntimeContext {
         let Some(ref path) = self.pid_file else {
             return Ok(());
         };
-        fs::write(path, format!("{pid}")).map_err(|e| {
-            Error::Message(format!(
-                "write pid-file `{path}`: {}",
-                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-            ))
-        })?;
-        Ok(())
+        write_pid_file_at(path, pid)
     }
 
     /// Resolve bundle path for create (`.` if empty).
@@ -315,6 +321,63 @@ impl RuntimeContext {
             _ => PathBuf::from("."),
         }
     }
+}
+
+/// Removes a freshly reserved state directory unless [`Self::keep`] is called.
+pub(crate) struct StateDirReservation<'a> {
+    store: &'a crate::status::StatusStore,
+    id: &'a str,
+    armed: bool,
+}
+
+impl<'a> StateDirReservation<'a> {
+    /// C `libcrun_status_check_directories`.
+    pub(crate) fn reserve(
+        store: &'a crate::status::StatusStore,
+        id: &'a str,
+    ) -> Result<(Self, PathBuf)> {
+        let dir = store.create_state_dir(id)?;
+        Ok((
+            Self {
+                store,
+                id,
+                armed: true,
+            },
+            dir,
+        ))
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StateDirReservation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.store.delete_status(self.id);
+        }
+    }
+}
+
+/// C `write_file`: `O_CREAT|O_TRUNC`, mode `0700`. The runtime runs with
+/// `umask(0)` after create starts, so every file needs an explicit mode.
+pub(crate) fn write_state_file(path: &Path, data: &[u8]) -> Result<()> {
+    crun_utils::write_file(path, data)
+        .map(|_| ())
+        .map_err(|e| Error::Message(e.to_string()))
+}
+
+/// C `write_pid_file`: `"%d"` with no trailing newline, mode `0700`.
+pub(crate) fn write_pid_file_at(path: &str, pid: i64) -> Result<()> {
+    crun_utils::write_file(path, pid.to_string().as_bytes())
+        .map(|_| ())
+        .map_err(|e| {
+            Error::Message(format!(
+                "write pid-file `{path}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })
 }
 
 /// Make `bundle` absolute without resolving a final symlink component.
@@ -1016,7 +1079,7 @@ fn create_linux(
         let bpf = crun_seccomp::export_seccomp_bpf(seccomp, fail_unknown)
             .map_err(|e| Error::Message(e.to_string()))?;
         // C `safe_write (…, "seccomp.bpf", …)` → `write to `seccomp.bpf``.
-        fs::write(state_dir_abs.join("seccomp.bpf"), bpf).map_err(|e| {
+        crun_utils::write_file(state_dir_abs.join("seccomp.bpf"), &bpf).map_err(|e| {
             Error::Message(format!(
                 "write to `seccomp.bpf`: {}",
                 crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
