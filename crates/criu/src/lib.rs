@@ -698,12 +698,22 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
 /// `prepare_restore_mounts`). Temporary bind mounts are undone before return.
 #[cfg(all(feature = "native", target_os = "linux"))]
 fn prepare_restore_mounts(root: &Path, mounts: &[RestoreMount]) -> Result<()> {
-    use std::fs;
+    use std::os::fd::AsRawFd;
 
+    use libcrun_sys::rustix::fs::{Mode, OFlags, open};
     use libcrun_sys::rustix::mount::{UnmountFlags, mount_bind, unmount};
 
-    let mut mounted: Vec<PathBuf> = Vec::new();
-    let result = (|| {
+    let root_s = root.to_string_lossy().into_owned();
+    let root_fd = open(root, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|e| {
+        CriuError::Message(format!(
+            "error opening container root directory `{root_s}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let path_error = |e: crun_utils::PathError| CriuError::Message(e.to_string());
+
+    let mut mounted: Vec<&str> = Vec::new();
+    let mut result = (|| {
         for m in mounts {
             if matches!(m.mount_type.as_deref(), Some("cgroup") | Some("cgroup2")) {
                 continue;
@@ -711,69 +721,75 @@ fn prepare_restore_mounts(root: &Path, mounts: &[RestoreMount]) -> Result<()> {
             if destination_on_tmpfs(&m.destination, mounts) {
                 continue;
             }
-            if m.nofollow {
-                return Err(CriuError::Message(
-                    "CRIU does not support `src-nofollow` for bind mounts".into(),
-                ));
-            }
-            let is_dir = if m.is_bind {
-                match m.source.as_deref() {
-                    Some(src) => Path::new(src).is_dir(),
-                    None => true,
-                }
-            } else {
-                true
-            };
-            let target = join_under_root(root, &m.destination)?;
-            if is_dir {
-                fs::create_dir_all(&target).map_err(|e| {
-                    CriuError::Message(format!(
-                        "create directory `{}`: {}",
-                        target.display(),
-                        crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                    ))
-                })?;
-            } else {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        CriuError::Message(format!(
-                            "create directory `{}`: {}",
-                            parent.display(),
-                            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                        ))
-                    })?;
-                }
-                if !target.exists() {
-                    fs::File::create(&target).map_err(|e| {
-                        CriuError::Message(format!(
-                            "create file `{}`: {}",
-                            target.display(),
-                            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                        ))
-                    })?;
-                }
-            }
+            validate_destination(&m.destination)?;
+            let mut is_dir = true;
             if m.is_bind {
-                let Some(source) = m.source.as_deref() else {
-                    continue;
-                };
-                // Non-recursive: matches C (nested points created into the source).
-                // C `bind mount `%s` to `%s``.
-                mount_bind(source, &target).map_err(|e| {
+                if m.nofollow {
+                    return Err(CriuError::Message(
+                        "CRIU does not support `src-nofollow` for bind mounts".into(),
+                    ));
+                }
+                if let Some(src) = m.source.as_deref() {
+                    is_dir = crun_utils::dir_p(src, false).map_err(path_error)?;
+                }
+            }
+            let mode = Mode::from_bits_truncate(0o755);
+            if is_dir {
+                crun_utils::safe_ensure_directory_at(&root_fd, &root_s, &m.destination, mode)
+            } else {
+                crun_utils::safe_ensure_file_at(&root_fd, &root_s, &m.destination, mode)
+            }
+            .map_err(path_error)?;
+
+            // Mount a bind source now so the mountpoints of nested mounts are
+            // created in the source, where CRIU expects them. Not recursive:
+            // the source might contain the root itself.
+            if m.is_bind
+                && let Some(source) = m.source.as_deref()
+            {
+                let dst_fd = crun_utils::safe_openat(
+                    &root_fd,
+                    Some(&root_s),
+                    &m.destination,
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(path_error)?;
+                let fd_path = format!("/proc/self/fd/{}", dst_fd.as_raw_fd());
+                mount_bind(source, fd_path.as_str()).map_err(|e| {
                     CriuError::Message(format!(
                         "bind mount `{source}` to `{}`: {}",
                         m.destination,
                         crun_utils::errno_message(e.raw_os_error())
                     ))
                 })?;
-                mounted.push(target);
+                mounted.push(&m.destination);
             }
         }
         Ok(())
     })();
 
-    for target in mounted.iter().rev() {
-        let _ = unmount(target.as_path(), UnmountFlags::DETACH);
+    // The bind mounts are only needed to create the mountpoints; CRIU restores
+    // the mounts itself, so undo them in reverse order.
+    for dest in mounted.iter().rev() {
+        let Ok(dst_fd) = crun_utils::safe_openat(
+            &root_fd,
+            Some(&root_s),
+            dest,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let fd_path = format!("/proc/self/fd/{}", dst_fd.as_raw_fd());
+        if let Err(e) = unmount(fd_path.as_str(), UnmountFlags::DETACH)
+            && result.is_ok()
+        {
+            result = Err(CriuError::Message(format!(
+                "unmount `{dest}`: {}",
+                crun_utils::errno_message(e.raw_os_error())
+            )));
+        }
     }
     result
 }
@@ -796,17 +812,12 @@ fn destination_on_tmpfs(dest: &str, mounts: &[RestoreMount]) -> bool {
     false
 }
 
+/// Reject destinations that climb above the root lexically; symlinks are
+/// confined by the in-root `safe_*` resolution.
 #[cfg(all(feature = "native", target_os = "linux"))]
-fn join_under_root(root: &Path, dest: &str) -> Result<PathBuf> {
-    let trimmed = dest.trim_start_matches('/');
-    let joined = if trimmed.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(trimmed)
-    };
-    // Reject `..` escapes without requiring the path to exist yet.
+fn validate_destination(dest: &str) -> Result<()> {
     let mut depth = 0_i32;
-    for comp in Path::new(trimmed).components() {
+    for comp in Path::new(dest.trim_start_matches('/')).components() {
         match comp {
             std::path::Component::Normal(_) => depth += 1,
             std::path::Component::ParentDir => {
@@ -820,7 +831,7 @@ fn join_under_root(root: &Path, dest: &str) -> Result<PathBuf> {
             _ => {}
         }
     }
-    Ok(joined)
+    Ok(())
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
