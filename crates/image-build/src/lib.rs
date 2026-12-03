@@ -393,6 +393,8 @@ fn save_layer_cache(store: &ImageStore, key: &str, rootfs: &Path) -> Result<(), 
     let path = cache_blob_path(store, key);
     let tmp = path.with_extension("tmp");
     let mut builder = Builder::new(GzEncoder::new(fs::File::create(&tmp)?, Compression::fast()));
+    // Absolute links in the rootfs point into the image, not at the host.
+    builder.follow_symlinks(false);
     builder.append_dir_all(".", rootfs)?;
     builder.into_inner()?.finish()?;
     fs::rename(tmp, path)?;
@@ -815,4 +817,33 @@ fn short_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{nanos:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_cache_keeps_symlinks_as_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path().join("store")).unwrap();
+        let host_file = dir.path().join("host-secret");
+        fs::write(&host_file, "secret").unwrap();
+        let rootfs = dir.path().join("rootfs");
+        fs::create_dir(&rootfs).unwrap();
+        std::os::unix::fs::symlink(&host_file, rootfs.join("leak")).unwrap();
+
+        save_layer_cache(&store, "key", &rootfs).unwrap();
+        let restored = dir.path().join("restored");
+        assert!(try_restore_layer_cache(&store, "key", &restored, &mut |_| {}).unwrap());
+
+        let leak = restored.join("leak");
+        assert!(
+            fs::symlink_metadata(&leak)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&leak).unwrap(), host_file);
+    }
 }
