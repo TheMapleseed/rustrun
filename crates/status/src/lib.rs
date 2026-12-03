@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// On-disk `status` file contents (`libcrun_write_container_status`).
+/// Contents of `<state_dir>/status`, written once the container exists.
+///
+/// The key names are the on-disk format shared with crun.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusFile {
     pub pid: i64,
@@ -57,7 +59,7 @@ impl StatusFile {
     }
 }
 
-/// OCI / crun container lifecycle string.
+/// Container lifecycle state as reported by `state` and `list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerState {
     Creating,
@@ -130,7 +132,10 @@ fn is_valid_id_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')
 }
 
-/// Match C `validate_id`.
+/// A container id must be non-empty, must not start with `.` (it names a
+/// directory under the state root) and may only use `[A-Za-z0-9_.+-]`.
+///
+/// C counterpart: `validate_id` (`tests/libcrun/status.c`).
 pub fn validate_id(id: &str) -> Result<(), StatusError> {
     if id.is_empty() {
         return Err(StatusError::Message("empty container ID".into()));
@@ -146,7 +151,7 @@ pub fn validate_id(id: &str) -> Result<(), StatusError> {
     Ok(())
 }
 
-/// Resolve the run directory the same way as C `get_run_directory`.
+/// The state root: `--root` when given, otherwise [`default_run_directory`].
 pub fn resolve_run_directory(state_root: Option<&str>) -> PathBuf {
     if let Some(root) = state_root
         && !root.is_empty()
@@ -169,7 +174,7 @@ pub fn default_run_directory(xdg_runtime_dir: Option<&str>) -> String {
     }
 }
 
-/// C `libcrun_get_state_directory`: `<run_dir>/<id>` for a validated id.
+/// `<run_dir>/<id>`, after checking that `id` cannot escape `run_dir`.
 pub fn container_state_directory(run_dir: &Path, id: &str) -> Result<PathBuf, StatusError> {
     validate_id(id)?;
     Ok(run_dir.join(id))
@@ -179,18 +184,17 @@ pub fn container_status_path(run_dir: &Path, id: &str) -> Result<PathBuf, Status
     Ok(container_state_directory(run_dir, id)?.join("status"))
 }
 
-/// C `get_shared_empty_directory_path` path component under the run dir.
+/// An always-empty directory shared by all containers under `run_dir`, used
+/// as the bind source when a path has to be masked with a directory.
 pub fn shared_empty_directory_path(run_dir: &Path) -> PathBuf {
     run_dir.join(".empty-directory")
 }
 
-/// Ensure `<run_dir>/.empty-directory` exists at mode `0555` (C
-/// `get_shared_empty_directory_path`).
+/// Create [`shared_empty_directory_path`] (mode `0555`) if it is missing.
 pub fn ensure_shared_empty_directory(run_dir: &Path) -> Result<PathBuf, StatusError> {
     let path = shared_empty_directory_path(run_dir);
-    let s = path.to_string_lossy();
     crun_utils::ensure_directory(
-        s.as_ref(),
+        &path.to_string_lossy(),
         libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o555),
         false,
     )
@@ -211,19 +215,16 @@ impl StatusStore {
         }
     }
 
+    /// Create the state root (mode `0700`: it holds every container's state).
     pub fn ensure_run_dir(&self) -> Result<(), StatusError> {
-        // C `crun_ensure_directory(root, 0700, false)`.
-        let path = self.run_dir.to_string_lossy();
         crun_utils::ensure_directory(
-            path.as_ref(),
+            &self.run_dir.to_string_lossy(),
             libcrun_sys::rustix::fs::Mode::from_bits_truncate(0o700),
             false,
         )
-        .map_err(|e| StatusError::Message(e.to_string()))?;
-        Ok(())
+        .map_err(|e| StatusError::Message(e.to_string()))
     }
 
-    /// C `get_shared_empty_directory_path` using this store's run dir.
     pub fn ensure_shared_empty_directory(&self) -> Result<PathBuf, StatusError> {
         ensure_shared_empty_directory(&self.run_dir)
     }
@@ -236,8 +237,8 @@ impl StatusStore {
         container_status_path(&self.run_dir, id)
     }
 
-    /// C `libcrun_status_check_directories`: atomically reserve the id by
-    /// creating its state directory with mode `0700`.
+    /// Reserve `id` by creating its state directory (mode `0700`). `mkdir` is
+    /// atomic, so of two concurrent creates with the same id exactly one wins.
     pub fn create_state_dir(&self, id: &str) -> Result<PathBuf, StatusError> {
         use std::os::unix::fs::DirBuilderExt;
         let dir = self.state_dir(id)?;
@@ -264,7 +265,8 @@ impl StatusStore {
         }
     }
 
-    /// Atomic write via `status.tmp` then rename (matches C).
+    /// Write the status file through `status.tmp` and a rename, so readers
+    /// see either the old file or the complete new one.
     pub fn write_status(&self, id: &str, status: &StatusFile) -> Result<(), StatusError> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = self.state_dir(id)?;
@@ -272,7 +274,6 @@ impl StatusStore {
         let tmp = dir.join("status.tmp");
         let body = status.to_json_pretty()?;
         {
-            // C: `open (file_tmp, O_CREAT | O_WRONLY | O_CLOEXEC, 0700)`.
             let mut f = fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -288,11 +289,7 @@ impl StatusStore {
         Ok(())
     }
 
-    /// Remove `<run_dir>/<id>/` entirely (C `libcrun_container_delete_status`).
-    ///
-    /// Uses a path-stack walk that only keeps one `readdir` fd open at a time
-    /// so deeply nested state dirs still delete under a low `RLIMIT_NOFILE`
-    /// (C `rmdirfd`).
+    /// Remove the container's state directory and everything in it.
     pub fn delete_status(&self, id: &str) -> Result<(), StatusError> {
         let dir = self.state_dir(id)?;
         if !dir.exists() {
@@ -315,7 +312,6 @@ impl StatusStore {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ids),
             Err(e) => {
-                // C `libcrun_get_containers_list` → `cannot opendir `%s``.
                 return Err(StatusError::Message(format!(
                     "cannot opendir `{}`: {}",
                     self.run_dir.display(),
@@ -341,13 +337,17 @@ impl StatusStore {
     }
 }
 
-/// Remove a directory tree while holding at most one `readdir` fd (C `rmdirfd`).
+/// Remove a directory tree with at most one directory open at a time, so a
+/// deeply nested tree still goes away under a low `RLIMIT_NOFILE`.
+///
+/// Collects every path breadth-first, then removes the files and the
+/// directories deepest first. Entries that vanish meanwhile are not errors.
 fn remove_dir_tree_low_fd(root: &Path) -> io::Result<()> {
     let mut dirs = vec![root.to_path_buf()];
     let mut files = Vec::new();
-    let mut i = 0;
-    while i < dirs.len() {
-        let dir = dirs[i].clone();
+    let mut next = 0;
+    while let Some(dir) = dirs.get(next).cloned() {
+        next += 1;
         match fs::read_dir(&dir) {
             Ok(entries) => {
                 for entry in entries {
@@ -367,7 +367,6 @@ fn remove_dir_tree_low_fd(root: &Path) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        i += 1;
     }
     for path in files {
         match fs::remove_file(&path) {
@@ -386,29 +385,31 @@ fn remove_dir_tree_low_fd(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Parsed subset of `/proc/<pid>/stat` (C `struct pid_stat`).
+/// The fields of `/proc/<pid>/stat` the runtime needs.
 #[derive(Debug, Clone, Copy)]
 pub struct PidStat {
     pub state: char,
     pub num_threads: i64,
+    /// Clock ticks after boot; with the pid it identifies one process.
     pub starttime: u64,
 }
 
-/// Read state / num_threads / starttime from `/proc/<pid>/stat`.
+/// Read [`PidStat`] for `pid`.
 ///
-/// C `read_pid_stat`: `ENOENT`/`ESRCH` on open return a zeroed stat so callers
-/// treat the process as already exited (do not hard-error).
+/// A process that is already gone (`ENOENT`, `ESRCH`) gives a zeroed stat
+/// rather than an error, so callers see a start time that matches nothing.
 pub fn read_pid_stat(pid: i64) -> Result<PidStat, StatusError> {
     if pid <= 0 {
         return Err(StatusError::Message(format!("invalid pid `{pid}`")));
     }
     let path = Path::new("/proc").join(pid.to_string()).join("stat");
     let buffer = match fs::read_to_string(&path) {
-        Ok(b) => b,
+        Ok(buffer) => buffer,
         Err(e) => {
             let errno = e.raw_os_error().unwrap_or(0);
-            // C: ENOENT / ESRCH → memset(st,0); return 0.
-            if e.kind() == io::ErrorKind::NotFound || errno == libc_esrch() {
+            let gone = e.kind() == io::ErrorKind::NotFound
+                || errno == libcrun_sys::rustix::io::Errno::SRCH.raw_os_error();
+            if gone {
                 return Ok(PidStat {
                     state: '\0',
                     num_threads: 0,
@@ -425,49 +426,29 @@ pub fn read_pid_stat(pid: i64) -> Result<PidStat, StatusError> {
     parse_pid_stat(&buffer)
 }
 
-fn libc_esrch() -> i32 {
-    #[cfg(unix)]
-    {
-        libcrun_sys::rustix::io::Errno::SRCH.raw_os_error()
-    }
-    #[cfg(not(unix))]
-    {
-        3
-    }
-}
-
+/// Parse a `/proc/<pid>/stat` line.
+///
+/// Field 2 (the command name, in parentheses) may itself contain spaces and
+/// `)`, so the fields are counted from the last `)`: what follows is field 3
+/// (state) onwards, see `proc(5)`.
 fn parse_pid_stat(buffer: &str) -> Result<PidStat, StatusError> {
-    // Comm may contain spaces/`()`; take everything after the last ')'.
-    let Some(after_comm) = buffer.rsplit_once(')').map(|(_, rest)| rest) else {
+    const FIRST_FIELD: usize = 3;
+    const NUM_THREADS: usize = 20 - FIRST_FIELD;
+    const STARTTIME: usize = 22 - FIRST_FIELD;
+
+    let fields: Vec<&str> = buffer
+        .rsplit_once(')')
+        .map(|(_, after_comm)| after_comm.split_whitespace().collect())
+        .unwrap_or_default();
+    let Some(state) = fields.first().and_then(|field| field.chars().next()) else {
         return Err(StatusError::Message("could not read process state".into()));
     };
-    let s = after_comm.trim_start();
-    let mut chars = s.chars();
-    let Some(state) = chars.next() else {
-        return Err(StatusError::Message("could not read process state".into()));
-    };
-    let mut rest = chars.as_str();
-    let mut num_threads = 0_i64;
-    let mut starttime_str = None;
-    for i in 0..19 {
-        let Some(idx) = rest.find(' ') else {
-            return Err(StatusError::Message(
-                "could not read process start time".into(),
-            ));
-        };
-        rest = &rest[idx + 1..];
-        if i == 16 {
-            num_threads = rest
-                .split_whitespace()
-                .next()
-                .and_then(|t| t.parse().ok())
-                .unwrap_or(0);
-        }
-        if i == 18 {
-            starttime_str = rest.split_whitespace().next();
-        }
-    }
-    let starttime = starttime_str
+    let num_threads = fields
+        .get(NUM_THREADS)
+        .and_then(|field| field.parse().ok())
+        .unwrap_or(0);
+    let starttime = fields
+        .get(STARTTIME)
         .ok_or_else(|| StatusError::Message("could not read process start time".into()))?
         .parse::<u64>()
         .map_err(|_| StatusError::Message("parse process start time".into()))?;
@@ -478,15 +459,18 @@ fn parse_pid_stat(buffer: &str) -> Result<PidStat, StatusError> {
     })
 }
 
-/// True if the status pid still refers to the same process (C `libcrun_check_pid_valid`).
-///
-/// `process_start_time == 0` means legacy status without start time → accept if `/proc` exists.
-/// Stat read errors are treated as not valid (use [`check_pid_valid_result`] to propagate).
+/// Whether `status.pid` is still the process the status file was written for,
+/// rather than a later process that reused the pid. Errors count as "no"; see
+/// [`check_pid_valid_result`].
 pub fn check_pid_valid(status: &StatusFile) -> bool {
     check_pid_valid_result(status).unwrap_or(false)
 }
 
-/// Like [`check_pid_valid`], but `/proc` stat read failures propagate (C return -1).
+/// Like [`check_pid_valid`], but a failure to read `/proc` is an error.
+///
+/// A status file without a start time (written by an older version) only
+/// checks that the pid exists. A dead process (`X`) or a zombie leader with
+/// no threads left counts as gone.
 pub fn check_pid_valid_result(status: &StatusFile) -> Result<bool, StatusError> {
     if status.pid <= 0 {
         return Ok(false);
@@ -494,21 +478,19 @@ pub fn check_pid_valid_result(status: &StatusFile) -> Result<bool, StatusError> 
     if status.process_start_time == 0 {
         return Ok(Path::new("/proc").join(status.pid.to_string()).exists());
     }
-    let st = read_pid_stat(status.pid)?;
-    if status.process_start_time != st.starttime || st.state == 'X' {
+    let stat = read_pid_stat(status.pid)?;
+    if status.process_start_time != stat.starttime || stat.state == 'X' {
         return Ok(false);
     }
-    // Leader zombie with no other threads → stopped.
-    if st.state == 'Z' && st.num_threads <= 1 {
+    if stat.state == 'Z' && stat.num_threads <= 1 {
         return Ok(false);
     }
     Ok(true)
 }
 
-/// Whether the container init is still running (C `libcrun_is_container_running`).
-///
-/// `kill(pid, 0)` first: `ESRCH` → not running; other errors propagate; success
-/// then confirms starttime via [`check_pid_valid_result`].
+/// Whether the container init is still running: `kill(pid, 0)` succeeds and
+/// the pid is still the same process. `ESRCH` means stopped; any other
+/// failure is an error.
 pub fn is_container_running(status: &StatusFile) -> Result<bool, StatusError> {
     if status.pid <= 0 {
         return Ok(false);
@@ -527,10 +509,10 @@ pub fn is_container_running(status: &StatusFile) -> Result<bool, StatusError> {
     }
 }
 
-/// Whether the container cgroup is frozen (C `libcrun_cgroup_is_container_paused`).
+/// Whether the container's cgroup is frozen.
 ///
-/// Missing cgroup (ENOENT/ENODEV) propagates as an error — callers like `exec`
-/// must not treat a gone cgroup as “not paused”.
+/// A cgroup that no longer exists is an error, not "not paused": `exec`
+/// must not go ahead in a container whose cgroup is gone.
 pub fn is_container_paused(status: &StatusFile) -> Result<bool, StatusError> {
     match cgroup_pause_probe(status) {
         PauseProbe::Paused => Ok(true),
@@ -542,6 +524,7 @@ pub fn is_container_paused(status: &StatusFile) -> Result<bool, StatusError> {
     }
 }
 
+/// The fifo that holds a created container's init until `start` opens it.
 pub fn exec_fifo_path(state_dir: &Path) -> PathBuf {
     state_dir.join("exec.fifo")
 }
@@ -549,100 +532,95 @@ pub fn exec_fifo_path(state_dir: &Path) -> PathBuf {
 fn has_exec_fifo(store: &StatusStore, id: &str) -> bool {
     store
         .state_dir(id)
-        .map(|d| exec_fifo_path(&d).exists())
+        .map(|dir| exec_fifo_path(&dir).exists())
         .unwrap_or(false)
 }
 
-/// Create the OCI `exec.fifo` used to gate `start` (C `libcrun_container_create`).
+/// Create [`exec_fifo_path`] (mode `0600`) and check right away that it can
+/// be opened, so a broken fifo fails `create` rather than `start`.
 pub fn create_exec_fifo(state_dir: &Path) -> Result<(), StatusError> {
     let path = exec_fifo_path(state_dir);
     if path.exists() {
         return Ok(());
     }
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "tvos",
-            target_os = "watchos",
-            target_os = "visionos"
+    make_fifo(&path)?;
+    open_fifo_nonblocking(&path)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn make_fifo(path: &Path) -> Result<(), StatusError> {
+    use libcrun_sys::rustix::fs::{CWD, Mode, mkfifoat};
+    use libcrun_sys::rustix::io::Errno;
+
+    match mkfifoat(CWD, path, Mode::from_raw_mode(0o600)) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::EXIST => Ok(()),
+        Err(e) => Err(StatusError::Message(format!(
+            "mkfifo: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))),
+    }
+}
+
+/// rustix has no `mkfifoat` on Apple targets; this only lets the crate's
+/// tests run on a macOS development machine.
+#[cfg(target_vendor = "apple")]
+fn make_fifo(path: &Path) -> Result<(), StatusError> {
+    let status = std::process::Command::new("mkfifo")
+        .args(["-m", "0600"])
+        .arg(path)
+        .status()
+        .map_err(|e| {
+            StatusError::Message(format!(
+                "mkfifo: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(StatusError::Message("mkfifo".into()))
+    }
+}
+
+/// Open the fifo without a writer (`O_NONBLOCK`, so this does not wait) and
+/// close it again.
+fn open_fifo_nonblocking(path: &Path) -> Result<(), StatusError> {
+    use libcrun_sys::rustix::fs::{CWD, Mode, OFlags, openat};
+
+    openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(drop)
+    .map_err(|e| {
+        StatusError::Message(format!(
+            "cannot open pipe `{}`: {}",
+            path.display(),
+            crun_utils::errno_message(e.raw_os_error())
         ))
-    ))]
-    {
-        use libcrun_sys::rustix::fs::{self, CWD, Mode, OFlags};
-        // C `libcrun_status_create_exec_fifo`: mkfifo(..., 0600) then
-        // open(O_NONBLOCK|O_CLOEXEC) — validate the pipe early.
-        match fs::mkfifoat(CWD, &path, Mode::from_raw_mode(0o600)) {
-            Ok(()) => {}
-            Err(e) if e == libcrun_sys::rustix::io::Errno::EXIST => {}
-            Err(e) => {
-                return Err(StatusError::Message(format!(
-                    "mkfifo: {}",
-                    crun_utils::errno_message(e.raw_os_error())
-                )));
-            }
-        }
-        match fs::openat(
-            CWD,
-            &path,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => {
-                drop(fd);
-                Ok(())
-            }
-            Err(e) => Err(StatusError::Message(format!(
-                "cannot open pipe `{}`: {}",
-                path.display(),
-                crun_utils::errno_message(e.raw_os_error())
-            ))),
-        }
-    }
-    // Apple / other: rustix has no mkfifoat; shell out to `mkfifo`.
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        not(unix)
-    ))]
-    {
-        let status = std::process::Command::new("mkfifo")
-            .arg("-m")
-            .arg("0600")
-            .arg(&path)
-            .status()
-            .map_err(|e| {
-                StatusError::Message(format!(
-                    "mkfifo: {}",
-                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-                ))
-            })?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(StatusError::Message("mkfifo".into()))
-        }
-    }
+    })
 }
 
 /// Result of probing whether a container cgroup is frozen.
 enum PauseProbe {
     Paused,
     NotPaused,
-    /// Cgroup vanished (C `libcrun_cgroup_is_container_paused` ENOENT/ENODEV).
+    /// The cgroup directory no longer exists.
     Gone,
 }
 
-/// Best-effort pause probe: cgroup v2 `cgroup.freeze` or v1 `freezer.state`.
+/// Read the freezer state of the container's cgroup: `cgroup.freeze` on
+/// cgroup v2, `freezer.state` in the v1 freezer hierarchy.
 ///
-/// When every candidate path is missing with ENOENT/ENODEV (cgroup cleaned up
-/// while the pid still looks alive), returns [`PauseProbe::Gone`] so
-/// `resolve_state` can report `stopped` like C.
+/// A cgroup that exists but has no freezer file (the root cgroup, v1 without
+/// a freezer controller) is simply not paused; [`PauseProbe::Gone`] means no
+/// candidate cgroup directory exists at all.
 fn cgroup_pause_probe(status: &StatusFile) -> PauseProbe {
+    use libcrun_sys::rustix::io::Errno;
+
     if status.cgroup_path.is_empty() {
         return PauseProbe::NotPaused;
     }
@@ -650,53 +628,40 @@ fn cgroup_pause_probe(status: &StatusFile) -> PauseProbe {
     let candidates = [
         (format!("/sys/fs/cgroup/{path}/cgroup.freeze"), "1"),
         (
-            format!("/sys/fs/cgroup{}/cgroup.freeze", status.cgroup_path),
-            "1",
-        ),
-        (
             format!("/sys/fs/cgroup/freezer/{path}/freezer.state"),
             "FROZEN",
         ),
-        (
-            format!("/sys/fs/cgroup/freezer{}/freezer.state", status.cgroup_path),
-            "FROZEN",
-        ),
     ];
-    // `Gone` means the cgroup directory itself is missing. A cgroup that exists
-    // but has no freezer control file (root cgroup, v1 without a freezer
-    // controller) is simply not paused.
-    let mut saw_dir = false;
-    for (file, marker) in &candidates {
+    let mut cgroup_exists = false;
+    for (file, frozen_marker) in &candidates {
         match fs::read_to_string(file) {
-            Ok(data) => {
-                if data.contains(marker) {
-                    return PauseProbe::Paused;
-                }
-                saw_dir = true;
-            }
+            Ok(data) if data.contains(frozen_marker) => return PauseProbe::Paused,
+            Ok(_) => cgroup_exists = true,
             Err(e) => {
-                let errno = e.raw_os_error();
-                let missing = e.kind() == io::ErrorKind::NotFound
-                    || errno == Some(libcrun_sys::rustix::io::Errno::NOENT.raw_os_error())
-                    || errno == Some(libcrun_sys::rustix::io::Errno::NODEV.raw_os_error());
-                let cgroup_dir_exists = Path::new(file).parent().is_some_and(Path::is_dir);
-                if !missing || cgroup_dir_exists {
-                    saw_dir = true;
+                let missing = matches!(
+                    e.raw_os_error(),
+                    Some(errno) if errno == Errno::NOENT.raw_os_error()
+                        || errno == Errno::NODEV.raw_os_error()
+                );
+                if !missing || Path::new(file).parent().is_some_and(Path::is_dir) {
+                    cgroup_exists = true;
                 }
             }
         }
     }
-    if saw_dir {
+    if cgroup_exists {
         PauseProbe::NotPaused
     } else {
         PauseProbe::Gone
     }
 }
 
-/// Resolve lifecycle string (C `libcrun_get_container_state_string`).
+/// The container's lifecycle state.
 ///
-/// Propagates `is_container_running` failures (e.g. non-ESRCH `kill(2)` /
-/// `/proc` stat errors). Prefer this for `state` / delete gates.
+/// `stopped` once the init is gone (or its cgroup is), `created` while the
+/// exec fifo still exists, then `paused` or `running` from the freezer.
+/// Failing to tell whether the init runs is an error; see [`resolve_state`]
+/// for listings.
 pub fn resolve_state_result(
     store: &StatusStore,
     id: &str,
@@ -715,15 +680,16 @@ pub fn resolve_state_result(
     })
 }
 
-/// Best-effort state for listing: running-check errors map to `stopped`.
+/// [`resolve_state_result`] for listings, where a container whose state
+/// cannot be read is shown as `stopped` instead of failing the whole list.
 pub fn resolve_state(store: &StatusStore, id: &str, status: &StatusFile) -> ContainerState {
     resolve_state_result(store, id, status).unwrap_or(ContainerState::Stopped)
 }
 
-/// OCI `state` command JSON object.
+/// The JSON object printed by `state`.
 ///
-/// `annotations` come from the container `config.json` (C
-/// `read_container_config_from_state` + `gen_annotations`), not the status file.
+/// `annotations` come from the container's saved `config.json`; the status
+/// file does not carry them.
 pub fn state_json(
     id: &str,
     status: &StatusFile,
@@ -751,7 +717,7 @@ pub fn state_json(
     Value::Object(map)
 }
 
-/// One row for `list` JSON.
+/// One container in the JSON printed by `list --format json`.
 pub fn list_entry_json(id: &str, status: &StatusFile, state: ContainerState) -> Value {
     let running = !matches!(state, ContainerState::Stopped);
     json!({
@@ -764,6 +730,8 @@ pub fn list_entry_json(id: &str, status: &StatusFile, state: ContainerState) -> 
     })
 }
 
+/// Every container under the store's state root; one removed while listing
+/// is skipped.
 pub fn list_json(store: &StatusStore) -> Result<Value, StatusError> {
     let mut rows = Vec::new();
     for id in store.list_ids()? {
@@ -913,6 +881,24 @@ mod tests {
         assert_eq!(st.state, 'R');
         assert_eq!(st.num_threads, 8);
         assert_eq!(st.starttime, 99999);
+    }
+
+    #[test]
+    fn parse_pid_stat_comm_with_parenthesis() {
+        let line = "42 (a) b (c)) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 3 21 777 23";
+        let st = parse_pid_stat(line).expect("parse");
+        assert_eq!(st.state, 'S');
+        assert_eq!(st.num_threads, 3);
+        assert_eq!(st.starttime, 777);
+    }
+
+    #[test]
+    fn parse_pid_stat_truncated() {
+        assert!(parse_pid_stat("42 (x").is_err());
+        assert!(parse_pid_stat("42 (x) R 4 5 6").is_err());
+        assert!(
+            parse_pid_stat("42 (x) R 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 1 21 nan").is_err()
+        );
     }
 
     #[test]
