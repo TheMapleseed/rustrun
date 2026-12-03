@@ -1,4 +1,8 @@
-//! Containerfile / Dockerfile build for rustrun (M7.4).
+//! Containerfile / Dockerfile build for rustrun.
+//!
+//! Each stage's instructions run against one rootfs directory, and the final
+//! stage is committed as a single-layer OCI image. `RUN` goes through the
+//! OCI runtime when it can and falls back to `chroot`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -7,6 +11,7 @@ mod parse;
 
 pub use parse::{Dockerfile, Instruction, ParseError};
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -63,154 +68,218 @@ pub struct BuildResult {
     pub manifest_digest: ContentDigest,
 }
 
-/// Build an image from a Dockerfile/Containerfile.
+/// Build an image from a Dockerfile/Containerfile and store it, tagged when
+/// `opts.tag` is set.
+///
+/// The temporary work directory is removed after a successful build; after
+/// a failed instruction it is left in place.
 pub fn build_image(
     store: &ImageStore,
     opts: &BuildOptions,
     progress: &mut dyn FnMut(&str),
 ) -> Result<BuildResult, BuildError> {
-    let text = fs::read_to_string(&opts.dockerfile)?;
-    let df = Dockerfile::parse(&text)?;
+    let dockerfile = Dockerfile::parse(&fs::read_to_string(&opts.dockerfile)?)?;
+    let mut build = Build::new(store, opts)?;
+    build.run(&dockerfile.instructions, progress)?;
+    if !build.started {
+        build.remove_work_dir();
+        return Err(BuildError::MissingFrom);
+    }
+    if let Some(target) = &opts.target
+        && build.current_stage.as_deref() != Some(target.as_str())
+        && !build.stages.contains_key(target)
+    {
+        progress(&format!(
+            "warning: target `{target}` may not match final stage"
+        ));
+    }
 
-    let work = std::env::temp_dir().join(format!("rustrun-build-{}", short_id()));
-    fs::create_dir_all(&work)?;
-    let rootfs = work.join("rootfs");
-    let mut cfg = ImageBuildConfig::default();
-    let mut started = false;
-    let mut stages: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
-    let mut current_stage: Option<String> = None;
+    progress("committing image");
+    let result = commit_image(store, &build.rootfs, &build.cfg, opts.tag.as_deref())?;
+    build.remove_work_dir();
+    Ok(result)
+}
 
-    for inst in &df.instructions {
-        // Stop after requested target stage.
-        if let (Some(target), Instruction::From { as_name, .. }) = (&opts.target, inst) {
-            if started
-                && let Some(name) = &current_stage
-                && name == target
-            {
-                break;
+/// One build in progress: its work directory, the rootfs being built and
+/// the image config collected so far.
+struct Build<'a> {
+    store: &'a ImageStore,
+    opts: &'a BuildOptions,
+    work: PathBuf,
+    rootfs: PathBuf,
+    cfg: ImageBuildConfig,
+    /// Finished `FROM … AS name` stages, for `COPY --from`.
+    stages: BTreeMap<String, PathBuf>,
+    /// Name of the stage being built, if it has one.
+    current_stage: Option<String>,
+    /// Whether a `FROM` has been seen; instructions before it are ignored.
+    started: bool,
+}
+
+impl<'a> Build<'a> {
+    fn new(store: &'a ImageStore, opts: &'a BuildOptions) -> Result<Self, BuildError> {
+        let work = std::env::temp_dir().join(format!("rustrun-build-{}", short_id()));
+        fs::create_dir_all(&work)?;
+        Ok(Self {
+            store,
+            opts,
+            rootfs: work.join("rootfs"),
+            work,
+            cfg: ImageBuildConfig::default(),
+            stages: BTreeMap::new(),
+            current_stage: None,
+            started: false,
+        })
+    }
+
+    /// Apply `instructions` in order, stopping at the `FROM` that follows
+    /// the `--target` stage.
+    fn run(
+        &mut self,
+        instructions: &[Instruction],
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(), BuildError> {
+        for instruction in instructions {
+            match instruction {
+                Instruction::From { image, as_name } => {
+                    if self.target_reached() {
+                        break;
+                    }
+                    self.start_stage(image, as_name.clone(), progress)?;
+                }
+                Instruction::Arg {
+                    name,
+                    default: Some(default),
+                } => {
+                    self.cfg.args.insert(name.clone(), default.clone());
+                }
+                Instruction::Skip { keyword, .. } => {
+                    progress(&format!("skipping {keyword} (not implemented yet)"));
+                }
+                other if self.started => self.apply(other, progress)?,
+                _ => {}
             }
-            let _ = as_name;
         }
+        Ok(())
+    }
 
-        match inst {
-            Instruction::From { image, as_name } => {
-                if started {
-                    if let Some(name) = current_stage.take() {
-                        let snap = work.join(format!("stage-{name}"));
-                        if snap.exists() {
-                            let _ = fs::remove_dir_all(&snap);
-                        }
-                        copy_dir_recursive(&rootfs, &snap)?;
-                        stages.insert(name, snap);
-                    }
-                    if rootfs.exists() {
-                        fs::remove_dir_all(&rootfs)?;
-                    }
-                }
-                progress(&format!("FROM {image}"));
-                ensure_image(store, image, progress)?;
-                let bundle = work.join("from-bundle");
-                let _ = fs::remove_dir_all(&bundle);
-                materialize_bundle(store, image, &bundle, None)?;
-                if rootfs.exists() {
-                    fs::remove_dir_all(&rootfs)?;
-                }
-                fs::rename(bundle.join("rootfs"), &rootfs)?;
-                let _ = fs::remove_dir_all(&bundle);
-                cfg = ImageBuildConfig::default();
-                // Seed env/workdir/user/cmd from image config if present in store — keep defaults.
-                current_stage = as_name.clone();
-                started = true;
+    fn target_reached(&self) -> bool {
+        self.started
+            && self.opts.target.is_some()
+            && self.current_stage.as_deref() == self.opts.target.as_deref()
+    }
+
+    /// `FROM`: keep the finished stage (if named) for `COPY --from`, then
+    /// replace the rootfs with `image`'s and start from a fresh config.
+    fn start_stage(
+        &mut self,
+        image: &str,
+        name: Option<String>,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(), BuildError> {
+        if self.started {
+            if let Some(finished) = self.current_stage.take() {
+                self.save_stage(finished)?;
             }
-            Instruction::Run(cmd) if started => {
-                progress(&format!("RUN {cmd}"));
-                let cache_key = layer_cache_key("RUN", cmd, &cfg);
-                if try_restore_layer_cache(store, &cache_key, &rootfs, progress)? {
-                    // cached
-                } else {
-                    run_in_rootfs(store, &work, &rootfs, &cfg, cmd, progress)?;
-                    let _ = save_layer_cache(store, &cache_key, &rootfs);
-                }
-            }
+            remove_dir_if_present(&self.rootfs)?;
+        }
+        progress(&format!("FROM {image}"));
+        ensure_image(self.store, image, progress)?;
+        let bundle = self.work.join("from-bundle");
+        // Only ever left over from an earlier stage of this build.
+        let _ = fs::remove_dir_all(&bundle);
+        materialize_bundle(self.store, image, &bundle, None)?;
+        remove_dir_if_present(&self.rootfs)?;
+        fs::rename(bundle.join("rootfs"), &self.rootfs)?;
+        // Only the bundle's config is left; the work dir removal gets it.
+        let _ = fs::remove_dir_all(&bundle);
+        self.cfg = ImageBuildConfig::default();
+        self.current_stage = name;
+        self.started = true;
+        Ok(())
+    }
+
+    fn save_stage(&mut self, name: String) -> Result<(), BuildError> {
+        let snapshot = self.work.join(format!("stage-{name}"));
+        if snapshot.exists() {
+            let _ = fs::remove_dir_all(&snapshot);
+        }
+        copy_dir_recursive(&self.rootfs, &snapshot)?;
+        self.stages.insert(name, snapshot);
+        Ok(())
+    }
+
+    /// Every instruction that only runs after a `FROM`.
+    fn apply(
+        &mut self,
+        instruction: &Instruction,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(), BuildError> {
+        let cfg = &mut self.cfg;
+        match instruction {
+            Instruction::Run(cmd) => self.run_command(cmd, progress)?,
             Instruction::Copy {
                 sources,
                 dest,
                 from,
-            } if started => {
-                progress(&format!("COPY {} → {dest}", sources.join(" ")));
-                let src_root = match from {
-                    Some(name) => stages.get(name).ok_or_else(|| {
-                        BuildError::Msg(format!("unknown COPY --from stage `{name}`"))
-                    })?,
-                    None => &opts.context,
-                };
-                copy_into_rootfs(src_root, &rootfs, sources, dest, &cfg.workdir)?;
-            }
-            Instruction::Add { sources, dest } if started => {
-                progress(&format!("ADD {} → {dest}", sources.join(" ")));
-                copy_into_rootfs(&opts.context, &rootfs, sources, dest, &cfg.workdir)?;
-            }
-            Instruction::Env(pairs) if started => {
-                for (k, v) in pairs {
-                    cfg.set_env(k, v);
-                }
-            }
-            Instruction::Workdir(p) if started => {
-                cfg.workdir = resolve_workdir(&cfg.workdir, p);
-                let abs = rootfs_join(&rootfs, &cfg.workdir)?;
-                fs::create_dir_all(abs)?;
-            }
-            Instruction::User(u) if started => {
-                cfg.user = Some(u.clone());
-            }
-            Instruction::Expose(ports) if started => {
-                cfg.expose.extend(ports.iter().cloned());
-            }
-            Instruction::Entrypoint(args) if started => {
-                cfg.entrypoint = Some(args.clone());
-            }
-            Instruction::Cmd(args) if started => {
-                cfg.cmd = Some(args.clone());
-            }
-            Instruction::Label(pairs) if started => {
-                for (k, v) in pairs {
-                    cfg.labels.insert(k.clone(), v.clone());
-                }
-            }
-            Instruction::Arg {
-                name,
-                default: Some(d),
             } => {
-                cfg.args.insert(name.clone(), d.clone());
+                progress(&format!("COPY {} → {dest}", sources.join(" ")));
+                let source_root = match from {
+                    Some(stage) => self.stages.get(stage).ok_or_else(|| {
+                        BuildError::Msg(format!("unknown COPY --from stage `{stage}`"))
+                    })?,
+                    None => &self.opts.context,
+                };
+                copy_into_rootfs(source_root, &self.rootfs, sources, dest, &cfg.workdir)?;
             }
-            Instruction::Skip { keyword, .. } => {
-                progress(&format!("skipping {keyword} (not implemented yet)"));
+            Instruction::Add { sources, dest } => {
+                progress(&format!("ADD {} → {dest}", sources.join(" ")));
+                copy_into_rootfs(
+                    &self.opts.context,
+                    &self.rootfs,
+                    sources,
+                    dest,
+                    &cfg.workdir,
+                )?;
             }
-            _ => {}
+            Instruction::Env(pairs) => {
+                for (key, value) in pairs {
+                    cfg.set_env(key, value);
+                }
+            }
+            Instruction::Workdir(path) => {
+                cfg.workdir = cfg.workdir.join(path);
+                fs::create_dir_all(rootfs_join(&self.rootfs, &cfg.workdir)?)?;
+            }
+            Instruction::User(user) => cfg.user = Some(user.clone()),
+            Instruction::Expose(ports) => cfg.expose.extend(ports.iter().cloned()),
+            Instruction::Entrypoint(args) => cfg.entrypoint = Some(args.clone()),
+            Instruction::Cmd(args) => cfg.cmd = Some(args.clone()),
+            Instruction::Label(pairs) => cfg.labels.extend(pairs.iter().cloned()),
+            Instruction::From { .. } | Instruction::Arg { .. } | Instruction::Skip { .. } => {}
         }
+        Ok(())
     }
 
-    if !started {
-        let _ = fs::remove_dir_all(&work);
-        return Err(BuildError::MissingFrom);
-    }
-
-    if let Some(target) = &opts.target
-        && current_stage.as_deref() != Some(target.as_str())
-        && !stages.contains_key(target)
-    {
-        // If we broke out of the loop at target, current_stage should match.
-        if current_stage.as_deref() != Some(target.as_str()) {
-            progress(&format!(
-                "warning: target `{target}` may not match final stage"
-            ));
+    /// `RUN`, or restore its result from the layer cache.
+    fn run_command(&mut self, cmd: &str, progress: &mut dyn FnMut(&str)) -> Result<(), BuildError> {
+        progress(&format!("RUN {cmd}"));
+        let cache_key = layer_cache_key("RUN", cmd, &self.cfg);
+        if try_restore_layer_cache(self.store, &cache_key, &self.rootfs, progress)? {
+            return Ok(());
         }
+        run_in_rootfs(&self.work, &self.rootfs, &self.cfg, cmd, progress)?;
+        // The cache only saves time; a build whose cache write fails is
+        // still correct.
+        let _ = save_layer_cache(self.store, &cache_key, &self.rootfs);
+        Ok(())
     }
 
-    progress("committing image");
-    let result = commit_image(store, &rootfs, &cfg, opts.tag.as_deref())?;
-    let _ = fs::remove_dir_all(&work);
-    Ok(result)
+    /// Best effort: the directory lives under the temp dir and holds nothing
+    /// the caller needs.
+    fn remove_work_dir(&self) {
+        let _ = fs::remove_dir_all(&self.work);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,8 +290,8 @@ struct ImageBuildConfig {
     expose: Vec<String>,
     entrypoint: Option<Vec<String>>,
     cmd: Option<Vec<String>>,
-    labels: std::collections::BTreeMap<String, String>,
-    args: std::collections::BTreeMap<String, String>,
+    labels: BTreeMap<String, String>,
+    args: BTreeMap<String, String>,
 }
 
 impl Default for ImageBuildConfig {
@@ -237,18 +306,18 @@ impl Default for ImageBuildConfig {
             expose: Vec::new(),
             entrypoint: None,
             cmd: None,
-            labels: std::collections::BTreeMap::new(),
-            args: std::collections::BTreeMap::new(),
+            labels: BTreeMap::new(),
+            args: BTreeMap::new(),
         }
     }
 }
 
 impl ImageBuildConfig {
-    fn set_env(&mut self, k: &str, v: &str) {
-        if let Some(slot) = self.env.iter_mut().find(|(ek, _)| ek == k) {
-            slot.1 = v.to_string();
-        } else {
-            self.env.push((k.to_string(), v.to_string()));
+    /// Set `key`, keeping its position if it is already set.
+    fn set_env(&mut self, key: &str, value: &str) {
+        match self.env.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = value.to_string(),
+            None => self.env.push((key.to_string(), value.to_string())),
         }
     }
 
@@ -257,24 +326,26 @@ impl ImageBuildConfig {
     }
 }
 
+/// Pull `image` unless the store already has it.
 fn ensure_image(
     store: &ImageStore,
     image: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), BuildError> {
-    if let Ok(r) = rustrun_registry::Reference::parse(image)
-        && store.resolve_tag(&r.canonical_name()).is_ok()
-    {
-        return Ok(());
-    }
-    if store.resolve_tag(image).is_ok() {
+    let canonical = rustrun_registry::Reference::parse(image)
+        .map(|r| r.canonical_name())
+        .ok();
+    let stored = |name: &str| store.resolve_tag(name).is_ok();
+    if canonical.as_deref().is_some_and(stored) || stored(image) {
         return Ok(());
     }
     progress(&format!("pulling {image}"));
-    let _ = pull_image(store, image, progress)?;
+    pull_image(store, image, progress)?;
     Ok(())
 }
 
+/// Cache key of an instruction: its kind and text plus the workdir and
+/// environment it runs with.
 fn layer_cache_key(kind: &str, body: &str, cfg: &ImageBuildConfig) -> String {
     let mut h = Sha256::new();
     h.update(kind.as_bytes());
@@ -298,6 +369,7 @@ fn cache_blob_path(store: &ImageStore, key: &str) -> PathBuf {
         .join(format!("{key}.tar.gz"))
 }
 
+/// Replace `rootfs` with the cached result for `key`; `false` on a miss.
 fn try_restore_layer_cache(
     store: &ImageStore,
     key: &str,
@@ -309,36 +381,28 @@ fn try_restore_layer_cache(
         return Ok(false);
     }
     progress(&format!("cache hit {key}"));
-    if rootfs.exists() {
-        fs::remove_dir_all(rootfs)?;
-    }
+    remove_dir_if_present(rootfs)?;
     fs::create_dir_all(rootfs)?;
-    let file = fs::File::open(&path)?;
-    let dec = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(dec);
-    archive.unpack(rootfs)?;
+    let archive = flate2::read::GzDecoder::new(fs::File::open(&path)?);
+    tar::Archive::new(archive).unpack(rootfs)?;
     Ok(true)
 }
 
 fn save_layer_cache(store: &ImageStore, key: &str, rootfs: &Path) -> Result<(), BuildError> {
-    let dir = store.root().join("build-cache");
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(store.root().join("build-cache"))?;
     let path = cache_blob_path(store, key);
     let tmp = path.with_extension("tmp");
-    {
-        let file = fs::File::create(&tmp)?;
-        let enc = GzEncoder::new(file, Compression::fast());
-        let mut builder = Builder::new(enc);
-        builder.append_dir_all(".", rootfs)?;
-        let enc = builder.into_inner()?;
-        enc.finish()?;
-    }
+    let mut builder = Builder::new(GzEncoder::new(fs::File::create(&tmp)?, Compression::fast()));
+    builder.append_dir_all(".", rootfs)?;
+    builder.into_inner()?.finish()?;
     fs::rename(tmp, path)?;
     Ok(())
 }
 
+/// Run `cmd` with `/bin/sh -c` in the rootfs. `RUSTRUN_BUILD_RUN` picks how:
+/// `oci` (the runtime only), `chroot`, or `auto` (the runtime, falling back
+/// to chroot when it fails).
 fn run_in_rootfs(
-    store: &ImageStore,
     work: &Path,
     rootfs: &Path,
     cfg: &ImageBuildConfig,
@@ -347,7 +411,7 @@ fn run_in_rootfs(
 ) -> Result<(), BuildError> {
     let mode = std::env::var("RUSTRUN_BUILD_RUN").unwrap_or_else(|_| "auto".into());
     if mode == "oci" || mode == "auto" {
-        match run_via_oci(store, work, rootfs, cfg, cmd, progress) {
+        match run_via_oci(work, rootfs, cfg, cmd, progress) {
             Ok(()) => return Ok(()),
             Err(e) if mode == "oci" => return Err(e),
             Err(e) => {
@@ -366,25 +430,26 @@ fn run_via_chroot(
 ) -> Result<(), BuildError> {
     let shell_cmd = format!("cd {} && {cmd}", cfg.workdir.display());
     let mut command = Command::new("chroot");
-    command.arg(rootfs).arg("/bin/sh").arg("-c").arg(&shell_cmd);
-    for (k, v) in &cfg.env {
-        command.env(k, v);
-    }
+    command
+        .arg(rootfs)
+        .args(["/bin/sh", "-c", &shell_cmd])
+        .envs(cfg.env.iter().map(|(k, v)| (k, v)));
     progress(&format!("chroot RUN: {shell_cmd}"));
     let out = command.output()?;
     if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(BuildError::RunFailed {
             status: out.status.code().unwrap_or(1),
-            detail,
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
     Ok(())
 }
 
+/// Run `cmd` as a throwaway OCI container: the rootfs is moved into a
+/// temporary bundle and moved back afterwards. Host network, no user
+/// namespace, no cgroup.
 #[cfg(target_os = "linux")]
 fn run_via_oci(
-    _store: &ImageStore,
     work: &Path,
     rootfs: &Path,
     cfg: &ImageBuildConfig,
@@ -395,47 +460,12 @@ fn run_via_oci(
 
     let bundle = work.join(format!("run-bundle-{}", short_id()));
     fs::create_dir_all(&bundle)?;
-    // Move rootfs into bundle for OCI run, then move back.
     let bundle_rootfs = bundle.join("rootfs");
-    if bundle_rootfs.exists() {
-        fs::remove_dir_all(&bundle_rootfs)?;
-    }
-    // Prefer rename; fall back to copy if cross-device.
-    if fs::rename(rootfs, &bundle_rootfs).is_err() {
-        copy_dir_recursive(rootfs, &bundle_rootfs)?;
-        fs::remove_dir_all(rootfs)?;
-    }
+    remove_dir_if_present(&bundle_rootfs)?;
+    move_dir(rootfs, &bundle_rootfs)?;
 
     let shell_cmd = format!("cd {} && {cmd}", cfg.workdir.display());
-    let mut config: serde_json::Value =
-        serde_json::from_str(&crun_rs::default_spec_json(true, true))
-            .map_err(|e| BuildError::Msg(e.to_string()))?;
-    if let Some(process) = config.get_mut("process") {
-        process["terminal"] = json!(false);
-        process["args"] = json!(["/bin/sh", "-c", shell_cmd]);
-        process["cwd"] = json!("/");
-        process["env"] = json!(cfg.env_strings());
-        if let Some(user) = &cfg.user
-            && let Ok(uid) = user.parse::<u32>()
-        {
-            process["user"] = json!({ "uid": uid, "gid": uid });
-        }
-    }
-    if let Some(root) = config.get_mut("root") {
-        root["path"] = json!("rootfs");
-        root["readonly"] = json!(false);
-    }
-    // Prefer host network + loose namespaces for build RUNs.
-    if let Some(linux) = config.get_mut("linux")
-        && let Some(ns) = linux.get_mut("namespaces").and_then(|n| n.as_array_mut())
-    {
-        ns.retain(|n| {
-            !matches!(
-                n.get("type").and_then(|t| t.as_str()),
-                Some("network" | "user")
-            )
-        });
-    }
+    let config = run_config(cfg, &shell_cmd)?;
     fs::write(
         bundle.join("config.json"),
         serde_json::to_vec_pretty(&config)?,
@@ -450,9 +480,11 @@ fn run_via_oci(
     let code = ctx
         .run(&id, &bundle.to_string_lossy())
         .map_err(|e| BuildError::Engine(EngineError::Runtime(e.to_string())))?;
+    // The container has exited; deleting its state is cleanup only.
     let _ = ctx.delete(&id, true);
     if code != 0 {
-        // Move rootfs back even on failure so the caller can inspect.
+        // The build fails with the exit status either way; moving the
+        // rootfs back only keeps the work dir inspectable.
         let _ = fs::rename(&bundle_rootfs, rootfs);
         let _ = fs::remove_dir_all(&bundle);
         return Err(BuildError::RunFailed {
@@ -463,13 +495,52 @@ fn run_via_oci(
     if fs::rename(&bundle_rootfs, rootfs).is_err() {
         copy_dir_recursive(&bundle_rootfs, rootfs)?;
     }
+    // Leftovers inside the work dir, which is removed after the build.
     let _ = fs::remove_dir_all(&bundle);
     Ok(())
 }
 
+/// The runtime's default spec, changed to run `shell_cmd` with the build
+/// environment, a writable rootfs, the host network and no user namespace.
+#[cfg(target_os = "linux")]
+fn run_config(cfg: &ImageBuildConfig, shell_cmd: &str) -> Result<serde_json::Value, BuildError> {
+    let mut config: serde_json::Value =
+        serde_json::from_str(&crun_rs::default_spec_json(true, true))
+            .map_err(|e| BuildError::Msg(e.to_string()))?;
+    if let Some(process) = config.get_mut("process") {
+        process["terminal"] = json!(false);
+        process["args"] = json!(["/bin/sh", "-c", shell_cmd]);
+        process["cwd"] = json!("/");
+        process["env"] = json!(cfg.env_strings());
+        if let Some(uid) = cfg
+            .user
+            .as_deref()
+            .and_then(|user| user.parse::<u32>().ok())
+        {
+            process["user"] = json!({ "uid": uid, "gid": uid });
+        }
+    }
+    if let Some(root) = config.get_mut("root") {
+        root["path"] = json!("rootfs");
+        root["readonly"] = json!(false);
+    }
+    if let Some(namespaces) = config
+        .get_mut("linux")
+        .and_then(|linux| linux.get_mut("namespaces"))
+        .and_then(|n| n.as_array_mut())
+    {
+        namespaces.retain(|n| {
+            !matches!(
+                n.get("type").and_then(|t| t.as_str()),
+                Some("network" | "user")
+            )
+        });
+    }
+    Ok(config)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn run_via_oci(
-    _store: &ImageStore,
     _work: &Path,
     _rootfs: &Path,
     _cfg: &ImageBuildConfig,
@@ -479,6 +550,20 @@ fn run_via_oci(
     Err(BuildError::Msg("OCI RUN is Linux-only".into()))
 }
 
+/// Rename `from` to `to`, copying instead when they are on different
+/// filesystems.
+#[cfg(target_os = "linux")]
+fn move_dir(from: &Path, to: &Path) -> Result<(), BuildError> {
+    if fs::rename(from, to).is_err() {
+        copy_dir_recursive(from, to)?;
+        fs::remove_dir_all(from)?;
+    }
+    Ok(())
+}
+
+/// `COPY` / `ADD`: copy `sources` (relative to `src_root`) to `dest` in the
+/// rootfs. With several sources, or a `dest` ending in `/`, `dest` is a
+/// directory that receives each source by name.
 fn copy_into_rootfs(
     src_root: &Path,
     rootfs: &Path,
@@ -486,14 +571,9 @@ fn copy_into_rootfs(
     dest: &str,
     workdir: &Path,
 ) -> Result<(), BuildError> {
-    let dest_path = if dest.starts_with('/') {
-        PathBuf::from(dest)
-    } else {
-        workdir.join(dest)
-    };
-    let dest_abs = rootfs_join(rootfs, &dest_path)?;
-    let multi = sources.len() > 1 || dest.ends_with('/');
-    if multi {
+    let dest_abs = rootfs_join(rootfs, &workdir.join(dest))?;
+    let into_directory = sources.len() > 1 || dest.ends_with('/');
+    if into_directory {
         fs::create_dir_all(&dest_abs)?;
     } else if let Some(parent) = dest_abs.parent() {
         fs::create_dir_all(parent)?;
@@ -504,7 +584,7 @@ fn copy_into_rootfs(
         let file_name = from
             .file_name()
             .ok_or_else(|| BuildError::UnsafePath(src.clone()))?;
-        let to = if multi || dest.ends_with('/') {
+        let to = if into_directory {
             dest_abs.join(file_name)
         } else {
             dest_abs.clone()
@@ -512,8 +592,8 @@ fn copy_into_rootfs(
         if from.is_dir() {
             copy_dir_recursive(&from, &to)?;
         } else {
-            if let Some(p) = to.parent() {
-                fs::create_dir_all(p)?;
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
             }
             fs::copy(&from, &to)?;
         }
@@ -521,30 +601,20 @@ fn copy_into_rootfs(
     Ok(())
 }
 
-fn resolve_workdir(current: &Path, next: &Path) -> PathBuf {
-    if next.is_absolute() {
-        next.to_path_buf()
-    } else {
-        current.join(next)
-    }
+/// `path` (absolute inside the image, or relative to its root) as a host
+/// path under `rootfs`.
+fn rootfs_join(rootfs: &Path, path: &Path) -> Result<PathBuf, BuildError> {
+    safe_join(rootfs, path)
 }
 
-fn rootfs_join(rootfs: &Path, rel: &Path) -> Result<PathBuf, BuildError> {
-    let rel = if rel.is_absolute() {
-        PathBuf::from(rel.strip_prefix("/").unwrap_or(rel))
-    } else {
-        rel.to_path_buf()
-    };
-    safe_join(rootfs, &rel)
-}
-
+/// `root` joined with `rel`, refusing any `..` so the result stays under
+/// `root` lexically. Symlinks inside `root` are not resolved here.
 fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf, BuildError> {
     let mut out = root.to_path_buf();
-    for c in rel.components() {
-        match c {
-            Component::Normal(p) => out.push(p),
-            Component::CurDir => {}
-            Component::RootDir => {}
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir | Component::RootDir => {}
             Component::ParentDir | Component::Prefix(_) => {
                 return Err(BuildError::UnsafePath(rel.display().to_string()));
             }
@@ -553,34 +623,37 @@ fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf, BuildError> {
     Ok(out)
 }
 
+fn remove_dir_if_present(path: &Path) -> Result<(), BuildError> {
+    if path.exists() {
+        fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// Copy a directory tree, recreating symlinks rather than following them.
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BuildError> {
     fs::create_dir_all(dst)?;
-    for ent in fs::read_dir(src)? {
-        let ent = ent?;
-        let to = dst.join(ent.file_name());
-        let ft = ent.file_type()?;
-        if ft.is_dir() {
-            copy_dir_recursive(&ent.path(), &to)?;
-        } else if ft.is_symlink() {
-            #[cfg(unix)]
-            {
-                let target = fs::read_link(ent.path())?;
-                let _ = fs::remove_file(&to);
-                std::os::unix::fs::symlink(&target, &to)?;
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(BuildError::Msg(
-                    "symlink copy is not supported on this platform".into(),
-                ));
-            }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            // `to` usually does not exist; if it cannot be removed,
+            // `symlink` reports the error.
+            let _ = fs::remove_file(&to);
+            std::os::unix::fs::symlink(&target, &to)?;
         } else {
-            fs::copy(ent.path(), &to)?;
+            fs::copy(entry.path(), &to)?;
         }
     }
     Ok(())
 }
 
+/// Store the rootfs as a one-layer OCI image (layer, config, manifest),
+/// list it in `index.json` and tag it.
 fn commit_image(
     store: &ImageStore,
     rootfs: &Path,
@@ -588,13 +661,17 @@ fn commit_image(
     tag: Option<&str>,
 ) -> Result<BuildResult, BuildError> {
     let _lock = store.lock()?;
-    let layer_bytes = tar_gzip_dir(rootfs)?;
-    let (layer_digest, layer_size) = store.put_blob_bytes(None, &layer_bytes)?;
+    let layer_tar = pack_tar(rootfs)?;
+    let diff_id = format!("sha256:{}", hex::encode(Sha256::digest(&layer_tar)));
+    let (layer_digest, layer_size) = store.put_blob_bytes(None, &gzip(&layer_tar)?)?;
 
-    let diff_id = sha256_uncompressed_tar(rootfs)?;
-
+    let exposed_ports: serde_json::Map<_, _> = cfg
+        .expose
+        .iter()
+        .map(|port| (port.clone(), json!({})))
+        .collect();
     let config = json!({
-        "architecture": std::env::consts::ARCH,
+        "architecture": oci_architecture(),
         "os": "linux",
         "config": {
             "User": cfg.user.clone().unwrap_or_default(),
@@ -603,7 +680,7 @@ fn commit_image(
             "Cmd": cfg.cmd.clone().unwrap_or_else(|| vec!["/bin/sh".into()]),
             "WorkingDir": cfg.workdir.to_string_lossy(),
             "Labels": cfg.labels,
-            "ExposedPorts": cfg.expose.iter().map(|p| (p.clone(), json!({}))).collect::<serde_json::Map<_,_>>(),
+            "ExposedPorts": exposed_ports,
         },
         "rootfs": {
             "type": "layers",
@@ -614,16 +691,6 @@ fn commit_image(
             "comment": "rustrun image-build"
         }]
     });
-    // Fix architecture naming for OCI (x86_64 → amd64).
-    let mut config = config;
-    if let Some(arch) = config.get_mut("architecture") {
-        let a = arch.as_str().unwrap_or("");
-        *arch = json!(match a {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            other => other,
-        });
-    }
     let config_bytes = serde_json::to_vec(&config)?;
     let (config_digest, config_size) = store.put_blob_bytes(None, &config_bytes)?;
 
@@ -650,41 +717,43 @@ fn commit_image(
         annotations: None,
     })?;
 
-    if let Some(tag) = tag {
-        let name = rustrun_registry::Reference::parse(tag)
+    let tag = tag.map(|tag| {
+        rustrun_registry::Reference::parse(tag)
             .map(|r| r.canonical_name())
-            .unwrap_or_else(|_| tag.to_string());
-        store.tag(&name, &manifest_digest)?;
-        return Ok(BuildResult {
-            tag: Some(name),
-            manifest_digest,
-        });
+            .unwrap_or_else(|_| tag.to_string())
+    });
+    if let Some(name) = &tag {
+        store.tag(name, &manifest_digest)?;
     }
     Ok(BuildResult {
-        tag: None,
+        tag,
         manifest_digest,
     })
 }
 
-fn tar_gzip_dir(dir: &Path) -> Result<Vec<u8>, BuildError> {
-    let raw = pack_tar(dir)?;
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&raw)?;
-    Ok(enc.finish()?)
+/// This host's architecture under its OCI (Go) name.
+fn oci_architecture() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
 }
 
-fn sha256_uncompressed_tar(dir: &Path) -> Result<String, BuildError> {
-    let bytes = pack_tar(dir)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+fn gzip(bytes: &[u8]) -> Result<Vec<u8>, BuildError> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes)?;
+    Ok(encoder.finish()?)
 }
 
+/// `dir` as an uncompressed tar with entries in name order and normalised
+/// metadata, so the same tree always gives the same layer digest.
 fn pack_tar(dir: &Path) -> Result<Vec<u8>, BuildError> {
     let mut raw = Vec::new();
     {
         let mut builder = Builder::new(&mut raw);
-        // Alpine rootfs has dangling symlinks; never follow them while packing.
+        // Images contain dangling symlinks (Alpine has several); they are
+        // stored as links, never followed.
         builder.follow_symlinks(false);
         append_tree(&mut builder, dir, Path::new(""))?;
         builder
@@ -694,6 +763,10 @@ fn pack_tar(dir: &Path) -> Result<Vec<u8>, BuildError> {
     Ok(raw)
 }
 
+/// Append `src` to the archive under `arc_prefix`. Regular files,
+/// directories and symlinks are stored; sockets, devices and fifos are left
+/// out of image layers. Entries that cannot be read, and symlinks that
+/// cannot be encoded, are skipped.
 fn append_tree<W: Write>(
     builder: &mut Builder<W>,
     src: &Path,
@@ -701,47 +774,37 @@ fn append_tree<W: Write>(
 ) -> Result<(), BuildError> {
     let mut entries: Vec<_> = fs::read_dir(src)?.collect();
     entries.sort_by_key(|e| e.as_ref().map(|d| d.file_name()).unwrap_or_default());
-    for ent in entries {
-        let ent = ent?;
-        let path = ent.path();
-        let name = if arc_prefix.as_os_str().is_empty() {
-            PathBuf::from(ent.file_name())
-        } else {
-            arc_prefix.join(ent.file_name())
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let name = arc_prefix.join(entry.file_name());
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
         };
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue, // skip unreadable nodes
-        };
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            let target = match fs::read_link(&path) {
-                Ok(t) => t,
-                Err(_) => continue,
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let Ok(target) = fs::read_link(&path) else {
+                continue;
             };
             let mut header = tar::Header::new_gnu();
             header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
-            if let Err(e) = builder.append_link(&mut header, &name, &target) {
-                // Best-effort: skip pathological links
-                let _ = e;
-            }
-        } else if ft.is_dir() {
+            // A link the tar format cannot encode is left out of the layer.
+            let _ = builder.append_link(&mut header, &name, &target);
+        } else if file_type.is_dir() {
             builder
                 .append_dir(&name, &path)
                 .map_err(|e| BuildError::Msg(format!("tar dir {}: {e}", name.display())))?;
             append_tree(builder, &path, &name)?;
-        } else if ft.is_file() {
-            let mut file = match std::fs::File::open(&path) {
-                Ok(f) => f,
-                Err(_) => continue,
+        } else if file_type.is_file() {
+            let Ok(mut file) = fs::File::open(&path) else {
+                continue;
             };
             builder
                 .append_file(&name, &mut file)
                 .map_err(|e| BuildError::Msg(format!("tar file {}: {e}", name.display())))?;
         }
-        // Skip sockets/devices/fifos for portable image layers.
     }
     Ok(())
 }
