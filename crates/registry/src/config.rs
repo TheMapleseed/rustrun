@@ -54,15 +54,13 @@ impl RegistriesConfig {
     }
 
     /// Whether `host` (a registry name, possibly with a port) may be pulled
-    /// over plain HTTP.
+    /// over plain HTTP: a loopback name, or a configured entry naming either
+    /// exactly this `host:port` or the host on any port.
     pub fn is_insecure(&self, host: &str) -> bool {
         let host = host.split('/').next().unwrap_or(host);
-        self.insecure
-            .iter()
-            .any(|h| h == host || host.starts_with(&format!("{h}:")))
-            || host.starts_with("localhost")
-            || host.starts_with("127.0.0.1")
-            || host.starts_with("[::1]")
+        let name = without_port(host);
+        matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+            || self.insecure.iter().any(|h| h == host || h == name)
     }
 
     /// The mirror configured for `registry_host`; a `docker.io` mirror also
@@ -75,6 +73,21 @@ impl RegistriesConfig {
                     || *src == "docker.io" && registry_host == "registry-1.docker.io"
             })
             .map(|(_, m)| m.as_str())
+    }
+}
+
+/// `host` without a trailing `:<digits>` port. A bracketed IPv6 literal keeps
+/// its brackets; anything else ending in `:` text is returned unchanged.
+fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (!name.starts_with('[') || name.ends_with(']')) =>
+        {
+            name
+        }
+        _ => host,
     }
 }
 
@@ -139,5 +152,36 @@ mirror "docker.io" "mirror.example.com"
         );
         assert!(cfg.is_insecure("localhost:5000"));
         assert_eq!(cfg.mirror_for("docker.io"), Some("mirror.example.com"));
+    }
+
+    #[test]
+    fn loopback_hosts_are_insecure_by_name_only() {
+        let cfg = RegistriesConfig::default();
+        for host in [
+            "localhost",
+            "localhost:5000",
+            "127.0.0.1:5000",
+            "[::1]:5000",
+            "[::1]",
+        ] {
+            assert!(cfg.is_insecure(host), "{host}");
+        }
+        for host in [
+            "localhost.attacker.example",
+            "localhostregistry.example:443",
+            "127.0.0.1.attacker.example",
+            "[::1].attacker.example",
+            "ghcr.io",
+        ] {
+            assert!(!cfg.is_insecure(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn configured_insecure_host_matches_with_or_without_port() {
+        let cfg = parse_kdl("insecure \"registry.lan\"\n");
+        assert!(cfg.is_insecure("registry.lan"));
+        assert!(cfg.is_insecure("registry.lan:5000"));
+        assert!(!cfg.is_insecure("registry.lan.attacker.example"));
     }
 }
