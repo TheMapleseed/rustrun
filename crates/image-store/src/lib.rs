@@ -19,7 +19,7 @@ pub use tags::TagEntry;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,7 @@ impl ImageStore {
                 actual: actual.as_str(),
             });
         }
-        let file = File::open(&path).map_err(|e| StoreError::io(&path, e))?;
+        file.rewind().map_err(|e| StoreError::io(&path, e))?;
         Ok(file)
     }
 
@@ -292,6 +292,18 @@ mod tests {
         )
         .unwrap();
         assert!(store.put_blob_bytes(Some(&bad), payload).is_err());
+    }
+
+    #[test]
+    fn open_blob_rejects_changed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(dir.path()).unwrap();
+        let (digest, _) = store.put_blob_bytes(None, b"original").unwrap();
+        fs::write(store.blob_path(&digest), b"tampered").unwrap();
+        assert!(matches!(
+            store.open_blob(&digest),
+            Err(StoreError::DigestMismatch { .. })
+        ));
     }
 
     #[test]
