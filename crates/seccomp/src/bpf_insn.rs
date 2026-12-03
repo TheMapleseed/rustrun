@@ -39,17 +39,6 @@ pub const BPF_JGT: u16 = 0x20;
 pub const BPF_JGE: u16 = 0x30;
 pub const BPF_K: u16 = 0x00;
 
-/// `AUDIT_ARCH_X86_64`
-pub const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
-/// `AUDIT_ARCH_AARCH64`
-pub const AUDIT_ARCH_AARCH64: u32 = 183 | 0x8000_0000 | 0x4000_0000;
-/// `AUDIT_ARCH_RISCV64`
-pub const AUDIT_ARCH_RISCV64: u32 = 243 | 0x8000_0000 | 0x4000_0000;
-/// `AUDIT_ARCH_I386` / `SCMP_ARCH_X86`
-pub const AUDIT_ARCH_X86: u32 = 3 | 0x4000_0000;
-/// libseccomp `SCMP_ARCH_X32` (`AUDIT_ARCH_X86_64 | 0x10000000`)
-pub const AUDIT_ARCH_X32: u32 = AUDIT_ARCH_X86_64 | 0x1000_0000;
-
 #[inline]
 pub fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
     SockFilter { code, jt, jf, k }

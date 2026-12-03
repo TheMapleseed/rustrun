@@ -5,10 +5,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-// Compiled for unit tests even without `native`, where only tests use it.
-#[cfg(any(feature = "native", test))]
-#[cfg_attr(not(feature = "native"), allow(dead_code))]
+#[cfg(feature = "native")]
 mod bpf_emit;
+#[cfg(feature = "native")]
 mod bpf_insn;
 mod notify;
 
@@ -22,7 +21,9 @@ pub use notify::{
 };
 
 #[cfg(feature = "native")]
-use bpf_emit::{CmpOp, Condition, FilterAction, Rule, compile_filter, resolve_audit_arch};
+use bpf_emit::{
+    Arch, CmpOp, Condition, FilterAction, Rule, SyscallRef, compile_filter, syscall_name_known,
+};
 
 #[derive(Debug)]
 pub enum SeccompError {
@@ -136,14 +137,22 @@ pub fn load_seccomp_bpf(
     }
 }
 
+/// C `get_seccomp_action`; `errno_ret` is `None` when the field is absent
+/// (EPERM), and is only valid for ERRNO / TRACE (C `seccomp_action_supports_errno`).
 #[cfg(feature = "native")]
-fn parse_action(action: &str, errno_ret: u32) -> Result<FilterAction, SeccompError> {
+fn parse_action(action: &str, errno_ret: Option<u32>) -> Result<FilterAction, SeccompError> {
+    if errno_ret.is_some() && action != "SCMP_ACT_ERRNO" && action != "SCMP_ACT_TRACE" {
+        return Err(SeccompError::Message(format!(
+            "errno value specified for action `{action}`"
+        )));
+    }
     let Some(a) = action.strip_prefix("SCMP_ACT_") else {
         return Err(SeccompError::Message(format!(
             "seccomp get action `{action}`"
         )));
     };
-    let errno_u16 = u16::try_from(errno_ret).unwrap_or(u16::MAX);
+    const EPERM: u32 = 1;
+    let errno_u16 = u16::try_from(errno_ret.unwrap_or(EPERM)).unwrap_or(u16::MAX);
     match a {
         "ALLOW" => Ok(FilterAction::Allow),
         "KILL" | "KILL_THREAD" => Ok(FilterAction::KillThread),
@@ -159,25 +168,38 @@ fn parse_action(action: &str, errno_ret: u32) -> Result<FilterAction, SeccompErr
     }
 }
 
+/// C `get_seccomp_operator` + `scmp_arg_cmp { datum_a = value, datum_b = valueTwo }`
+/// (absent numbers are 0). libseccomp MASKED_EQ is `(arg & datum_a) == datum_b`.
 #[cfg(feature = "native")]
-fn parse_compare_op(op: &str, value_two: Option<u64>) -> Result<CmpOp, SeccompError> {
+fn parse_condition(arg: &crun_oci_spec::LinuxSeccompArg) -> Result<Condition, SeccompError> {
+    let op = arg.op.as_deref().unwrap_or("SCMP_CMP_EQ");
     let Some(o) = op.strip_prefix("SCMP_CMP_") else {
         return Err(SeccompError::Message(format!(
             "seccomp get operator `{op}`"
         )));
     };
-    match o {
-        "NE" => Ok(CmpOp::Ne),
-        "LT" => Ok(CmpOp::Lt),
-        "LE" => Ok(CmpOp::Le),
-        "EQ" => Ok(CmpOp::Eq),
-        "GE" => Ok(CmpOp::Ge),
-        "GT" => Ok(CmpOp::Gt),
-        "MASKED_EQ" => Ok(CmpOp::MaskedEq(value_two.unwrap_or(u64::MAX))),
-        _ => Err(SeccompError::Message(format!(
-            "seccomp get operator `{op}`"
-        ))),
-    }
+    let datum_a = arg.value.unwrap_or(0);
+    let datum_b = arg.value_two.unwrap_or(0);
+    let (op, value) = match o {
+        "NE" => (CmpOp::Ne, datum_a),
+        "LT" => (CmpOp::Lt, datum_a),
+        "LE" => (CmpOp::Le, datum_a),
+        "EQ" => (CmpOp::Eq, datum_a),
+        "GE" => (CmpOp::Ge, datum_a),
+        "GT" => (CmpOp::Gt, datum_a),
+        "MASKED_EQ" => (CmpOp::MaskedEq(datum_a), datum_b),
+        _ => {
+            return Err(SeccompError::Message(format!(
+                "seccomp get operator `{op}`"
+            )));
+        }
+    };
+    let arg_index = u8::try_from(arg.index.unwrap_or(0)).unwrap_or(u8::MAX);
+    Ok(Condition {
+        arg_index,
+        op,
+        value,
+    })
 }
 
 #[cfg(feature = "native")]
@@ -186,12 +208,11 @@ fn resolve_load_flags(flags: Option<&[String]>) -> Result<u32, SeccompError> {
         SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC,
         SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV,
     };
+    // C: the SPEC_ALLOW default only applies when `flags` is absent; an
+    // empty array means no flags.
     let Some(flags) = flags else {
         return Ok(SECCOMP_FILTER_FLAG_SPEC_ALLOW);
     };
-    if flags.is_empty() {
-        return Ok(SECCOMP_FILTER_FLAG_SPEC_ALLOW);
-    }
     let mut out = 0_u32;
     for flag in flags {
         if flag.is_empty() {
@@ -216,27 +237,31 @@ fn resolve_load_flags(flags: Option<&[String]>) -> Result<u32, SeccompError> {
     Ok(out)
 }
 
+/// A syscall name known on any architecture (libseccomp resolves names
+/// across all of them). A decimal number is taken as a native syscall
+/// number when it is below the x32 bit.
 #[cfg(feature = "native")]
-fn resolve_syscall_name(name: &str) -> Result<i64, ()> {
-    if let Ok(n) = name.parse::<i64>() {
-        return Ok(n);
+fn resolve_syscall_name(name: &str) -> Option<SyscallRef> {
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+        return name
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n < 0x4000_0000)
+            .map(SyscallRef::Number);
     }
-    use std::str::FromStr;
-    use syscalls::Sysno;
-    Sysno::from_str(name).map(|s| s.id() as i64).map_err(|_| ())
+    syscall_name_known(name).then(|| SyscallRef::Name(name.to_string()))
 }
 
 #[cfg(feature = "native")]
 fn build_rules(
     seccomp: &LinuxSeccomp,
     fail_unknown_syscall: bool,
-) -> Result<(Vec<Rule>, FilterAction, Vec<u32>), SeccompError> {
-    let default_errno = seccomp.default_errno_ret.unwrap_or(1);
+) -> Result<(Vec<Rule>, FilterAction, Vec<Arch>), SeccompError> {
     let default_action_s = seccomp
         .default_action
         .as_deref()
         .ok_or_else(|| SeccompError::Message("seccomp misses the default action".into()))?;
-    let default_action = parse_action(default_action_s, default_errno)?;
+    let default_action = parse_action(default_action_s, seccomp.default_errno_ret)?;
 
     let mut arches = Vec::new();
     if let Some(ref list) = seccomp.architectures {
@@ -246,7 +271,7 @@ fn build_rules(
                     "seccomp architecture is not specified".into(),
                 ));
             }
-            let token = resolve_audit_arch(arch)?;
+            let token = Arch::resolve(arch)?;
             if !arches.contains(&token) {
                 arches.push(token);
             }
@@ -260,8 +285,7 @@ fn build_rules(
                 .action
                 .as_deref()
                 .ok_or_else(|| SeccompError::Message("seccomp syscall action missing".into()))?;
-            let errno_ret = entry.errno_ret.unwrap_or(1);
-            let action = parse_action(action_s, errno_ret)?;
+            let action = parse_action(action_s, entry.errno_ret)?;
             if action == default_action {
                 continue;
             }
@@ -284,17 +308,14 @@ fn build_rules(
             }
 
             for name in names {
-                let syscall = match resolve_syscall_name(name) {
-                    Ok(s) => s,
-                    Err(()) if fail_unknown_syscall => {
+                let Some(syscall) = resolve_syscall_name(name) else {
+                    if fail_unknown_syscall {
                         return Err(SeccompError::Message(format!(
                             "invalid seccomp syscall `{name}`"
                         )));
                     }
-                    Err(()) => {
-                        eprintln!("crun: unknown seccomp syscall `{name}` ignored");
-                        continue;
-                    }
+                    eprintln!("crun: unknown seccomp syscall `{name}` ignored");
+                    continue;
                 };
 
                 if args.is_empty() {
@@ -305,31 +326,17 @@ fn build_rules(
                     });
                 } else if multiple_args {
                     for arg in args {
-                        let index = arg.index.unwrap_or(0) as u8;
-                        let op_s = arg.op.as_deref().unwrap_or("SCMP_CMP_EQ");
-                        let op = parse_compare_op(op_s, arg.value_two)?;
                         rules.push(Rule {
-                            syscall,
-                            conditions: vec![Condition {
-                                arg_index: index,
-                                op,
-                                value: arg.value.unwrap_or(0),
-                            }],
+                            syscall: syscall.clone(),
+                            conditions: vec![parse_condition(arg)?],
                             action,
                         });
                     }
                 } else {
-                    let mut conditions = Vec::with_capacity(args.len());
-                    for arg in args {
-                        let index = arg.index.unwrap_or(0) as u8;
-                        let op_s = arg.op.as_deref().unwrap_or("SCMP_CMP_EQ");
-                        let op = parse_compare_op(op_s, arg.value_two)?;
-                        conditions.push(Condition {
-                            arg_index: index,
-                            op,
-                            value: arg.value.unwrap_or(0),
-                        });
-                    }
+                    let conditions = args
+                        .iter()
+                        .map(parse_condition)
+                        .collect::<Result<Vec<_>, _>>()?;
                     rules.push(Rule {
                         syscall,
                         conditions,
@@ -456,5 +463,67 @@ mod tests {
     #[test]
     fn none_is_ok() {
         assert!(apply_seccomp(None, false, None).is_ok());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn empty_flags_mean_no_flags() {
+        assert_eq!(
+            resolve_load_flags(None).ok(),
+            Some(libcrun_sys::SECCOMP_FILTER_FLAG_SPEC_ALLOW)
+        );
+        assert_eq!(resolve_load_flags(Some(&[])).ok(), Some(0));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn errno_ret_only_for_errno_and_trace() {
+        assert!(parse_action("SCMP_ACT_ERRNO", Some(38)).is_ok());
+        assert!(parse_action("SCMP_ACT_TRACE", Some(38)).is_ok());
+        assert!(parse_action("SCMP_ACT_ALLOW", None).is_ok());
+        let err = parse_action("SCMP_ACT_ALLOW", Some(1))
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some("errno value specified for action `SCMP_ACT_ALLOW`")
+        );
+        assert!(parse_action("SCMP_ACT_KILL", Some(0)).is_err());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn masked_eq_takes_mask_from_value() {
+        let arg = crun_oci_spec::LinuxSeccompArg {
+            index: Some(1),
+            value: Some(0xff00),
+            value_two: Some(0x1200),
+            op: Some("SCMP_CMP_MASKED_EQ".into()),
+        };
+        let cond = parse_condition(&arg).ok();
+        assert!(matches!(
+            cond,
+            Some(Condition {
+                arg_index: 1,
+                op: CmpOp::MaskedEq(0xff00),
+                value: 0x1200,
+            })
+        ));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn numeric_syscalls_stay_below_x32_bit() {
+        assert!(matches!(
+            resolve_syscall_name("165"),
+            Some(SyscallRef::Number(165))
+        ));
+        assert!(resolve_syscall_name("1073741824").is_none());
+        assert!(resolve_syscall_name("4294967461").is_none());
+        assert!(matches!(
+            resolve_syscall_name("mount"),
+            Some(SyscallRef::Name(_))
+        ));
+        assert!(resolve_syscall_name("not_a_syscall").is_none());
     }
 }

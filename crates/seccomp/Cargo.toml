@@ -21,4 +21,4 @@ crun-oci-spec = { path = "../oci-spec" }
 crun-utils = { path = "../utils", optional = true }
 libcrun-sys = { path = "../libcrun-sys" }
 # Syscall name → number tables (pure Rust).
-syscalls = { version = "0.8", optional = true, default-features = false, features = ["std"] }
+syscalls = { version = "0.8", optional = true, default-features = false, features = ["std", "all"] }
