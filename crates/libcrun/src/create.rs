@@ -531,16 +531,35 @@ fn proc_exe(pid: i64) -> Option<PathBuf> {
 ///
 /// `run --detach` must not report success while the init is still the forked
 /// runtime: callers read `/proc/<pid>/cmdline` or checkpoint right after it
-/// returns. Gives up when the process vanishes, its image becomes unreadable,
-/// or the deadline passes (an init that execs the very same binary).
+/// returns. Gives up when the process vanishes (`ENOENT`: gone, zombie) or the
+/// deadline passes (an init that execs the very same binary).
+///
+/// While `execve` runs the kernel holds `exec_update_lock`, so reading
+/// `/proc/<pid>/exe` can fail transiently (not `ENOENT`): keep waiting. Once the
+/// image has changed, `arg_start` of the new mm is set slightly later, so also
+/// wait for a non-empty `cmdline` (short bound: an init may legitimately have
+/// none).
 #[cfg(target_os = "linux")]
 fn wait_for_exec(pid: i64, before: &Path) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline {
-        match proc_exe(pid) {
-            Some(now) if now == before => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+    use std::time::{Duration, Instant};
+
+    let step = Duration::from_millis(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(now) if now != before => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(step);
+    }
+    let cmdline_deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < cmdline_deadline {
+        match fs::read(format!("/proc/{pid}/cmdline")) {
+            Ok(c) if c.is_empty() => std::thread::sleep(step),
             _ => return,
         }
     }
