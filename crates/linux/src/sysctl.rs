@@ -151,6 +151,10 @@ pub fn set_sysctl(
     hostname: Option<&str>,
     domainname: Option<&str>,
 ) -> Result<(), SysctlError> {
+    if sysctl.is_empty() {
+        return Ok(());
+    }
+    let dirfd = open_proc_sys()?;
     for (key, value) in sysctl {
         // C: null key/value in the document → EINVAL.
         if key.is_empty() {
@@ -158,19 +162,89 @@ pub fn set_sysctl(
         }
         let rel = sysctl_to_rel_path(key)?;
         validate_sysctl(key, value, &rel, namespaces_created, hostname, domainname)?;
-        let path = format!("/proc/sys/{rel}");
-        fs::write(&path, value).map_err(|e| {
-            let errno = e.raw_os_error().unwrap_or(0);
-            let msg = crun_utils::errno_message(errno);
-            if let Some(reason) = sysctl_error_reason(key, namespaces_created, errno) {
-                // C: `write to `/proc/sys/%s` (%s)`.
-                SysctlError::Message(format!("write to `/proc/sys/{rel}` ({reason}): {msg}"))
-            } else {
-                SysctlError::Message(format!("write to `/proc/sys/{rel}`: {msg}"))
-            }
-        })?;
+        write_sysctl(&dirfd, key, &rel, value, namespaces_created)?;
     }
     Ok(())
+}
+
+/// C `libcrun_open_proc_file(container, "sys", O_DIRECTORY | O_PATH)`: a
+/// `/proc/sys` fd verified to be on procfs.
+#[cfg(target_os = "linux")]
+fn open_proc_sys() -> Result<std::os::fd::OwnedFd, SysctlError> {
+    use libcrun_sys::rustix::fs::OFlags;
+
+    let open_error = |e: libcrun_sys::rustix::io::Errno| {
+        SysctlError::Message(format!(
+            "open `/proc/sys`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    };
+    let fd =
+        libcrun_sys::open_proc_file("sys", OFlags::DIRECTORY | OFlags::PATH).map_err(open_error)?;
+    libcrun_sys::check_proc_super_magic(&fd)
+        .map_err(|_| SysctlError::Message("`/proc/sys` is not on a procfs".into()))?;
+    Ok(fd)
+}
+
+/// Write one sysctl relative to the verified `/proc/sys` fd. `rel` was
+/// validated (no leading `/`, no `..`); the file must already exist.
+#[cfg(target_os = "linux")]
+fn write_sysctl(
+    dirfd: &std::os::fd::OwnedFd,
+    key: &str,
+    rel: &str,
+    value: &str,
+    namespaces_created: u64,
+) -> Result<(), SysctlError> {
+    use libcrun_sys::rustix::fs::{Mode, OFlags, openat};
+    use libcrun_sys::rustix::io::{Errno, write};
+
+    let fd = openat(
+        dirfd,
+        rel,
+        OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        SysctlError::Message(format!(
+            "open `/proc/sys/{rel}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let write_error = |errno: i32| {
+        let msg = crun_utils::errno_message(errno);
+        match sysctl_error_reason(key, namespaces_created, errno) {
+            // C: `write to `/proc/sys/%s` (%s)`.
+            Some(reason) => {
+                SysctlError::Message(format!("write to `/proc/sys/{rel}` ({reason}): {msg}"))
+            }
+            None => SysctlError::Message(format!("write to `/proc/sys/{rel}`: {msg}")),
+        }
+    };
+    // C: a single TEMP_FAILURE_RETRY write; procfs takes the value at once.
+    loop {
+        match write(&fd, value.as_bytes()) {
+            Ok(_) => return Ok(()),
+            Err(e) if e == Errno::INTR => continue,
+            Err(e) => return Err(write_error(e.raw_os_error())),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_proc_sys() -> Result<std::os::fd::OwnedFd, SysctlError> {
+    Err(SysctlError::Message("sysctl requires Linux".into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_sysctl(
+    _dirfd: &std::os::fd::OwnedFd,
+    _key: &str,
+    _rel: &str,
+    _value: &str,
+    _namespaces_created: u64,
+) -> Result<(), SysctlError> {
+    Err(SysctlError::Message("sysctl requires Linux".into()))
 }
 
 /// Write `process.oomScoreAdj` to `/proc/self/oom_score_adj`.
