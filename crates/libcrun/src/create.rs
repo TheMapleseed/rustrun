@@ -2116,6 +2116,17 @@ fn create_linux(
                 // NEWUSER (EPERM). Prewarm while still in the initial userns so
                 // the fd survives unshare (silent bind_failed on failure — b134).
                 let mut mask_state = MaskDirState::default();
+                mask_state.set_mount_label(
+                    prepared
+                        .container
+                        .spec
+                        .linux
+                        .as_ref()
+                        .and_then(|l| l.mount_label.as_deref()),
+                    crate::annotations::mount_context_type(
+                        prepared.container.spec.annotations.as_ref(),
+                    ),
+                );
                 if let Ok(empty) = ctx.store().ensure_shared_empty_directory() {
                     let _ = mask_state.prewarm_shared_empty_dir(&empty);
                 }

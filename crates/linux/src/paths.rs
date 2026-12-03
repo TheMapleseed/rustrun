@@ -4,11 +4,9 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
-use crate::mount::{MountError, mount_bind, mount_fs};
+use crate::mount::{MountError, mount_fs};
 #[cfg(target_os = "linux")]
 use crate::mount_flags::{ParsedMountOptions, ms};
 
@@ -34,12 +32,6 @@ impl From<MountError> for PathsError {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn join_rootfs(rootfs: &Path, rel: &str) -> PathBuf {
-    let rel = crun_utils::consume_slashes(rel);
-    rootfs.join(rel)
-}
-
 /// C `maskdir_*` private_data fields for masked-directory reuse.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
@@ -48,6 +40,8 @@ pub struct MaskDirState {
     bind_failed: bool,
     move_failed: bool,
     warned: bool,
+    mount_label: Option<String>,
+    context_type: Option<String>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -56,8 +50,34 @@ pub struct MaskDirState {
     _private: (),
 }
 
+#[cfg(not(target_os = "linux"))]
+impl MaskDirState {
+    /// `linux.mountLabel` and `run.oci.mount_context_type` for the masked
+    /// directory tmpfs (no-op off Linux).
+    pub fn set_mount_label(&mut self, _label: Option<&str>, _context_type: Option<&str>) {}
+}
+
 #[cfg(target_os = "linux")]
 impl MaskDirState {
+    /// `linux.mountLabel` and `run.oci.mount_context_type` for the masked
+    /// directory tmpfs (C `do_mount` with `LABEL_MOUNT`).
+    pub fn set_mount_label(&mut self, label: Option<&str>, context_type: Option<&str>) {
+        self.mount_label = label.filter(|l| !l.is_empty()).map(str::to_string);
+        self.context_type = context_type.filter(|c| !c.is_empty()).map(str::to_string);
+    }
+
+    /// `(context key, label)` for an SELinux-labelled tmpfs, when a label is
+    /// configured and SELinux is enabled.
+    fn tmpfs_label(&self) -> (Option<&str>, Option<&str>) {
+        match self.mount_label.as_deref() {
+            Some(label) if crate::lsm::is_selinux_enabled() => (
+                Some(self.context_type.as_deref().unwrap_or("context")),
+                Some(label),
+            ),
+            _ => (None, None),
+        }
+    }
+
     fn warn_tmpfs_fallback_once(&mut self, reason: &str) {
         if !self.warned {
             // C `libcrun_warning` — once per container.
@@ -138,7 +158,7 @@ pub fn mask_path_with_state(
     rel_path: &str,
     state: &mut MaskDirState,
 ) -> Result<(), PathsError> {
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
 
     use libcrun_sys::rustix::fs::{FileType, Mode, OFlags, fstat, open};
     use libcrun_sys::rustix::io::Errno;
@@ -199,10 +219,8 @@ pub fn mask_path_with_state(
         PathsError::Message(format!("cannot stat `{rel}`: {msg}"))
     })?;
     if FileType::from_raw_mode(mode) != FileType::Directory {
-        return mask_file_path_fd(pathfd, rel);
+        return mask_file_path_fd(&rootfs_fd, rootfs_s.as_ref(), pathfd, rel);
     }
-
-    let dest = join_rootfs(rootfs, rel).to_string_lossy().into_owned();
 
     // C `mount_masked_dir`: try shared empty dir move_mount, else tmpfs.
     if let Some(mask_fd) = state.maskdir_fd.take() {
@@ -252,13 +270,43 @@ pub fn mask_path_with_state(
         state.warn_tmpfs_fallback_once(&format!("move mount masked dir `{rel}`: {errno}"));
     }
 
-    // C tmpfs fallback: nr_blocks=1,nr_inodes=1, then cache if empty RO.
-    let opts = ParsedMountOptions {
-        flags: ms::RDONLY,
-        data: vec!["nr_blocks=1".into(), "nr_inodes=1".into()],
-        ..ParsedMountOptions::default()
-    };
-    mount_fs("tmpfs", &dest, "tmpfs", &opts)?;
+    // C tmpfs fallback (`do_mount` on `pathfd`, LABEL_MOUNT):
+    // nr_blocks=1,nr_inodes=1, read-only, then cache if empty RO.
+    let data = vec!["nr_blocks=1".to_string(), "nr_inodes=1".to_string()];
+    let (ctx_key, ctx_val) = state.tmpfs_label();
+    let moved = libcrun_sys::fsopen_mount_with_data("tmpfs", None, ctx_key, ctx_val, &data)
+        .ok()
+        .is_some_and(|tmpfs| {
+            crate::remount::do_mount_setattr(false, rel, tmpfs.as_fd(), 0, ms::RDONLY).is_ok()
+                && move_mount(
+                    tmpfs.as_fd(),
+                    "",
+                    pathfd.as_fd(),
+                    "",
+                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH
+                        | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+                )
+                .is_ok()
+        });
+    if !moved {
+        let mut data = data;
+        if let (Some(key), Some(label)) = (ctx_key, ctx_val) {
+            let joined = data.join(",");
+            data = vec![crate::lsm::add_selinux_mount_label(
+                Some(&joined),
+                Some(label),
+                key,
+            )];
+        }
+        let opts = ParsedMountOptions {
+            flags: ms::RDONLY,
+            data,
+            ..ParsedMountOptions::default()
+        };
+        let target = format!("/proc/self/fd/{}", pathfd.as_raw_fd());
+        mount_fs("tmpfs", &target, "tmpfs", &opts)
+            .map_err(|e| PathsError::Message(format!("mask directory `/{rel}`: {e}")))?;
+    }
 
     // C `get_bind_mount(rootfsfd, rel_path, …)` to reuse the tmpfs.
     if !state.move_failed
@@ -280,11 +328,66 @@ pub fn mask_path_with_state(
     Ok(())
 }
 
+/// Bind `source` onto `pathfd` with `mount(2)`, then make it private and
+/// remount it with `remount_flags` through a fresh in-root fd, because
+/// `pathfd` is now underneath the new mount (C `do_mount` with a target fd:
+/// `open_mount_target` + `do_remount`).
+#[cfg(target_os = "linux")]
+fn bind_onto_fd_and_remount(
+    rootfs_fd: &OwnedFd,
+    rootfs_s: &str,
+    rel: &str,
+    source: &str,
+    pathfd: &OwnedFd,
+    recursive: bool,
+    remount_flags: u64,
+) -> Result<(), PathsError> {
+    use std::os::fd::AsRawFd;
+
+    use libcrun_sys::rustix::fs::{Mode, OFlags};
+    use libcrun_sys::rustix::mount::{self, MountPropagationFlags};
+
+    let target = format!("/proc/self/fd/{}", pathfd.as_raw_fd());
+    let bound = if recursive {
+        mount::mount_bind_recursive(source, target.as_str())
+    } else {
+        mount::mount_bind(source, target.as_str())
+    };
+    bound.map_err(|e| {
+        PathsError::Message(format!(
+            "mount `{source}` to `/{rel}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let newfd = crun_utils::safe_openat(
+        rootfs_fd,
+        Some(rootfs_s),
+        rel,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| PathsError::Message(format!("open mount target `/{rel}`: {e}")))?;
+    let via = format!("/proc/self/fd/{}", newfd.as_raw_fd());
+    mount::mount_change(via.as_str(), MountPropagationFlags::PRIVATE).map_err(|e| {
+        PathsError::Message(format!(
+            "mount `/{rel}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    crate::remount::do_remount(Some(&newfd), rel, ms::BIND | ms::REMOUNT | remount_flags)?;
+    Ok(())
+}
+
 /// C file-mask branch: O_PATH `/dev/null` + ensure_dev_null + open_tree/move_mount.
 ///
 /// `pathfd` is the already-opened masked target (C passes the same O_PATH fd).
 #[cfg(target_os = "linux")]
-fn mask_file_path_fd(pathfd: OwnedFd, rel_path: &str) -> Result<(), PathsError> {
+fn mask_file_path_fd(
+    rootfs_fd: &OwnedFd,
+    rootfs_s: &str,
+    pathfd: OwnedFd,
+    rel_path: &str,
+) -> Result<(), PathsError> {
     use std::os::fd::{AsFd, AsRawFd};
 
     use libcrun_sys::rustix::fs::{Mode, OFlags, open};
@@ -314,16 +417,16 @@ fn mask_file_path_fd(pathfd: OwnedFd, rel_path: &str) -> Result<(), PathsError> 
 
     // Classic fallback via `/proc/self/fd/N` (C `get_proc_self_fd_path`).
     let null_path = format!("/proc/self/fd/{}", nullfd.as_raw_fd());
-    let dest = format!("/proc/self/fd/{}", pathfd.as_raw_fd());
-    let opts = ParsedMountOptions {
-        flags: ms::BIND | ms::RDONLY | ms::PRIVATE | ms::NOSUID,
-        ..ParsedMountOptions::default()
-    };
-    mount_bind(&null_path, &dest, &opts).map_err(|e| {
-        // Underlying mount already carries C strerror; keep mask context.
-        PathsError::Message(format!("mask file `{rel_path}`: {e}"))
-    })?;
-    Ok(())
+    bind_onto_fd_and_remount(
+        rootfs_fd,
+        rootfs_s,
+        rel_path,
+        &null_path,
+        &pathfd,
+        false,
+        ms::RDONLY | ms::NOSUID,
+    )
+    .map_err(|e| PathsError::Message(format!("mask file `{rel_path}`: {e}")))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -399,11 +502,13 @@ pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
 
     // C keep_flags: OR raw `sfs.f_flags` (not the filtered helper — that adds
     // STRICTATIME and drops bits the inherit tests expect), strip MS_REMOUNT.
-    let mut inherit = 0u64;
-    if let Ok(sfs) = fstatfs(pathfd.as_fd()) {
-        inherit = sfs.f_flags as u64;
-    }
-    inherit &= !ms::REMOUNT;
+    let sfs = fstatfs(pathfd.as_fd()).map_err(|e| {
+        PathsError::Message(format!(
+            "fstatfs `{rel}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let inherit = (sfs.f_flags as u64) & !ms::REMOUNT;
 
     let via = format!("/proc/self/fd/{}", pathfd.as_raw_fd());
     match crate::mount::get_bind_mount(None, &via, true, true, false, ms::PRIVATE) {
@@ -432,21 +537,19 @@ pub fn readonly_path(rootfs: &Path, rel_path: &str) -> Result<(), PathsError> {
         }
     }
 
-    // Classic fallback: bind then remount RO (never put propagation bits in remount).
-    let dest = via;
-    let bind = ParsedMountOptions {
-        flags: ms::BIND | ms::REC,
-        propagation: ms::PRIVATE,
-        ..ParsedMountOptions::default()
-    };
-    mount_bind(&dest, &dest, &bind)?;
-    let ro = ParsedMountOptions {
-        flags: ms::BIND | ms::REMOUNT | ms::RDONLY | inherit,
-        has_flag_options: true,
-        ..ParsedMountOptions::default()
-    };
-    mount_bind(&dest, &dest, &ro)?;
-    Ok(())
+    // Classic fallback: recursive bind of the path onto itself, then remount
+    // RO (never put propagation bits in the remount).
+    let remount_flags = (ms::RDONLY | inherit)
+        & !(ms::BIND | ms::REC | ms::PRIVATE | ms::SHARED | ms::SLAVE | ms::UNBINDABLE);
+    bind_onto_fd_and_remount(
+        &rootfs_fd,
+        rootfs_s.as_ref(),
+        rel,
+        &via,
+        &pathfd,
+        true,
+        remount_flags,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
