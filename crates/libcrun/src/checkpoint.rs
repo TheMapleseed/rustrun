@@ -3,6 +3,7 @@
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::Read;
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -163,7 +164,12 @@ impl RuntimeContext {
         append_masked_path_mounts(&container, &store, &mut external_mounts)?;
         let prepare_mounts = collect_prepare_mounts(&container, &bundle);
         let post_restore = restrict_mounts_hook(&container);
-        let inherit_fds = collect_namespace_inherit_fds(&container)?;
+        // `criu swrk` inherits these by number; they stay open until it returns.
+        let namespace_fds = collect_namespace_inherit_fds(&container)?;
+        let inherit_fds = namespace_fds
+            .iter()
+            .map(|(fd, key)| (fd.as_raw_fd(), key.clone()))
+            .collect();
         let join_ns = collect_join_ns(&container)?;
         let config_file = resolve_criu_config_file(&container);
 
@@ -272,6 +278,7 @@ impl RuntimeContext {
             }
             (cgroup_rel, String::new(), pid)
         };
+        drop(namespace_fds);
 
         let starttime = read_pid_stat(i64::from(pid))
             .map(|s| {
@@ -834,9 +841,10 @@ fn append_masked_path_mounts(
     Ok(())
 }
 
-fn collect_namespace_inherit_fds(container: &Container) -> Result<Vec<(i32, String)>> {
+fn collect_namespace_inherit_fds(
+    container: &Container,
+) -> Result<Vec<(std::os::fd::OwnedFd, String)>> {
     use std::fs::OpenOptions;
-    use std::os::fd::IntoRawFd;
 
     let Some(linux) = container.spec.linux.as_ref() else {
         return Ok(Vec::new());
@@ -870,7 +878,7 @@ fn collect_namespace_inherit_fds(container: &Container) -> Result<Vec<(i32, Stri
                     crun_utils::errno_message(e.raw_os_error())
                 ))
             })?;
-        out.push((owned.into_raw_fd(), key.to_string()));
+        out.push((owned, key.to_string()));
     }
     Ok(out)
 }
