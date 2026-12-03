@@ -128,14 +128,29 @@ pub fn unpublish_ports(container_id: &str) {
     }
 }
 
-/// Whether a `nft -a list` line is one of `container_id`'s rules.
+/// Whether a `nft -a list` line is one of `container_id`'s rules: its
+/// comment must be exactly [`rule_comment`] for some port index, so the
+/// rules of `web-1` are not taken for those of `web`.
 fn is_rule_of(line: &str, container_id: &str) -> bool {
-    line.contains(&format!("rustrun-{container_id}-"))
+    let Some(comment) = line
+        .split_once("comment \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(comment, _)| comment)
+    else {
+        return false;
+    };
+    comment
+        .strip_prefix("rustrun-")
+        .and_then(|rest| rest.strip_prefix(container_id))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The handle `nft -a` prints at the end of a rule line (`… # handle 12`).
 fn rule_handle(line: &str) -> Option<&str> {
-    line.split("handle").nth(1)?.split_whitespace().next()
+    let (_, handle) = line.rsplit_once("# handle ")?;
+    let handle = handle.trim();
+    (!handle.is_empty() && handle.bytes().all(|b| b.is_ascii_digit())).then_some(handle)
 }
 
 #[cfg(test)]
@@ -154,5 +169,20 @@ mod tests {
             .filter_map(rule_handle)
             .collect();
         assert_eq!(handles, ["7"]);
+    }
+
+    #[test]
+    fn rules_of_a_longer_name_are_not_matched() {
+        let web_1 =
+            r#"tcp dport 9090 dnat ip to 10.89.0.4:80 comment "rustrun-web-1-0" # handle 11"#;
+        assert!(!is_rule_of(web_1, "web"));
+        assert!(is_rule_of(web_1, "web-1"));
+    }
+
+    #[test]
+    fn handle_is_read_from_the_end_of_the_line() {
+        let line = r#"tcp dport 80 dnat ip to 10.89.0.5:80 comment "rustrun-handle-0" # handle 13"#;
+        assert!(is_rule_of(line, "handle"));
+        assert_eq!(rule_handle(line), Some("13"));
     }
 }
