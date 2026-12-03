@@ -80,6 +80,7 @@ compile_commands.json
 # Rust / Cargo (workspace lockfile is committed)
 /target/
 /target-linux/
+/target-linux-*/
 /.cargo-docker/
 /rust-target/
 **/*.rs.bk
