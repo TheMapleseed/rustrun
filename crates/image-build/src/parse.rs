@@ -1,4 +1,5 @@
-//! Dockerfile / Containerfile subset parser (M7.4.1).
+//! Parser for the Dockerfile / Containerfile subset the builder runs.
+//! Unknown instructions parse as [`Instruction::Skip`].
 
 use std::path::PathBuf;
 
@@ -54,16 +55,11 @@ pub struct Dockerfile {
 }
 
 impl Dockerfile {
+    /// Parse `text`. Lines starting with `#` are comments; there are no
+    /// inline comments.
     pub fn parse(text: &str) -> Result<Self, ParseError> {
-        let lines = fold_continuations(text);
-        if lines
-            .iter()
-            .all(|(_, s)| s.is_empty() || s.starts_with('#'))
-        {
-            return Err(ParseError::Empty);
-        }
         let mut instructions = Vec::new();
-        for (line_no, raw) in lines {
+        for (line_no, raw) in fold_continuations(text) {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -77,24 +73,22 @@ impl Dockerfile {
     }
 }
 
+/// Join lines ending in a single `\` with the next one. Returns each logical
+/// line with the number of the physical line it starts on. A line ending in
+/// `\\` is not continued.
 fn fold_continuations(text: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut buf = String::new();
     let mut start_line = 1usize;
     for (idx, line) in text.lines().enumerate() {
-        let line_no = idx + 1;
-        let stripped = strip_line_comment_for_cont(line);
         if buf.is_empty() {
-            start_line = line_no;
+            start_line = idx + 1;
         }
-        let cont = stripped.ends_with('\\')
-            && !stripped.ends_with("\\\\")
-            && !is_escaped_trailing_backslash(stripped);
-        if cont {
-            buf.push_str(stripped.trim_end_matches('\\').trim_end());
+        if line.ends_with('\\') && !line.ends_with("\\\\") {
+            buf.push_str(line.trim_end_matches('\\').trim_end());
             buf.push(' ');
         } else {
-            buf.push_str(stripped);
+            buf.push_str(line);
             out.push((start_line, std::mem::take(&mut buf)));
         }
     }
@@ -104,34 +98,12 @@ fn fold_continuations(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-fn is_escaped_trailing_backslash(s: &str) -> bool {
-    // Odd number of trailing backslashes → last is escaped? Dockerfile uses
-    // single `\` for continuation; treat even count as literal ending.
-    let mut n = 0usize;
-    for c in s.chars().rev() {
-        if c == '\\' {
-            n += 1;
-        } else {
-            break;
-        }
-    }
-    n > 0 && n.is_multiple_of(2)
-}
-
-fn strip_line_comment_for_cont(line: &str) -> &str {
-    // Do not strip `#` inside quotes for v1; full comment handling is enough
-    // when `#` starts the line (handled later). Inline comments after
-    // instructions are uncommon in our subset.
-    line
-}
-
+/// Parse one non-empty, trimmed logical line.
 fn parse_instruction(line: usize, raw: &str) -> Result<Instruction, ParseError> {
-    let (kw, rest) = split_keyword(raw).ok_or_else(|| ParseError::Line {
-        line,
-        message: format!("cannot parse instruction: {raw}"),
-    })?;
-    let kw_up = kw.to_ascii_uppercase();
-    match kw_up.as_str() {
+    let (keyword, rest) = raw
+        .split_once(char::is_whitespace)
+        .map_or((raw, ""), |(keyword, rest)| (keyword, rest.trim_start()));
+    match keyword.to_ascii_uppercase().as_str() {
         "FROM" => parse_from(line, rest),
         "RUN" => Ok(Instruction::Run(rest.trim().to_string())),
         "COPY" => parse_copy_like(line, rest, true),
@@ -178,51 +150,31 @@ fn parse_instruction(line: usize, raw: &str) -> Result<Instruction, ParseError> 
     }
 }
 
-fn split_keyword(raw: &str) -> Option<(&str, &str)> {
-    let mut chars = raw.char_indices();
-    let start = chars.next()?.0;
-    let mut end = start;
-    for (i, c) in raw.char_indices() {
-        if c.is_whitespace() {
-            end = i;
-            break;
-        }
-        end = i + c.len_utf8();
-    }
-    if end == start {
-        return None;
-    }
-    let kw = &raw[start..end];
-    let rest = raw[end..].trim_start();
-    Some((kw, rest))
-}
-
+/// `FROM image [AS name]`.
 fn parse_from(line: usize, rest: &str) -> Result<Instruction, ParseError> {
     let parts = split_ws(rest);
-    if parts.is_empty() {
+    let Some(image) = parts.first().cloned() else {
         return Err(ParseError::Line {
             line,
             message: "FROM requires an image".into(),
         });
-    }
-    let image = parts[0].clone();
-    let mut as_name = None;
-    let mut i = 1;
-    while i < parts.len() {
-        if parts[i].eq_ignore_ascii_case("AS") {
-            as_name = Some(
-                parts
-                    .get(i + 1)
-                    .ok_or_else(|| ParseError::Line {
-                        line,
-                        message: "FROM ... AS requires a name".into(),
-                    })?
-                    .clone(),
-            );
-            break;
-        }
-        i += 1;
-    }
+    };
+    let after_image = &parts[1..];
+    let as_name = match after_image
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case("AS"))
+    {
+        Some(at) => Some(
+            after_image
+                .get(at + 1)
+                .cloned()
+                .ok_or_else(|| ParseError::Line {
+                    line,
+                    message: "FROM ... AS requires a name".into(),
+                })?,
+        ),
+        None => None,
+    };
     Ok(Instruction::From { image, as_name })
 }
 
@@ -284,12 +236,13 @@ fn parse_arg(line: usize, rest: &str) -> Result<Instruction, ParseError> {
     }
 }
 
+/// `ENV` / `LABEL` pairs: `KEY=VAL KEY2=VAL2`, or the legacy `KEY rest of
+/// line` for one pair. Values are not unquoted.
 fn parse_env(rest: &str) -> Result<Vec<(String, String)>, ParseError> {
     let rest = rest.trim();
     if rest.is_empty() {
         return Ok(Vec::new());
     }
-    // KEY=VAL KEY2=VAL2 form (also KEY VAL for single pair).
     if !rest.contains('=') {
         let mut parts = split_ws(rest);
         if parts.len() >= 2 {
@@ -308,6 +261,7 @@ fn parse_env(rest: &str) -> Result<Vec<(String, String)>, ParseError> {
     Ok(out)
 }
 
+/// Exec form (`["a", "b"]`) as is; shell form as `/bin/sh -c "<text>"`.
 fn parse_json_or_shell(rest: &str) -> Vec<String> {
     let rest = rest.trim();
     if rest.starts_with('[')
@@ -315,7 +269,6 @@ fn parse_json_or_shell(rest: &str) -> Vec<String> {
     {
         return v;
     }
-    // shell form → `/bin/sh -c …`
     vec!["/bin/sh".into(), "-c".into(), rest.to_string()]
 }
 
@@ -351,6 +304,24 @@ CMD ["/app/run"]
         assert!(matches!(&df.instructions[1], Instruction::Run(s) if s.contains("echo hello")));
         assert!(matches!(&df.instructions[2], Instruction::Env(e) if e.len() == 2));
         assert!(matches!(&df.instructions[5], Instruction::Cmd(c) if c == &["/app/run"]));
+    }
+
+    #[test]
+    fn continuations_and_comments() {
+        let df = Dockerfile::parse("# c\nFROM a\nRUN x \\\n  y\nRUN z\\\\\nRUN w\n").unwrap();
+        assert_eq!(
+            df.instructions[1..],
+            [
+                Instruction::Run("x   y".into()),
+                Instruction::Run("z\\\\".into()),
+                Instruction::Run("w".into()),
+            ]
+        );
+        assert_eq!(Dockerfile::parse("# only\n\n"), Err(ParseError::Empty));
+        assert!(matches!(
+            Dockerfile::parse("FROM a AS"),
+            Err(ParseError::Line { line: 1, .. })
+        ));
     }
 
     #[test]
