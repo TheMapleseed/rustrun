@@ -2735,18 +2735,16 @@ fn create_linux(
                     // the container root takes over so `/proc/self/fd` cannot
                     // reach the old tree after pivot/chroot/move_root.
                     close_old_root_fd(mount_opts.old_root_fd);
-                    // OPEN_TREE setns already made rootfs `/`. host_mntns:
-                    // chroot. `--no-pivot`: C move_root (chroot in a userns).
-                    // Else pivot (userns: chroot only if the kernel refuses
-                    // it, so the container can still create nested userns).
+                    // C `libcrun_finalize_mounts`: OPEN_TREE setns already
+                    // made rootfs `/`; without a mount namespace chroot;
+                    // `--no-pivot` uses move_root; otherwise pivot_root, whose
+                    // failure is fatal.
                     let mode = if host_root_switched {
                         PivotMode::None
-                    } else if host_mntns || (in_userns && no_pivot) {
+                    } else if host_mntns {
                         PivotMode::Chroot
                     } else if no_pivot {
                         PivotMode::MoveRoot
-                    } else if in_userns {
-                        PivotMode::PivotOrChroot
                     } else {
                         PivotMode::Pivot
                     };

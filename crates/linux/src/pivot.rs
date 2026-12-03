@@ -24,24 +24,20 @@ pub enum PivotMode {
     Pivot,
     /// C `--no-pivot`: `MS_MOVE` + `chroot` (requires a private mount namespace).
     MoveRoot,
-    /// Plain `chroot` (no mount ns, or `--no-pivot` inside a user namespace).
+    /// Plain `chroot` (no private mount namespace).
     Chroot,
-    /// `pivot_root` like C, falling back to `chroot` only when the kernel
-    /// refuses the pivot (`EINVAL` / `EPERM`, e.g. nested Docker or OrbStack
-    /// where the rootfs is not a movable mount). A chrooted process cannot
-    /// create a user namespace later, so the pivot is preferred.
-    PivotOrChroot,
     /// OPEN_TREE_NAMESPACE `setns` already made rootfs `/` — only `chdir("/")`.
     None,
 }
 
-/// Enter `rootfs` as the new `/`.
+/// Enter `rootfs` as the new `/` from inside a private mount namespace
+/// (C `do_pivot`, or `move_root` for `--no-pivot`).
 #[cfg(target_os = "linux")]
 pub fn do_pivot_root(rootfs: &Path, no_pivot: bool) -> Result<(), PivotError> {
     do_pivot_root_with_mode(
         rootfs,
         if no_pivot {
-            PivotMode::Chroot
+            PivotMode::MoveRoot
         } else {
             PivotMode::Pivot
         },
@@ -87,7 +83,7 @@ pub fn do_pivot_root_with_mode(rootfs: &Path, mode: PivotMode) -> Result<(), Piv
             return Ok(());
         }
         PivotMode::MoveRoot => return move_root(rootfs),
-        PivotMode::Pivot | PivotMode::PivotOrChroot => {}
+        PivotMode::Pivot => {}
     }
 
     let oldroot = open(
@@ -120,31 +116,12 @@ pub fn do_pivot_root_with_mode(rootfs: &Path, mode: PivotMode) -> Result<(), Piv
             crun_utils::errno_message(e.raw_os_error())
         ))
     })?;
-    if let Err(e) = pivot_root(".", ".") {
-        use libcrun_sys::rustix::io::Errno;
-        // A refused pivot changed nothing yet except the cwd, which is already
-        // the new root, so `chroot(".")` is a safe fallback.
-        if mode == PivotMode::PivotOrChroot && (e == Errno::INVAL || e == Errno::PERM) {
-            chroot(".").map_err(|e| {
-                PivotError::Message(format!(
-                    "chroot to `{rootfs_s}`: {}",
-                    crun_utils::errno_message(e.raw_os_error())
-                ))
-            })?;
-            chdir("/").map_err(|e| {
-                PivotError::Message(format!(
-                    "chdir to `{rootfs_s}`: {}",
-                    crun_utils::errno_message(e.raw_os_error())
-                ))
-            })?;
-            reopen_dev_null()?;
-            return Ok(());
-        }
-        return Err(PivotError::Message(format!(
+    pivot_root(".", ".").map_err(|e| {
+        PivotError::Message(format!(
             "pivot_root: {}",
             crun_utils::errno_message(e.raw_os_error())
-        )));
-    }
+        ))
+    })?;
     fchdir(oldroot.as_fd()).map_err(|e| {
         PivotError::Message(format!(
             "fchdir `{rootfs_s}`: {}",
@@ -212,17 +189,12 @@ fn move_root(rootfs: &Path) -> Result<(), PivotError> {
     umount_or_hide("/sys")?;
     umount_or_hide("/proc")?;
 
-    match mount_move(".", "/") {
-        Ok(()) => {}
-        Err(_) => {
-            mount_move(rootfs, "/").map_err(|e| {
-                PivotError::Message(format!(
-                    "mount MS_MOVE to `/`: {}",
-                    crun_utils::errno_message(e.raw_os_error())
-                ))
-            })?;
-        }
-    }
+    mount_move(rootfs, "/").map_err(|e| {
+        PivotError::Message(format!(
+            "mount MS_MOVE to `/`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
 
     chroot(".").map_err(|e| {
         PivotError::Message(format!(
@@ -248,13 +220,24 @@ fn umount_or_hide(target: &str) -> Result<(), PivotError> {
 
     match unmount(target, UnmountFlags::DETACH) {
         Ok(()) => Ok(()),
-        Err(e) if e == Errno::INVAL => {
-            let data = c"size=0k";
-            mount("tmpfs", target, "tmpfs", MountFlags::empty(), Some(data))
-                .map_err(|e2| PivotError::Message(format!("hide `{target}` with tmpfs: {e2}")))?;
+        // A locked mount cannot be detached: hide it under an empty tmpfs.
+        Err(e)
+            if e == Errno::INVAL
+                && mount(
+                    "tmpfs",
+                    target,
+                    "tmpfs",
+                    MountFlags::empty(),
+                    Some(c"size=0k"),
+                )
+                .is_ok() =>
+        {
             Ok(())
         }
-        Err(_) => Ok(()),
+        Err(e) => Err(PivotError::Message(format!(
+            "umount `{target}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))),
     }
 }
 
