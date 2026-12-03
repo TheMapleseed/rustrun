@@ -1345,6 +1345,76 @@ s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
 **kept on purpose** (frozen suite, bindings, examples). Do not delete as
 “replaced C.”
 
+### Vendored crates (kept on purpose; do not delete)
+
+Third-party Rust crates carried in `third_party/` because the published
+release cannot be used as is. Each one is built in place of the crates.io
+copy. Remove a vendored crate only when the condition in its entry is met,
+and then delete the matching `Cargo.toml` wiring and this entry in the same
+commit.
+
+- **`third_party/rust-criu`** (checkpoint-restore/rust-criu 0.6.1 plus
+  additions, MIT). Wired as a path dependency of `crates/criu`. Upstream
+  lacks the RPC options crun needs (network_lock, tcp_close, pre_dump, lsm,
+  join_ns, config_file, feature checks); the vendored copy also carries the
+  fd/process-lifetime fixes and restore-pid change from `748074ee`. Remove
+  only if upstream gains all of that.
+- **`third_party/proc-macro-error2`** (GnomedDev/proc-macro-error-2 2.0.1,
+  MIT OR Apache-2.0). Wired through `[patch.crates-io]` in the root
+  `Cargo.toml` and listed in `[workspace] exclude`, so it keeps its own lints
+  and is not a workspace member.
+  - **Why:** only the optional `wasmer` feature uses it (`wasmer` 7.5 →
+    `wasmer-derive` 7.5 → `proc-macro-error2`; all three are the newest
+    releases). 2.0.1 re-exports a private `extern crate proc_macro`
+    (`pub use proc_macro;` in `__export`), which hits
+    `pub_use_of_private_extern_crate` (E0365, rust-lang/rust#127909). That
+    lint is deny-by-default: on Rust 1.100 the crate fails to compile as
+    local code, and as a registry dependency (lints capped) every
+    `--features wasmer` build printed a future-incompatibility warning that
+    a later Rust turns into a hard error. Upstream `main` (last commit after
+    2.0.1: a changelog typo fix) has no fix.
+  - **Source:** the published `proc-macro-error2-2.0.1.crate` from
+    static.crates.io, sha256
+    `11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802`,
+    the checksum the lock file had recorded for the registry copy. It was
+    published from upstream commit `9b129234`, and its `src/` is identical
+    to upstream `main` (`b02d79c`). Copied: `src/`,
+    `LICENSE-APACHE`, `LICENSE-MIT`, `README.md`, `CHANGELOG.md`. Not copied:
+    `tests/` (they need upstream's unpublished `test-crate` path crate and
+    `trybuild`), `.github/`, `.gitignore`, `.cargo_vcs_info.json`,
+    `Cargo.toml.orig`.
+  - **Changes** (only `src/lib.rs` and `Cargo.toml` differ from the
+    published crate):
+    - `extern crate proc_macro;` → `pub extern crate proc_macro;` (the fix
+      the compiler suggests; it also makes `proc_macro` reachable at the
+      crate root, which is harmless).
+    - Edition 2021 → 2024, `rust-version` 1.61 → 1.99 (the workspace
+      minimum; it also matches the repository `clippy.toml` MSRV), and
+      `publish = false`.
+    - Crate-level docs: the bodies of the two `- ` lists are indented by
+      two spaces instead of four (clippy `doc_overindented_list_items`, 16
+      warnings). Whitespace only.
+    - `Cargo.toml` rewritten from the original manifest: the `[lints]`
+      section is kept; dev-dependencies keep only `syn` with `full` (needed
+      by a doctest); `test-crate` and `trybuild` are dropped with the
+      tests.
+  - **Verification:**
+    - Upstream's full test suite (cloned repository, `test-crate`
+      included) on Rust 1.100: unmodified it fails to compile with E0365;
+      with the fix and edition 2024 it passes (the 6 trybuild UI snapshot
+      tests are `#[ignore]` unless `cfg(run_ui_tests)`).
+    - In `third_party/proc-macro-error2`: `cargo test` (doctests: 2
+      passed, 6 ignored) and `cargo clippy --all-targets -- -D warnings`
+      are clean.
+    - `cargo clippy -p rustrun --features seccomp,wasmer -- -D warnings`
+      is clean with no future-incompatibility report, and the workspace
+      clippy runs are unchanged.
+  - **Remove when:** a proc-macro-error2 release fixes the re-export, or
+    `wasmer-derive` stops depending on it. Then delete the directory, the
+    `[patch.crates-io]` entry and the `exclude` item, run `cargo update -p
+    proc-macro-error2`, and check that a `--features wasmer` build prints
+    no future-incompatibility report.
+
 ### M6 residual policy (no new FFI / no new `unsafe` in business crates)
 
 | Residual | Pure-Rust approach | Status |

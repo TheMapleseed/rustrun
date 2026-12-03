@@ -20,7 +20,8 @@ members = [
     "crates/net",
 ]
 # Existing out-of-tree plugin; keep independent of the conversion workspace.
-exclude = ["contrib/seccomp-notify-plugin-rust"]
+# Vendored third-party crates keep their own lints (see [patch.crates-io]).
+exclude = ["contrib/seccomp-notify-plugin-rust", "third_party/proc-macro-error2"]
 
 [workspace.package]
 edition = "2024"
@@ -40,3 +41,9 @@ panic = "abort"
 panic = "abort"
 lto = true
 codegen-units = 1
+
+# proc-macro-error2 2.0.1 (latest; via wasmer-derive) re-exports a private
+# `extern crate proc_macro`, a deny-by-default future-incompat error. Remove
+# once a fixed release is out. See RUST_CONVERSION_TODO.md "Vendored crates".
+[patch.crates-io]
+proc-macro-error2 = { path = "third_party/proc-macro-error2" }
