@@ -51,7 +51,7 @@ impl RegistryClient {
             registries.insecure.push("*".into());
         }
         Self {
-            agent: ureq::AgentBuilder::new().build(),
+            agent: new_agent(),
             auth,
             insecure,
             registries,
@@ -60,7 +60,7 @@ impl RegistryClient {
 
     pub fn from_config(auth: AuthConfig, registries: RegistriesConfig) -> Self {
         Self {
-            agent: ureq::AgentBuilder::new().build(),
+            agent: new_agent(),
             auth,
             insecure: false,
             registries,
@@ -257,41 +257,40 @@ impl RegistryClient {
         url: &str,
         accept: &str,
     ) -> Result<(Vec<u8>, Option<ContentDigest>, String), RegistryError> {
-        let mut req = self.agent.get(url).set("Accept", accept);
+        let mut req = self.agent.get(url).header("Accept", accept);
         if let Some((u, p)) = &self.auth.basic {
-            req = req.set("Authorization", &basic_header(u, p));
+            req = req.header("Authorization", basic_header(u, p));
         }
 
-        let resp = match req.call() {
-            Ok(r) => r,
-            Err(ureq::Error::Status(401, resp)) => {
-                let www = resp.header("www-authenticate").unwrap_or("").to_string();
-                let challenge = parse_www_authenticate(&www);
-                let token = fetch_bearer_token(&self.agent, &challenge, self.auth.basic.as_ref())?;
-                let req2 = self
-                    .agent
-                    .get(url)
-                    .set("Accept", accept)
-                    .set("Authorization", &format!("Bearer {token}"));
-                req2.call().map_err(RegistryError::from_ureq)?
-            }
-            Err(e) => return Err(RegistryError::from_ureq(e)),
+        let resp = req.call().map_err(RegistryError::from_ureq)?;
+        let resp = if resp.status() == ureq::http::StatusCode::UNAUTHORIZED {
+            let www = header_str(&resp, "www-authenticate").unwrap_or("");
+            let challenge = parse_www_authenticate(www);
+            let token = fetch_bearer_token(&self.agent, &challenge, self.auth.basic.as_ref())?;
+            self.agent
+                .get(url)
+                .header("Accept", accept)
+                .header("Authorization", format!("Bearer {token}"))
+                .call()
+                .map_err(RegistryError::from_ureq)?
+        } else {
+            resp
         };
+        let mut resp = RegistryError::check_status(resp)?;
 
-        let media_type = resp
-            .header("content-type")
+        let media_type = header_str(&resp, "content-type")
             .unwrap_or("application/octet-stream")
             .split(';')
             .next()
             .unwrap_or("application/octet-stream")
             .trim()
             .to_string();
-        let docker_digest = resp
-            .header("docker-content-digest")
-            .and_then(|s| ContentDigest::parse(s).ok());
+        let docker_digest =
+            header_str(&resp, "docker-content-digest").and_then(|s| ContentDigest::parse(s).ok());
 
         let mut bytes = Vec::new();
-        resp.into_reader()
+        resp.body_mut()
+            .as_reader()
             .read_to_end(&mut bytes)
             .map_err(|e| RegistryError::Http(e.to_string()))?;
 
@@ -345,6 +344,19 @@ struct Platform {
     os: String,
     #[serde(default)]
     variant: Option<String>,
+}
+
+/// HTTP agent for registry traffic. Error statuses come back as responses so
+/// a 401 challenge and error bodies can be read; `check_status` rejects them.
+fn new_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+fn header_str<'a>(resp: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
 fn is_index(media_type: &str) -> bool {

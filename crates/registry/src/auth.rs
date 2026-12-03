@@ -59,12 +59,12 @@ pub(crate) fn fetch_bearer_token(
 
     let mut req = agent.get(&url);
     if let Some((user, pass)) = basic {
-        let token = B64.encode(format!("{user}:{pass}"));
-        req = req.set("Authorization", &format!("Basic {token}"));
+        req = req.header("Authorization", basic_header(user, pass));
     }
     let resp = req.call().map_err(RegistryError::from_ureq)?;
-    let body: TokenResponse = resp
-        .into_json()
+    let body: TokenResponse = RegistryError::check_status(resp)?
+        .body_mut()
+        .read_json()
         .map_err(|e| RegistryError::Msg(e.to_string()))?;
     body.token
         .or(body.access_token)
