@@ -21,6 +21,10 @@ pub const MEDIA_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 /// back to a legacy schema.
 const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json";
 
+/// Largest manifest accepted. The OCI distribution spec expects manifests up
+/// to 4 MiB to work; anything bigger is refused rather than read into memory.
+const MAX_MANIFEST_BYTES: u64 = 4 << 20;
+
 /// Result of a successful pull into the local store.
 #[derive(Clone, Debug)]
 pub struct PullResult {
@@ -125,7 +129,7 @@ impl RegistryClient {
         let config_digest = ContentDigest::parse(&manifest.config.digest)?;
         if !store.has_blob(&config_digest) {
             progress(&format!("Pulling config {config_digest}"));
-            self.fetch_blob(store, reference, &config_digest)?;
+            self.fetch_blob(store, reference, &config_digest, manifest.config.size)?;
         }
 
         let layer_count = manifest.layers.len();
@@ -137,7 +141,7 @@ impl RegistryClient {
                 progress(&format!("Layer {position}/{layer_count} {digest} (cached)"));
             } else {
                 progress(&format!("Pulling layer {position}/{layer_count} {digest}"));
-                self.fetch_blob(store, reference, &digest)?;
+                self.fetch_blob(store, reference, &digest, layer.size)?;
             }
             layer_digests.push(digest);
         }
@@ -178,7 +182,21 @@ impl RegistryClient {
 
         let url = self.url(reference, "manifests", &reference.reference());
         progress(&format!("GET {url}"));
-        let (bytes, claimed_digest, media_type) = self.get(&url, MANIFEST_ACCEPT)?;
+        let mut resp = self.get(&url, MANIFEST_ACCEPT)?;
+        let media_type = media_type(&resp);
+        let claimed_digest =
+            header_str(&resp, "docker-content-digest").and_then(|s| ContentDigest::parse(s).ok());
+        let mut bytes = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| RegistryError::Http(e.to_string()))?;
+        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(RegistryError::Msg(format!(
+                "manifest at {url} is larger than {MAX_MANIFEST_BYTES} bytes"
+            )));
+        }
         // A digest reference pins the content. Otherwise the registry's claim
         // is used, and only as far as the bytes really hash to it.
         let expected = reference.digest.clone().or(claimed_digest);
@@ -186,16 +204,27 @@ impl RegistryClient {
         Ok((bytes, digest, media_type))
     }
 
+    /// Stream blob `digest` from the registry into `store`. When the
+    /// descriptor gives a size, no more than that is downloaded and the blob
+    /// must be exactly that long.
     fn fetch_blob(
         &self,
         store: &ImageStore,
         reference: &Reference,
         digest: &ContentDigest,
+        size: Option<u64>,
     ) -> Result<(), RegistryError> {
         let url = self.url(reference, "blobs", &digest.as_str());
-        let (bytes, _, _) = self.get(&url, "*/*")?;
-        store.put_blob_bytes(Some(digest), &bytes)?;
-        Ok(())
+        let mut resp = self.get(&url, "*/*")?;
+        let limit = size.map_or(u64::MAX, |size| size.saturating_add(1));
+        let body = resp.body_mut().as_reader().take(limit);
+        let (_, written) = store.put_blob_reader(Some(digest), body)?;
+        match size {
+            Some(size) if size != written => Err(RegistryError::Msg(format!(
+                "blob {digest} is {written} bytes, its descriptor says {size}"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// `<scheme>://<host>/v2/<repository>/<kind>/<name>` for `reference`,
@@ -230,13 +259,13 @@ impl RegistryClient {
     }
 
     /// GET `url`, answering one bearer-token challenge if the registry
-    /// replies 401. Returns the body, the digest the registry claims for it
-    /// in `Docker-Content-Digest` (not verified here) and the media type.
+    /// replies 401. An error status becomes [`RegistryError::Status`]; the
+    /// body is left for the caller to read.
     fn get(
         &self,
         url: &str,
         accept: &str,
-    ) -> Result<(Vec<u8>, Option<ContentDigest>, String), RegistryError> {
+    ) -> Result<ureq::http::Response<ureq::Body>, RegistryError> {
         let mut request = self.agent.get(url).header("Accept", accept);
         if let Some((user, password)) = &self.auth.basic {
             request = request.header("Authorization", basic_header(user, password));
@@ -254,36 +283,24 @@ impl RegistryClient {
                 .call()
                 .map_err(RegistryError::from_ureq)?;
         }
-        let mut resp = RegistryError::check_status(resp)?;
-
-        let media_type = media_type(&resp);
-        let claimed_digest =
-            header_str(&resp, "docker-content-digest").and_then(|s| ContentDigest::parse(s).ok());
-        let mut bytes = Vec::new();
-        resp.body_mut()
-            .as_reader()
-            .read_to_end(&mut bytes)
-            .map_err(|e| RegistryError::Http(e.to_string()))?;
-        Ok((bytes, claimed_digest, media_type))
+        RegistryError::check_status(resp)
     }
 }
 
+/// The fields of an image manifest the pull uses; serde skips the rest.
 #[derive(Debug, Deserialize)]
 struct ImageManifest {
     config: Desc,
     layers: Vec<Desc>,
 }
 
+/// A blob descriptor in a manifest.
 #[derive(Debug, Deserialize)]
 struct Desc {
     digest: String,
+    /// Required by the OCI spec; optional here so old manifests still load.
     #[serde(default)]
-    #[allow(dead_code)]
-    #[serde(rename = "mediaType")]
-    media_type: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    size: Option<i64>,
+    size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,12 +313,6 @@ struct IndexManifest {
     digest: String,
     #[serde(default)]
     platform: Option<Platform>,
-    #[serde(rename = "mediaType")]
-    #[allow(dead_code)]
-    media_type: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    size: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -463,14 +474,23 @@ mod tests {
         }
     }
 
-    /// A one-config, no-layer image: its manifest, and routes serving the
-    /// manifest under `manifest_name` (a tag or digest) plus the config.
+    /// A one-config, no-layer image: its manifest digest, and routes serving
+    /// the manifest under `manifest_name` (a tag or digest) plus the config.
     fn image(manifest_name: impl Fn(&ContentDigest) -> String) -> (ContentDigest, Routes) {
+        image_declaring_config_size(manifest_name, |size| size)
+    }
+
+    /// [`image`] whose manifest declares the config's size as
+    /// `declared(real size)`.
+    fn image_declaring_config_size(
+        manifest_name: impl Fn(&ContentDigest) -> String,
+        declared: impl Fn(usize) -> usize,
+    ) -> (ContentDigest, Routes) {
         let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
         let config_digest = digest_of(&config);
         let manifest = format!(
             r#"{{"schemaVersion":2,"mediaType":"{MEDIA_OCI_MANIFEST}","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{config_digest}","size":{}}},"layers":[]}}"#,
-            config.len()
+            declared(config.len())
         )
         .into_bytes();
         let manifest_digest = digest_of(&manifest);
@@ -503,6 +523,31 @@ mod tests {
         let host = serve(routes);
         let pulled = pull(&format!("{host}/app:v1")).unwrap();
         assert_eq!(pulled.manifest_digest, manifest_digest);
+    }
+
+    #[test]
+    fn blob_must_match_its_descriptor_size() {
+        for declared in [|size: usize| size - 1, |size: usize| size + 5] {
+            let (_, routes) = image_declaring_config_size(|_| "v1".to_string(), declared);
+            let host = serve(routes);
+            assert!(pull(&format!("{host}/app:v1")).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_manifest_is_refused() {
+        let routes = HashMap::from([(
+            "/v2/app/manifests/v1".to_string(),
+            (
+                MEDIA_OCI_MANIFEST,
+                vec![b' '; MAX_MANIFEST_BYTES as usize + 1],
+            ),
+        )]);
+        let host = serve(routes);
+        match pull(&format!("{host}/app:v1")) {
+            Err(RegistryError::Msg(message)) => assert!(message.contains("larger than")),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
