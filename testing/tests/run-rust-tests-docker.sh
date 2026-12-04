@@ -57,6 +57,7 @@ docker run --rm --privileged --platform "$PLATFORM" ${tty_args[@]+"${tty_args[@]
   -e "CRUN_RS_FEATURES=$FEATURES" \
   -e "CRUN_TEST_PTY=${CRUN_TEST_PTY:-}" \
   -e "CRUN_ORACLE=${CRUN_ORACLE:-}" \
+  -e "CRUN_PREBUILT_RUSTRUN=${CRUN_PREBUILT_RUSTRUN:-}" \
   -e "CARGO_HOME=/src/.cargo-docker" \
   -e "CARGO_TARGET_DIR=/src/target-linux-amd64" \
   "$IMAGE" \
