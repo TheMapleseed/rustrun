@@ -186,6 +186,9 @@ pub fn get_cgroup_scope_path(cgroup_path: &str, scope: &str) -> Option<String> {
 /// Resource limits are passed as systemd properties on create (C `append_resources`);
 /// cgroupfs files are still updated afterwards for fields systemd may not map.
 #[cfg(feature = "systemd")]
+// The argument list mirrors the systemd scope-enter inputs (id, cgroup path,
+// pid, resources, user/subgroup placement, annotations, state dir); the count
+// is inherent to the operation, not a signature that should be bundled away.
 #[allow(clippy::too_many_arguments)]
 pub fn enter_systemd(
     id: &str,
@@ -984,6 +987,8 @@ fn read_unified_cgroup_for_pid(pid: i32) -> Option<String> {
 }
 
 #[cfg(not(feature = "systemd"))]
+// Stub matches the real enter_systemd signature above, so it carries the same
+// argument count.
 #[allow(clippy::too_many_arguments)]
 pub fn enter_systemd(
     _id: &str,
