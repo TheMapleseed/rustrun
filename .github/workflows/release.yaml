@@ -117,6 +117,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -153,12 +155,84 @@ jobs:
           fi
           cat release-notes.md
 
-      - name: Create draft release
+      # Signed build provenance (Sigstore) for every published file. Verify a
+      # download with: gh attestation verify <file> --repo TheMapleseed/rustrun
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+      - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            --draft \
+            --verify-tag \
             --title "${GITHUB_REF_NAME}" \
             --notes-file release-notes.md \
             release/*
+
+  # Multi-arch container image on GHCR, built from the same static binaries as
+  # the release. Consumers copy the binary into their own image with COPY --from.
+  image:
+    needs: [build, artifact]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare image build context
+        run: |
+          set -ex
+          mkdir image-context
+          cp Containerfile image-context/Containerfile
+          for ARCH in amd64 arm64 ppc64le riscv64 s390x; do
+            cp "artifacts/rustrun-linux-${ARCH}" "image-context/rustrun-linux-${ARCH}"
+          done
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/themapleseed/rustrun
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest
+
+      - name: Build and push image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: image-context
+          file: image-context/Containerfile
+          platforms: linux/amd64,linux/arm64,linux/ppc64le,linux/riscv64,linux/s390x
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Attest container image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/themapleseed/rustrun
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
