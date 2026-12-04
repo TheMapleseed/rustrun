@@ -198,7 +198,7 @@ Other documents worth knowing about:
 * `TESTING.rst <TESTING.rst>`_: every test suite in the repository, and how to
   run each one.
 * `THREAT_MODEL.md <THREAT_MODEL.md>`_ and `SECURITY.md <SECURITY.md>`_.
-* `docs/TEST-ENVIRONMENT.md <docs/TEST-ENVIRONMENT.md>`_: how the test virtual
+* `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_: how the test virtual
   machine and the crun comparison binary are set up, and every quirk we hit.
 * `docs/FULL_STACK_FUTURE.md <docs/FULL_STACK_FUTURE.md>`_: where the engine is
   going.

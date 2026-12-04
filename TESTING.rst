@@ -409,7 +409,7 @@ The guest legs are five groups run inside a virtual machine, against crun
 1.30.1 in the same environment: the default (root) group, rootless, SELinux,
 systemd cgroups and the terminal (PTY) group. The harness is part of the local
 ``.oracle/`` directory, which is not committed, and is described in
-`docs/TEST-ENVIRONMENT.md <docs/TEST-ENVIRONMENT.md>`_.
+`docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_.
 
 * No test that crun 1.30.1 passes fails on rustrun, in any group.
 * Four terminal tests fail on rustrun, and crun fails the same four in the same
