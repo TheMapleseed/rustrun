@@ -1,7 +1,7 @@
 # Cargo dependency license audit
 
-Product crates are LGPL-2.1-or-later (workspace). Third-party crates come
-from crates.io via `Cargo.lock`.
+Library crates are LGPL-2.1-or-later (workspace). The `rustrun` binary crate
+is GPL-3.0-or-later. Third-party crates come from crates.io via `Cargo.lock`.
 
 ## How to audit
 

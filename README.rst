@@ -494,3 +494,19 @@ Lua bindings
 
 A Lua binding is available. See `the README <lua/README.md>`_ for more
 information.
+
+License
+=======
+
+The rustrun binary (the ``rustrun`` crate) is free software under the GNU General
+Public License, version 3 or, at your option, any later version. The full text is
+in `COPYING <COPYING>`_.
+
+The library crates it is built from (``libcrun``, ``libcrun-capi``, ``libcrun-sys``,
+``rustrun-engine`` and the other workspace crates) are licensed
+``LGPL-2.1-or-later``, as the libcrun code they derive from is. Their license is
+the ``license`` field in each crate's ``Cargo.toml``.
+
+The C test oracle under ``testing/`` keeps the licenses of the crun sources it
+contains: GPL-2.0-or-later (text in `testing/COPYING.gplv2 <testing/COPYING.gplv2>`_)
+and LGPL-2.1-or-later (text in `testing/COPYING.libcrun <testing/COPYING.libcrun>`_).

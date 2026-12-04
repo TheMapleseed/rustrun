@@ -2,9 +2,9 @@
 name = "rustrun"
 version = "0.0.0"
 edition.workspace = true
-# CLI historically ships under GPL alongside the project; keep aligned with
-# packaging review in Milestone 5.
-license = "GPL-2.0-or-later"
+# The rustrun product is GPLv3 (see COPYING). The library crates it links
+# stay LGPL-2.1-or-later, so the workspace default does not apply here.
+license = "GPL-3.0-or-later"
 repository.workspace = true
 rust-version.workspace = true
 publish = false
