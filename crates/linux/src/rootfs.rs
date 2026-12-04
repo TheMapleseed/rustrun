@@ -2040,6 +2040,40 @@ pub fn apply_mount_with_opts(
     }
 
     if bind {
+        return apply_bind_mount(
+            rootfs,
+            target,
+            m,
+            source,
+            dest_s,
+            options,
+            recursive_bind,
+            src_nofollow,
+            dest_nofollow,
+            replace_rootfs,
+            opts,
+            preopened_source,
+        );
+    }
+
+    // apply_bind_mount receives every piece of mount state the bind path needs.
+    // The long argument list mirrors that shared context explicitly instead of
+    // hiding it in a struct, so the arg-count lint is expected here.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bind_mount(
+        rootfs: &Path,
+        target: PathBuf,
+        m: &Mount,
+        source: &str,
+        dest_s: &str,
+        mut options: ParsedMountOptions,
+        recursive_bind: bool,
+        src_nofollow: bool,
+        dest_nofollow: bool,
+        replace_rootfs: bool,
+        opts: &ApplyMountsOpts<'_>,
+        preopened_source: Option<&OwnedFd>,
+    ) -> Result<(), RootfsError> {
         if source.is_empty() {
             return Err(RootfsError::Message(format!(
                 "bind mount `{dest_s}` missing source"
@@ -2328,7 +2362,7 @@ pub fn apply_mount_with_opts(
         if replace_rootfs {
             do_mount_replace_rootfs(rootfs, opts.proc_fd)?;
         }
-        return Ok(());
+        Ok(())
     }
 
     // force_cgroup_v1: replace matching cgroup destination with name=systemd layout.
