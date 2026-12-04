@@ -3,7 +3,7 @@
 set -e
 
 # Build crun with wasmedge support
-cd /crun
+cd /crun/testing
 
 # Remove the installed crun to make sure the built crun is used
 rm -rf /usr/bin/crun /usr/local/bin/crun-wasm /usr/bin/crun-wasm

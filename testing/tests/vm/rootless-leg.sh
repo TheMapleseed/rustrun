@@ -5,7 +5,7 @@
 # runtime in $OCI_RUNTIME. Prints TAP; the caller redirects it to a log.
 set -u
 export HOME=/home/fedora
-cd "${REPO:-/home/fedora/crun}" || exit 1
+cd "${REPO:-/home/fedora/crun}/testing" || exit 1
 for f in tests/test_*.py; do
   echo "=== $f"
   timeout -k 30 "${CRUN_TEST_TIMEOUT:-1200}" python3 "$f"

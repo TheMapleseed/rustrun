@@ -3,10 +3,10 @@
 # container (OrbStack / Docker). Host can be macOS.
 #
 # Usage:
-#   ./tests/run-rust-tests-docker.sh                  # build only
-#   ./tests/run-rust-tests-docker.sh test_commands.py
-#   ./tests/run-rust-tests-docker.sh --smoke
-#   ./tests/run-rust-tests-docker.sh --all
+#   ./testing/tests/run-rust-tests-docker.sh                  # build only
+#   ./testing/tests/run-rust-tests-docker.sh test_commands.py
+#   ./testing/tests/run-rust-tests-docker.sh --smoke
+#   ./testing/tests/run-rust-tests-docker.sh --all
 #
 # Env:
 #   CRUN_RS_FEATURES   cargo features (default: seccomp,systemd,criu)
@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="${CRUN_DOCKER_IMAGE:-fedora:41}"
 # Default: seccomp + systemd (Rust zbus). CRIU is opt-in (`CRUN_RS_FEATURES=…,criu`)
 # because nested OrbStack/Docker dumps fail even when `criu check` looks good.
@@ -25,7 +25,7 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-chmod +x "$ROOT/tests/run-rust-tests-docker-inner.sh"
+chmod +x "$ROOT/testing/tests/run-rust-tests-docker-inner.sh"
 
 # Do not force `-t` here: under redirected CI logs a docker PTY makes
 # `os.isatty(1)` true without a usable console-socket, and TTY cases hard-fail.
@@ -60,4 +60,4 @@ docker run --rm --privileged --platform "$PLATFORM" ${tty_args[@]+"${tty_args[@]
   -e "CARGO_HOME=/src/.cargo-docker" \
   -e "CARGO_TARGET_DIR=/src/target-linux-amd64" \
   "$IMAGE" \
-  /src/tests/run-rust-tests-docker-inner.sh "$@"
+  /src/testing/tests/run-rust-tests-docker-inner.sh "$@"

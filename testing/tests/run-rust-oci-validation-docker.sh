@@ -3,7 +3,7 @@
 # privileged Linux container (OrbStack / Docker). Host can be macOS.
 #
 # Usage:
-#   ./tests/run-rust-oci-validation-docker.sh
+#   ./testing/tests/run-rust-oci-validation-docker.sh
 #
 # Env:
 #   CRUN_RS_FEATURES   cargo features (default: seccomp,systemd)
@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="${CRUN_DOCKER_IMAGE:-fedora:41}"
 FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
 PLATFORM="${CRUN_DOCKER_PLATFORM:-linux/amd64}"
@@ -23,7 +23,7 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-chmod +x "$ROOT/tests/run-rust-oci-validation-docker-inner.sh"
+chmod +x "$ROOT/testing/tests/run-rust-oci-validation-docker-inner.sh"
 
 # Separate target dir from native aarch64 builds so the amd64 binary
 # is not mixed with host-arch artifacts.
@@ -38,4 +38,4 @@ docker run --rm --privileged \
   -e "CARGO_HOME=/src/.cargo-docker" \
   -e "CARGO_TARGET_DIR=$TARGET_DIR" \
   "$IMAGE" \
-  /src/tests/run-rust-oci-validation-docker-inner.sh "$@"
+  /src/testing/tests/run-rust-oci-validation-docker-inner.sh "$@"

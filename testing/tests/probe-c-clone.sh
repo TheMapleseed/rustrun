@@ -7,7 +7,7 @@ dnf -y install gcc make automake autoconf libtool pkgconf-pkg-config \
   >/tmp/dnf.log 2>&1
 rsync -a --exclude .git --exclude target --exclude target-linux --exclude .cargo-docker /src/ /work/
 ln -sfn /work-git /work/.git
-cd /work
+cd /work/testing
 grep -q 'git-version.h' tests/libcrun/features.c \
   || sed -i 's/#include <config.h>/#include <config.h>\n#include <git-version.h>/' tests/libcrun/features.c
 cat >.tarball-git-version.h <<'EOF'
@@ -59,7 +59,7 @@ fi
 
 echo "=== Rust create ==="
 BIN=/work/target-linux/debug/rustrun
-[[ -x "$BIN" ]] || BIN=/work/target-linux/debug/crun
+[[ -x "$BIN" ]] || BIN=/work/target-linux/debug/rustrun
 "$BIN" --root "$ROOT" --cgroup-manager=cgroupfs create --bundle "$B" c-r 2>&1 || true
 echo "Rust status:"; cat "$ROOT/c-r/status" 2>/dev/null | python3 -m json.tool 2>/dev/null | head -40 || ls -la "$ROOT/c-r" 2>&1
 echo "Rust cgroup dirs:"; find /sys/fs/cgroup -maxdepth 3 -type d -name 'c-r' 2>/dev/null || true

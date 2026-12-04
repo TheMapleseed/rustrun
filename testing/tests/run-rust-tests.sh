@@ -2,17 +2,19 @@
 # Run the frozen Python suite against the Rust product binary.
 #
 # Usage:
-#   ./tests/run-rust-tests.sh                  # build + print OCI_RUNTIME
-#   ./tests/run-rust-tests.sh test_commands.py # build + run one file
-#   ./tests/run-rust-tests.sh --all            # build + every tests/test_*.py
+#   ./testing/tests/run-rust-tests.sh                  # build + print OCI_RUNTIME
+#   ./testing/tests/run-rust-tests.sh test_commands.py # build + run one file
+#   ./testing/tests/run-rust-tests.sh --all            # build + every tests/test_*.py
 #
 # Extra cargo features (e.g. seccomp,systemd) via CRUN_RS_FEATURES.
 # Requires a Linux host for create/start/run/exec paths.
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# The Python suite runs from testing/, where tests/ and tests/init live.
+TESTING="$ROOT/testing"
+cd "$TESTING"
 
 FEATURES="${CRUN_RS_FEATURES:-}"
 BUILD_ARGS=(-p rustrun)
@@ -24,16 +26,10 @@ cargo build "${BUILD_ARGS[@]}"
 
 BIN="$ROOT/target/debug/rustrun"
 if [[ ! -x "$BIN" ]]; then
-  BIN="$ROOT/target/debug/crun"
-fi
-if [[ ! -x "$BIN" ]]; then
   BIN="$ROOT/target/release/rustrun"
 fi
 if [[ ! -x "$BIN" ]]; then
-  BIN="$ROOT/target/release/crun"
-fi
-if [[ ! -x "$BIN" ]]; then
-  echo "error: rustrun/crun binary not found under target/" >&2
+  echo "error: rustrun binary not found under target/" >&2
   exit 1
 fi
 
@@ -48,9 +44,9 @@ if [[ $# -eq 0 ]]; then
   exit 0
 fi
 
-if [[ ! -x "$ROOT/tests/init" ]]; then
-  if [[ -f "$ROOT/Makefile" ]]; then
-    make -C "$ROOT" tests/init
+if [[ ! -x "$TESTING/tests/init" ]]; then
+  if [[ -f "$TESTING/Makefile" ]]; then
+    make -C "$TESTING" tests/init
   else
     echo "warning: tests/init missing; build the C test helper on Linux before expecting full passes" >&2
   fi

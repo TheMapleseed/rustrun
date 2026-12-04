@@ -75,8 +75,13 @@ if findmnt -T /src 2>/dev/null | grep -Eiq 'virtiofs|fuse|9p|osxfs|grpcfuse'; th
     export CARGO_HOME=/src/.cargo-docker
   fi
   export CARGO_TARGET_DIR=/work/target-linux
-  cd /work
+  REPO=/work
+else
+  REPO=/src
 fi
+# The autotools rig and the Python suite run from testing/; cargo still uses
+# the workspace at the repository root.
+cd "$REPO/testing"
 
 rustc --version
 cargo --version
@@ -122,14 +127,10 @@ if [[ -n "${CRUN_PREBUILT_RUSTRUN:-}" ]]; then
   BIN="$CRUN_PREBUILT_RUSTRUN"
 else
   cargo build "${BUILD_ARGS[@]}"
-  # Prefer the primary binary; fall back to the `crun` OCI alias.
-  BIN="${CARGO_TARGET_DIR:-target}/debug/rustrun"
+  BIN="${CARGO_TARGET_DIR:-$REPO/target}/debug/rustrun"
 fi
 if [[ ! -x "$BIN" ]]; then
-  BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
-fi
-if [[ ! -x "$BIN" ]]; then
-  echo "error: missing rustrun/crun under ${CARGO_TARGET_DIR:-target}/debug" >&2
+  echo "error: missing rustrun under ${CARGO_TARGET_DIR:-$REPO/target}/debug" >&2
   exit 1
 fi
 # Prefer absolute path for OCI_RUNTIME.

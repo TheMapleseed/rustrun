@@ -5,7 +5,7 @@ set -e
 # Build crun with libkrun support.  Running a krun container needs libkrun,
 # KVM and passt, none of which are available here, so this only makes sure the
 # krun handler keeps compiling and ends up in the binary.
-cd /crun
+cd /crun/testing
 
 git config --global --add safe.directory /crun
 git clean -fdx

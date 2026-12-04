@@ -11,6 +11,6 @@ RUN git clone --depth 1 https://github.com/google/honggfuzz.git && cd honggfuzz 
 
 COPY run-tests.sh /usr/local/bin
 
-WORKDIR /crun
+WORKDIR /crun/testing
 
 ENTRYPOINT /usr/local/bin/run-tests.sh

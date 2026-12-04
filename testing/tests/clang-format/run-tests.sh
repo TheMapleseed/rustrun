@@ -2,7 +2,7 @@
 
 set -e -x
 
-cd /crun
+cd /crun/testing
 
 # Recent git complains that the directory is owned by someone else,
 # which happens if we run it via a Dockerfile with a volume mounted.

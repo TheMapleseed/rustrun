@@ -57,8 +57,12 @@ if findmnt -T /src 2>/dev/null | grep -Eiq 'virtiofs|fuse|9p|osxfs|grpcfuse'; th
   if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     export CARGO_TARGET_DIR=/work/target-linux
   fi
-  cd /work
+  REPO=/work
+else
+  REPO=/src
 fi
+# The autotools rig runs from testing/; cargo uses the workspace at the root.
+cd "$REPO/testing"
 
 mount --make-rshared / 2>/dev/null || true
 export TMPDIR=/var/tmp XDG_RUNTIME_DIR=/run
@@ -100,10 +104,7 @@ if [[ -n "$FEATURES" ]]; then
   BUILD_ARGS+=(--features "$FEATURES")
 fi
 cargo build "${BUILD_ARGS[@]}"
-RS_BIN="${CARGO_TARGET_DIR:-target}/debug/rustrun"
-if [[ ! -x "$RS_BIN" ]]; then
-  RS_BIN="${CARGO_TARGET_DIR:-target}/debug/crun"
-fi
+RS_BIN="${CARGO_TARGET_DIR:-$REPO/target}/debug/rustrun"
 RS_BIN="$(cd "$(dirname "$RS_BIN")" && pwd)/$(basename "$RS_BIN")"
 if [[ ! -x "$RS_BIN" ]]; then
   echo "error: missing $RS_BIN" >&2

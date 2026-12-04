@@ -1,7 +1,7 @@
 #!/bin/sh
 
 set -e
-cd /crun
+cd /crun/testing
 
 git config --global --add safe.directory /crun
 

@@ -8,7 +8,7 @@ fi
 set -xeuo pipefail
 
 (
-    cd /crun
+    cd /crun/testing
     git config --global --add safe.directory /crun
     git clean -fdx
     ./autogen.sh
@@ -16,6 +16,10 @@ set -xeuo pipefail
     make -j "$(nproc)"
     make install
 )
+
+# The product installs only rustrun. Podman is pointed at the crun name, which
+# exists here only as a test-side copy of the same binary.
+install -m 0755 /usr/bin/rustrun /usr/bin/crun
 
 uname -a
 cat /proc/self/mountinfo

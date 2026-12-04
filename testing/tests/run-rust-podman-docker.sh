@@ -6,9 +6,9 @@
 # inner script that cargo-builds crun and points OCI_RUNTIME at it.
 #
 # Usage:
-#   ./tests/run-rust-podman-docker.sh                # full ginkgo suite (long)
-#   ./tests/run-rust-podman-docker.sh --smoke        # a few core run Its
-#   ./tests/run-rust-podman-docker.sh --run-suite    # Describe "Podman run" (run_test.go)
+#   ./testing/tests/run-rust-podman-docker.sh                # full ginkgo suite (long)
+#   ./testing/tests/run-rust-podman-docker.sh --smoke        # a few core run Its
+#   ./testing/tests/run-rust-podman-docker.sh --run-suite    # Describe "Podman run" (run_test.go)
 #
 # Env:
 #   CRUN_RS_FEATURES    cargo features (default: seccomp,systemd)
@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="${CRUN_PODMAN_IMAGE:-crun-podman:local}"
 FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
 
@@ -26,10 +26,10 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-chmod +x "$ROOT/tests/run-rust-podman-docker-inner.sh"
+chmod +x "$ROOT/testing/tests/run-rust-podman-docker-inner.sh"
 
 echo "==> building podman test image ($IMAGE)"
-docker build -t "$IMAGE" "$ROOT/tests/podman"
+docker build -t "$IMAGE" "$ROOT/testing/tests/podman"
 
 # Nested podman needs a non-overlay backing store for --storage-driver=overlay
 # (Docker's container root is overlay). A named volume is typically btrfs/ext4.
@@ -47,4 +47,4 @@ docker run --rm --privileged \
   -e "CARGO_TARGET_DIR=/crun/target-linux" \
   -e "GINKGO_FOCUS=${GINKGO_FOCUS-}" \
   "$IMAGE" \
-  /crun/tests/run-rust-podman-docker-inner.sh "$@"
+  /crun/testing/tests/run-rust-podman-docker-inner.sh "$@"

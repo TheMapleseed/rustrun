@@ -8,6 +8,12 @@ set -e
 
 test_name=${1:?usage: $0 <test-name>}
 
+# The autotools rig lives in testing/ and the Rust product at the repository
+# root. Run from testing/, and mount the repository root in the containers.
+testing_dir=$(cd "$(dirname "$0")/.." && pwd)
+repo_dir=$(cd "$testing_dir/.." && pwd)
+cd "$testing_dir"
+
 # Wrap a command in a collapsible log group, so that the build noise
 # and the individual test runs can be told apart.  The group is closed
 # on failure as well, so that anything printed afterwards -- the test
@@ -71,13 +77,13 @@ cross_build() {
 }
 
 # Build the container image for the current test from tests/<test>/Dockerfile
-# and run it with the repository bind mounted at /crun.  Any extra docker run
-# arguments come from "$@".
+# and run it from testing/ with the repository root bind mounted at /crun.
+# Any extra docker run arguments come from "$@".
 run_container() {
     local image="crun-$test_name"
 
     group "docker build" sudo docker build -t "$image" "tests/$test_name"
-    sudo docker run --rm -v "${PWD}":/crun "$@" "$image"
+    sudo docker run --rm -v "$repo_dir":/crun -w /crun/testing "$@" "$image"
 }
 
 # The docker run arguments needed by a test that itself runs containers: it
@@ -210,7 +216,7 @@ alpine-build | centos9-build | system-blake3 | krun-build)
     run_container
     ;;
 clang-format | clang-check | cppcheck)
-    run_container -w /crun
+    run_container
     ;;
 enable-shared)
     build --enable-shared
@@ -282,14 +288,15 @@ fuzzing)
     ;;
 codespell)
     group "install codespell" pip install --break-system-packages codespell==v2.4.1 # Use known version
-    codespell
+    # .codespellrc lives at the repository root and covers the whole tree.
+    (cd "$repo_dir" && codespell)
     ;;
 ruff)
     group "install ruff" pip install --break-system-packages ruff==0.16.8 # Use known version
     ruff check
     ;;
 wasmedge-build)
-    run_container "${privileged[@]}" -v containers:/var/lib/containers:rw -w /crun
+    run_container "${privileged[@]}" -v containers:/var/lib/containers:rw
     ;;
 cross-static)
     cross_build || {

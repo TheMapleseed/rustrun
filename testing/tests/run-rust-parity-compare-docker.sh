@@ -3,7 +3,7 @@
 # (OrbStack / Docker). Host can be macOS.
 #
 # Usage:
-#   ./tests/run-rust-parity-compare-docker.sh
+#   ./testing/tests/run-rust-parity-compare-docker.sh
 #
 # Env:
 #   CRUN_RS_FEATURES   cargo features (default: seccomp,systemd)
@@ -11,7 +11,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="${CRUN_DOCKER_IMAGE:-fedora:41}"
 FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
 
@@ -20,7 +20,7 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-chmod +x "$ROOT/tests/run-rust-parity-compare-docker-inner.sh"
+chmod +x "$ROOT/testing/tests/run-rust-parity-compare-docker-inner.sh"
 
 docker run --rm --privileged \
   --cgroupns=host \
@@ -30,4 +30,4 @@ docker run --rm --privileged \
   -e "CARGO_HOME=/src/.cargo-docker" \
   -e "CARGO_TARGET_DIR=/src/target-linux" \
   "$IMAGE" \
-  /src/tests/run-rust-parity-compare-docker-inner.sh "$@"
+  /src/testing/tests/run-rust-parity-compare-docker-inner.sh "$@"

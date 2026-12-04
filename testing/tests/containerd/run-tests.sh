@@ -7,7 +7,7 @@ fi
 
 set -e
 (
-    cd /crun
+    cd /crun/testing
     git config --global --add safe.directory /crun
     ./autogen.sh
     ./configure --enable-embedded-blake3 --enable-werror

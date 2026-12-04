@@ -50,9 +50,6 @@ if [[ -n "$FEATURES" ]]; then
 fi
 (cd "$WORKDIR" && cargo build --release "${BUILD_ARGS[@]}")
 RS_BIN="${CARGO_TARGET_DIR:-$WORKDIR/target}/release/rustrun"
-if [[ ! -x "$RS_BIN" ]]; then
-  RS_BIN="${CARGO_TARGET_DIR:-$WORKDIR/target}/release/crun"
-fi
 RS_BIN="$(cd "$(dirname "$RS_BIN")" && pwd)/$(basename "$RS_BIN")"
 if [[ ! -x "$RS_BIN" ]]; then
   echo "error: missing $RS_BIN" >&2

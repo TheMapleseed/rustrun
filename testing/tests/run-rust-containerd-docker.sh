@@ -7,8 +7,8 @@
 # (same RUNC_FLAVOR=crun path as tests/containerd/run-tests.sh).
 #
 # Usage:
-#   ./tests/run-rust-containerd-docker.sh              # full integration (long)
-#   ./tests/run-rust-containerd-docker.sh --smoke       # a few core Test* names
+#   ./testing/tests/run-rust-containerd-docker.sh              # full integration (long)
+#   ./testing/tests/run-rust-containerd-docker.sh --smoke       # a few core Test* names
 #
 # Env:
 #   CRUN_RS_FEATURES       cargo features (default: seccomp,systemd)
@@ -18,7 +18,7 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 IMAGE="${CRUN_CONTAINERD_IMAGE:-crun-containerd:local}"
 FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd}"
 
@@ -27,10 +27,10 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 1
 fi
 
-chmod +x "$ROOT/tests/run-rust-containerd-docker-inner.sh"
+chmod +x "$ROOT/testing/tests/run-rust-containerd-docker-inner.sh"
 
 echo "==> building containerd test image ($IMAGE)"
-docker build -t "$IMAGE" "$ROOT/tests/containerd"
+docker build -t "$IMAGE" "$ROOT/testing/tests/containerd"
 
 # Nested containerd needs a non-overlay store for its content/snapshotters.
 VOLUME="${CRUN_CONTAINERD_VOLUME:-crun-containerd-varlib}"
@@ -51,4 +51,4 @@ docker run --rm --privileged \
   -e "CARGO_TARGET_DIR=/crun/target-linux" \
   -e "CONTAINERD_TESTFLAGS=${CONTAINERD_TESTFLAGS-}" \
   "$IMAGE" \
-  /crun/tests/run-rust-containerd-docker-inner.sh "$@"
+  /crun/testing/tests/run-rust-containerd-docker-inner.sh "$@"

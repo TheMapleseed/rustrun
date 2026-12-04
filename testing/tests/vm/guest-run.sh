@@ -29,7 +29,7 @@ SYSTEMD_FILES="tests/test_cgroup_setup.py tests/test_start.py tests/test_cgroup_
 LEGS="${LEGS:-root pty systemd selinux rootless}"
 
 mkdir -p "$RES"
-cd "$REPO" || exit 1
+cd "$REPO/testing" || exit 1
 
 export CRUN_RS_FEATURES="${CRUN_RS_FEATURES:-seccomp,systemd,criu}"
 export CRUN_PREBUILT_RUSTRUN="$RUSTRUN"
@@ -106,7 +106,7 @@ leg() {
         -p StandardOutput="file:$tmplog" -p StandardError="file:$tmplog" \
         -E HOME=/root \
         -E OCI_RUNTIME="$(if [ "$oracle" = 1 ]; then echo "$ORACLE"; else echo "$RUSTRUN"; fi)" \
-        /bin/sh -c "cd $REPO && RUN_TESTS=process-selinux-label python3 tests/test_linux_features.py" > /dev/null 2>&1
+        /bin/sh -c "cd $REPO/testing && RUN_TESTS=process-selinux-label python3 tests/test_linux_features.py" > /dev/null 2>&1
       rc=$?
       cp "$tmplog" "$log"
       rm -f "$tmplog"

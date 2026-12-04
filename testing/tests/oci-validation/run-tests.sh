@@ -9,7 +9,7 @@ if test "$(id -u)" != 0; then
 fi
 
 (
-    cd /crun
+    cd /crun/testing
     git config --global --add safe.directory /crun
     git clean -fdx
     ./autogen.sh
@@ -34,7 +34,7 @@ export XDG_RUNTIME_DIR=/run
 # delete - both crun and runc allow to delete a container in the "created" state.
 VALIDATION_TESTS=$(make print-validation-tests | tr ' ' '\n' | grep -Ev "(hooks_stdin|misc_props|start|cgroup|readonly_paths|kill|masked_paths|seccomp|process|pidfile|hostname|delete)" | tr '\n' ' ')
 export VALIDATION_TESTS
-export RUNTIME="/crun/crun"
+export RUNTIME="/crun/testing/crun"
 export TAPTOOL=yath
 
 # Build test binaries
