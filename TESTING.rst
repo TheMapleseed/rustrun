@@ -204,6 +204,22 @@ You can also point any file at a binary yourself:
 Some files need a specific environment, such as a systemd host or CRIU. The CI
 jobs below show how each group is run.
 
+Running against the reference crun
+---------------------------------
+
+To compare against the pinned upstream binary (crun 1.30.1) instead of rustrun,
+set ``CRUN_ORACLE=1``. The Docker wrapper then runs the same files against the
+binary at ``.oracle/crun-1.30.1-linux-amd64`` (override with
+``CRUN_ORACLE_BIN``), and checks its version against ``CRUN_ORACLE_VERSION``:
+
+.. code-block:: console
+
+   $ CRUN_ORACLE=1 ./tests/run-rust-tests-docker.sh --smoke
+
+The reference binary is not committed. How to download and check it is in
+`docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_, step 1 of the
+reproduction section.
+
 Running it in a container
 -------------------------
 
@@ -395,6 +411,48 @@ ABI and bindings
   ``bindings`` job).
 
 
+Guest legs (the parity runs)
+============================
+
+The guest legs run the binary-level suite inside virtual x86-64 machines. They
+run rustrun and the pinned crun 1.30.1 binary in the same environment, so the
+numbers in the parity table in `README.rst <README.rst>`_ can be compared. The
+legs are not part of CI: they need a host that can run QEMU under emulation.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Leg
+     - What it runs
+   * - ``root``
+     - The full suite as root, with the cgroupfs cgroup manager.
+   * - ``pty``
+     - The files that need a terminal, each under ``script`` so it has a real PTY.
+   * - ``systemd``
+     - The cgroup, start, resources and update files with the systemd cgroup manager.
+   * - ``selinux``
+     - ``process-selinux-label``, from a caller in the unconfined SELinux domain.
+   * - ``rootless``
+     - The full suite as the unprivileged ``fedora`` user, with a delegated cgroup.
+   * - ``v1``
+     - The root leg on a guest booted with the hybrid cgroup hierarchy. Run on request.
+   * - ``apparmor``
+     - The three AppArmor tests, in an Ubuntu 24.04 guest (the Fedora kernel has no
+       AppArmor).
+
+The scripts are in ``tests/vm/``:
+
+* ``tests/vm/start-vm.sh`` and ``tests/vm/start-vm-ubuntu.sh`` boot the guests.
+* ``tests/vm/guest-run.sh`` runs the root, pty, systemd, selinux, rootless and v1
+  legs, for rustrun and the reference binary.
+* ``tests/vm/rootless-leg.sh`` and ``tests/vm/apparmor-leg.sh`` are the per-leg
+  helpers.
+* ``tests/vm/crun-test-bpf.te`` is the SELinux policy module the Fedora guest needs.
+
+The step-by-step procedure, the reasons behind each environment fix, and the
+recorded results are in `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_.
+
 Known results
 =============
 
@@ -407,8 +465,9 @@ Guest-legs parity with crun 1.30.1
 
 The guest legs are five groups run inside a virtual machine, against crun
 1.30.1 in the same environment: the default (root) group, rootless, SELinux,
-systemd cgroups and the terminal (PTY) group. The harness is part of the local
-``.oracle/`` directory, which is not committed, and is described in
+systemd cgroups and the terminal (PTY) group. The harness scripts are committed in ``tests/vm/``. The VM images, the SSH keys
+and the reference binary stay in the gitignored ``.oracle/`` directory. The
+procedure is in
 `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_.
 
 * No test that crun 1.30.1 passes fails on rustrun, in any group.
@@ -431,6 +490,67 @@ Every number above is against crun 1.30.1. The current stable release is 1.31,
 which adds security hardening that rustrun has not yet been checked against.
 The open item is in ``RUST_CONVERSION_TODO.md``.
 
+
+Coverage
+========
+
+Coverage needs a build configured with ``--enable-coverage``, plus ``lcov``
+(and ``genhtml`` for the HTML report):
+
+.. code-block:: console
+
+   $ ./configure --enable-coverage
+   $ make coverage-summary
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Target
+     - What it does
+   * - ``make coverage-check``
+     - Resets the counters and runs ``make check`` single-threaded to collect data.
+   * - ``make coverage-summary``
+     - Prints an lcov summary, leaving out system headers under ``/usr``.
+   * - ``make coverage-html``
+     - Writes the HTML report to ``docs/coverage/``.
+   * - ``make coverage-xml``
+     - Writes ``coverage.xml``.
+   * - ``make coverage-multi-env``
+     - Runs ``tests/run_coverage_multi_env.py``, which runs the suite in several
+       environments. Requires root.
+   * - ``make coverage-clean``
+     - Removes the coverage data and reports.
+
+Helper and reference files
+==========================
+
+These files support the tests but are not tests themselves.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - File
+     - Purpose
+   * - ``tests/tests_utils.py``
+     - Helper module imported by the Python suite.
+   * - ``tests/tap.h``
+     - TAP output helper for the C unit tests.
+   * - ``tests/runc-integration-skip.txt``
+     - The runc integration tests that ``tests/ci.sh runc-integration`` skips. One
+       entry per line, as ``<file>.bats: <test name>``, with the reason in the
+       file's header.
+   * - ``tests/probe-c-clone.sh``
+     - A diagnostic probe that compares the C and Rust create path for the cgroup
+       join. It is not run by CI. It copies the source from ``/src`` to ``/work``
+       and installs Fedora packages, so it runs only in a container.
+   * - ``tests/fuzzing/Dockerfile``
+     - The image used by the fuzzing job.
+   * - ``tests/engine/README.md``
+     - Notes on the engine scripts.
+   * - ``tests/rust/adversarial/README.md``
+     - Notes on the untrusted-rootfs tests.
 
 Adding tests
 ============
