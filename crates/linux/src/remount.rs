@@ -207,7 +207,7 @@ fn remount_path(target: &str, flags: u64) -> Result<(), MountError> {
     let remount = |f: u64| {
         mount::mount_remount(
             target,
-            MountFlags::from_bits_truncate((f & !ms::REC) as u32),
+            MountFlags::from_bits_truncate((f & !ms::REC) as _),
             "",
         )
     };

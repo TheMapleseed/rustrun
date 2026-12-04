@@ -51,13 +51,13 @@ impl std::error::Error for MountError {}
 #[cfg(target_os = "linux")]
 fn to_mount_flags(bits: u64) -> libcrun_sys::rustix::mount::MountFlags {
     use libcrun_sys::rustix::mount::MountFlags;
-    MountFlags::from_bits_truncate(bits as u32)
+    MountFlags::from_bits_truncate(bits as _)
 }
 
 #[cfg(target_os = "linux")]
 fn to_propagation_flags(bits: u64) -> libcrun_sys::rustix::mount::MountPropagationFlags {
     use libcrun_sys::rustix::mount::MountPropagationFlags;
-    MountPropagationFlags::from_bits_truncate(bits as u32)
+    MountPropagationFlags::from_bits_truncate(bits as _)
 }
 
 /// Remount an existing mount in place (no new bind).
