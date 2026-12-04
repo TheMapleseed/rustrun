@@ -8,9 +8,10 @@ const RDTGROUP_SUPER_MAGIC: i64 = 0x0765_5821;
 /// Return whether `/sys/fs/resctrl` is mounted as the resctrl filesystem.
 pub fn is_resctrl_mounted() -> Result<bool, Errno> {
     let cpath = std::ffi::CString::new(INTEL_RDT_MOUNT_POINT).map_err(|_| Errno::INVAL)?;
-    // SAFETY: statfs on a constant path.
+    // SAFETY: libc::statfs is a plain-old-data C struct, valid when zeroed.
     #[allow(unsafe_code)]
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: constant C-string path; statfs writes into the zeroed `sfs`.
     #[allow(unsafe_code)]
     let ret = unsafe { libc::statfs(cpath.as_ptr(), &mut sfs) };
     if ret < 0 {

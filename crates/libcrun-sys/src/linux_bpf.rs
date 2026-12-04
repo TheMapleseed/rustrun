@@ -87,14 +87,17 @@ fn bump_memlock() {
         rlim_cur: libc::RLIM_INFINITY,
         rlim_max: libc::RLIM_INFINITY,
     };
+    // SAFETY: `limit` is a fully initialised rlimit passed by reference.
     #[allow(unsafe_code)]
     let ret = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
     if ret == 0 {
         return;
     }
+    // SAFETY: `getrlimit` only writes the current limits into `&mut limit`.
     #[allow(unsafe_code)]
     let _ = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) };
     limit.rlim_cur = limit.rlim_max;
+    // SAFETY: `limit` is still a fully initialised rlimit; best-effort raise.
     #[allow(unsafe_code)]
     let _ = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
 }
@@ -121,12 +124,15 @@ pub fn bpf_prog_load_cgroup_device(insns: &[BpfInsn]) -> Result<OwnedFd, (Errno,
 
     match try_load(false) {
         Ok(fd) => {
+            // SAFETY: `fd` is a fresh fd just returned by BPF_PROG_LOAD; we take
+            // sole ownership of it.
             #[allow(unsafe_code)]
             return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
         }
         Err(_) => {
             bump_memlock();
             if let Ok(fd) = try_load(false) {
+                // SAFETY: fresh fd from the retried BPF_PROG_LOAD; sole owner.
                 #[allow(unsafe_code)]
                 return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
             }
@@ -135,6 +141,7 @@ pub fn bpf_prog_load_cgroup_device(insns: &[BpfInsn]) -> Result<OwnedFd, (Errno,
 
     let err = match try_load(true) {
         Ok(fd) => {
+            // SAFETY: fresh fd from the logged BPF_PROG_LOAD; sole owner.
             #[allow(unsafe_code)]
             return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
         }
@@ -180,6 +187,7 @@ fn bpf_prog_fd_by_id(id: u32) -> Result<OwnedFd, Errno> {
     let mut attr = [0u8; BPF_ATTR_SIZE];
     write_u32(&mut attr, 0, id); // prog_id
     let fd = bpf(BPF_PROG_GET_FD_BY_ID, &mut attr)?;
+    // SAFETY: fresh fd from BPF_PROG_GET_FD_BY_ID; we take sole ownership.
     #[allow(unsafe_code)]
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
@@ -202,6 +210,7 @@ pub fn has_bpf_fs() -> bool {
     if ret != 0 {
         return false;
     }
+    // SAFETY: statfs returned 0 above, so `buf` is fully initialised.
     #[allow(unsafe_code)]
     let st = unsafe { buf.assume_init() };
     // linux/magic.h `BPF_FS_MAGIC` = 0xcafe4a11
@@ -228,6 +237,7 @@ pub fn bpf_obj_get(path: &std::path::Path) -> Result<OwnedFd, Errno> {
     let mut attr = [0u8; BPF_ATTR_SIZE];
     write_u64(&mut attr, 0, c_path.as_ptr() as u64);
     let fd = bpf(BPF_OBJ_GET, &mut attr)?;
+    // SAFETY: fresh fd from BPF_OBJ_GET; we take sole ownership.
     #[allow(unsafe_code)]
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
