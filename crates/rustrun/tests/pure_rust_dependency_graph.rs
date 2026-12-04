@@ -19,11 +19,11 @@ use std::process::Command;
 use serde_json::Value;
 
 const RELEASE_TARGETS: &[&str] = &[
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-    "riscv64gc-unknown-linux-gnu",
-    "powerpc64le-unknown-linux-gnu",
-    "s390x-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "riscv64gc-unknown-linux-musl",
+    "powerpc64le-unknown-linux-musl",
+    "s390x-unknown-linux-musl",
 ];
 
 /// Crates that compile or bind C. Presence anywhere in the graph is a failure.
