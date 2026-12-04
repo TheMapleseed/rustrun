@@ -435,7 +435,7 @@ To build it by installing the Nix package manager locally:
 
    $ curl -L https://nixos.org/nix/install | sh
    $ git clone --recursive https://github.com/TheMapleseed/rustrun.git && cd rustrun
-   $ nix --extra-experimental-features "nix-command flakes" build "path:.#crun-static-amd64"
+   $ nix --extra-experimental-features "nix-command flakes" build "path:.#rustrun-static-amd64"
    $ ./result/bin/rustrun --version
 
 

@@ -15,7 +15,7 @@ with pkgs; let
     ++ lib.optional enableCriu "criu"
   );
 in stdenv.mkDerivation {
-  name = "crun";
+  name = "rustrun";
   src = ./..;
   vendorSha256 = null;
   doCheck = false;

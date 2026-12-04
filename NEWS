@@ -1,0 +1,8 @@
+rustrun release notes
+=====================
+
+Each release gets a section headed "* rustrun-<version>" with the same
+version string the release tooling reports. The release script refuses to
+build a release without that section, and the release workflow publishes it
+as the release notes.
+

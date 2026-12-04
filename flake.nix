@@ -35,7 +35,7 @@
         };
       };
 
-      mkCrunPackage = arch: { system, crossSystem, enableCriu }: enableSystemd:
+      mkRustrunPackage = arch: { system, crossSystem, enableCriu }: enableSystemd:
         let
           # https://github.com/madler/zlib/issues/1200
           # Only patch target-platform zlib so native build tools stay cached.
@@ -63,7 +63,7 @@
           static = import ./nix/static.nix;
 
           # Build static variants locally — these don't pollute the global package set
-          # crun only needs libcap.a: skip the Go bindings and the PAM
+          # rustrun only needs libcap.a: skip the Go bindings and the PAM
           # module, which would otherwise pull in go, linux-pam and their
           # dependencies (built from source when cross-compiling).
           staticLibcap = (static (pkgs.libcap.override {
@@ -126,8 +126,8 @@
       packages = builtins.foldl' (acc: arch:
         let cfg = archConfigs.${arch}; in
         acc // {
-          "crun-static-${arch}" = mkCrunPackage arch cfg true;
-          "crun-static-${arch}-disable-systemd" = mkCrunPackage arch cfg false;
+          "rustrun-static-${arch}" = mkRustrunPackage arch cfg true;
+          "rustrun-static-${arch}-disable-systemd" = mkRustrunPackage arch cfg false;
         }
       ) {} (builtins.attrNames archConfigs);
 
