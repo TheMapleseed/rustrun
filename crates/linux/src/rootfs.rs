@@ -659,6 +659,64 @@ fn in_root_target(rootfs: &Path, fd: &OwnedFd, dest: &str) -> Result<PathBuf, Ro
     Ok(rootfs.join(rel))
 }
 
+/// Resolve the target of a `dest-nofollow` mount (C `OPTION_DEST_NOFOLLOW`):
+/// the destination must already exist, is opened without following a final
+/// symlink, and may not overlay proc/sysfs/devpts
+/// (`check_valid_no_follow_file_system`). `target` is `dest_s` already joined
+/// under `rootfs`, returned unchanged for an empty destination.
+fn resolve_dest_nofollow_target(
+    rootfs: &Path,
+    dest_s: &str,
+    target: PathBuf,
+) -> Result<PathBuf, RootfsError> {
+    #[cfg(target_os = "linux")]
+    {
+        use libcrun_sys::rustix::fs::{Mode, OFlags};
+        let dest_check = dest_s.trim_start_matches('/');
+        if dest_check.is_empty() {
+            return Ok(target);
+        }
+        let root_s = rootfs.to_string_lossy();
+        let root_fd = libcrun_sys::rustix::fs::open(
+            rootfs,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "open `{}`: {}",
+                rootfs.display(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
+        let fd = crun_utils::safe_openat(
+            &root_fd,
+            Some(&root_s),
+            dest_check,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            RootfsError::Message(format!(
+                "dest-nofollow: cannot open `{}`: {e}",
+                target.display()
+            ))
+        })?;
+        check_valid_no_follow_file_system(&fd, dest_check)?;
+        in_root_target(rootfs, &fd, dest_check)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if fs::symlink_metadata(&target).is_err() {
+            return Err(RootfsError::Message(format!(
+                "dest-nofollow: `{}` does not exist",
+                target.display()
+            )));
+        }
+        Ok(target)
+    }
+}
+
 /// True when this is a non-bind `proc` mount (C `is_proc_mount`).
 pub fn is_proc_mount(m: &Mount) -> bool {
     let fstype = m.r#type.as_deref().unwrap_or("");
@@ -1865,56 +1923,7 @@ pub fn apply_mount_with_opts(
         prepare_sysfs_or_proc_mount(rootfs, dest_s)?;
         target
     } else if dest_nofollow {
-        // C `OPTION_DEST_NOFOLLOW`: destination must already exist; do not
-        // follow or recreate through a dangling symlink. Also reject overlays
-        // of proc/sysfs/devpts (`check_valid_no_follow_file_system`).
-        #[cfg(target_os = "linux")]
-        {
-            use libcrun_sys::rustix::fs::{Mode, OFlags};
-            let dest_check = dest_s.trim_start_matches('/');
-            if dest_check.is_empty() {
-                target
-            } else {
-                let root_s = rootfs.to_string_lossy();
-                let root_fd = libcrun_sys::rustix::fs::open(
-                    rootfs,
-                    OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| {
-                    RootfsError::Message(format!(
-                        "open `{}`: {}",
-                        rootfs.display(),
-                        crun_utils::errno_message(e.raw_os_error())
-                    ))
-                })?;
-                let fd = crun_utils::safe_openat(
-                    &root_fd,
-                    Some(&root_s),
-                    dest_check,
-                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| {
-                    RootfsError::Message(format!(
-                        "dest-nofollow: cannot open `{}`: {e}",
-                        target.display()
-                    ))
-                })?;
-                check_valid_no_follow_file_system(&fd, dest_check)?;
-                in_root_target(rootfs, &fd, dest_check)?
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            if fs::symlink_metadata(&target).is_err() {
-                return Err(RootfsError::Message(format!(
-                    "dest-nofollow: `{}` does not exist",
-                    target.display()
-                )));
-            }
-            target
-        }
+        resolve_dest_nofollow_target(rootfs, dest_s, target)?
     } else {
         ensure_dest_in_root(rootfs, &target, file_dest)?.unwrap_or(target)
     };
