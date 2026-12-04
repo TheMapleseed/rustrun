@@ -33,8 +33,6 @@ mod wamr;
 mod wasm;
 #[cfg(feature = "wasmedge")]
 mod wasmedge;
-#[cfg(feature = "wasmer")]
-mod wasmer;
 
 /// Phases where a handler may configure the container (C `handler_configure_phase`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,11 +245,7 @@ impl HandlerManager {
     fn register_builtin(&mut self) {
         #[cfg(feature = "wasm")]
         {
-            self.register(Arc::new(wasm::WasmtimeHandler));
-        }
-        #[cfg(feature = "wasmer")]
-        {
-            self.register(Arc::new(wasmer::WasmerHandler));
+            self.register(Arc::new(wasm::WasmiHandler));
         }
         #[cfg(feature = "wasmedge")]
         {

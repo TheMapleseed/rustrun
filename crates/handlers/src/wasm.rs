@@ -1,18 +1,20 @@
-//! Wasmtime handler (C `handlers/wasmtime.c`).
+//! Wasm handler (C `handlers/wasmtime.c`).
 //!
-//! Behind feature `wasm`. Uses the crates.io `wasmtime` / `wasmtime-wasi`
-//! crates (pure Rust) instead of `dlopen("libwasmtime.so")`.
+//! Behind feature `wasm`. Runs the module on the pure-Rust `wasmi`
+//! interpreter with WASI preview1 (`wasmi_wasi`). Wasmtime and Wasmer are
+//! deliberately not used: both compile C helpers, and rustrun ships no C.
 
 use crate::{
     Cookie, Handler, HandlerContainerView, HandlerError, Result, wasm_can_handle_container,
 };
 
-/// Handler matching C `handler_wasmtime` name/alias/feature_string.
-pub struct WasmtimeHandler;
+/// Wasm handler. Selected by `run.oci.handler=wasm` (or `wasmi`) and by the
+/// `module.wasm.image/variant` annotation, like the C `wasm` handlers.
+pub struct WasmiHandler;
 
-impl Handler for WasmtimeHandler {
+impl Handler for WasmiHandler {
     fn name(&self) -> &str {
-        "wasmtime"
+        "wasmi"
     }
 
     fn alias(&self) -> Option<&str> {
@@ -20,7 +22,7 @@ impl Handler for WasmtimeHandler {
     }
 
     fn feature_string(&self) -> Option<&str> {
-        Some("WASM:wasmtime")
+        Some("WASM:wasmi")
     }
 
     fn supports_open_tree_namespace(&self) -> bool {
@@ -28,8 +30,7 @@ impl Handler for WasmtimeHandler {
     }
 
     fn load(&self) -> Result<Option<Cookie>> {
-        // C dlopens `libwasmtime.so` here. The Rust path links wasmtime
-        // statically via Cargo, so there is nothing to load at runtime.
+        // The interpreter is linked via Cargo; there is nothing to load.
         Ok(None)
     }
 
@@ -38,65 +39,134 @@ impl Handler for WasmtimeHandler {
     }
 
     fn run(&self, _cookie: Option<&Cookie>, pathname: &str, args: &[String]) -> Result<()> {
-        run_wasmtime(pathname, args)
+        run_wasm(pathname, args)
     }
 }
 
-fn run_wasmtime(pathname: &str, args: &[String]) -> Result<()> {
-    use wasmtime::{Engine, Linker, Module, Store};
-    use wasmtime_wasi::p1::{self, WasiP1Ctx};
-    use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
+fn message(context: &str, err: impl std::fmt::Display) -> HandlerError {
+    HandlerError::Message(format!("{context}: {err}"))
+}
+
+fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
+    use wasmi::{Engine, Linker, Module, Store};
+    use wasmi_wasi::{WasiCtx, WasiCtxBuilder, ambient_authority};
 
     let engine = Engine::default();
-    let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
-    p1::add_to_linker_sync(&mut linker, |t| t)
-        .map_err(|e| HandlerError::Message(format!("failed to link wasi: {e}")))?;
+    let wasm = std::fs::read(pathname)
+        .map_err(|e| message(&format!("failed to read module `{pathname}`"), e))?;
+    let module = Module::new(&engine, wasm)
+        .map_err(|e| message(&format!("failed to compile module `{pathname}`"), e))?;
 
     let mut builder = WasiCtxBuilder::new();
     builder.inherit_stdio();
-    builder.inherit_env();
-    // C `wasi_config_set_argv` with the container argv (includes argv0).
+    builder
+        .inherit_env()
+        .map_err(|e| message("failed to pass the environment", e))?;
+    // The container argv includes argv0; fall back to the module path.
     if args.is_empty() {
-        builder.arg(pathname);
+        builder
+            .arg(pathname)
+            .map_err(|e| message("invalid module path", e))?;
     } else {
-        for a in args {
-            builder.arg(a);
+        builder
+            .args(args)
+            .map_err(|e| message("invalid argument", e))?;
+    }
+    let cwd = wasmi_wasi::Dir::open_ambient_dir(".", ambient_authority())
+        .map_err(|e| message("failed to open `.`", e))?;
+    builder
+        .preopened_dir(cwd, ".")
+        .map_err(|e| message("failed to preopen `.`", e))?;
+
+    let mut linker: Linker<WasiCtx> = Linker::new(&engine);
+    wasmi_wasi::add_to_linker(&mut linker, |ctx| ctx)
+        .map_err(|e| message("failed to link wasi", e))?;
+
+    let mut store = Store::new(&engine, builder.build());
+    let instance = linker
+        .instantiate_and_start(&mut store, &module)
+        .map_err(|e| message("failed to instantiate module", e))?;
+    let start = instance
+        .get_typed_func::<(), ()>(&store, "_start")
+        .map_err(|e| message("failed to locate `_start`", e))?;
+
+    match start.call(&mut store, ()) {
+        // The handler replaces the container process, so it never returns.
+        Ok(()) => std::process::exit(0),
+        Err(e) => match e.i32_exit_status() {
+            Some(code) => std::process::exit(code),
+            None => Err(message("error calling `_start`", e)),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// Writes "hi\n" to stdout through WASI `fd_write`, then `proc_exit(7)`.
+    const HELLO_WAT: &str = r#"
+(module
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 8) "hi\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 8))
+    (i32.store (i32.const 4) (i32.const 3))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 20)))
+    (call $proc_exit (i32.const 7))))
+"#;
+
+    const CHILD_ENV: &str = "RUSTRUN_WASM_TEST_MODULE";
+
+    /// Child half: replaces this test process with the module, as the
+    /// handler does for a container.
+    #[test]
+    fn child_runs_module() {
+        if let Ok(path) = std::env::var(CHILD_ENV) {
+            let result = run_wasm(&path, &[]);
+            panic!("run_wasm returned instead of exiting: {result:?}");
         }
     }
-    builder
-        .preopened_dir(".", ".", FsPerms::ReadWrite)
-        .map_err(|e| HandlerError::Message(format!("failed to preopen `.`: {e}")))?;
-    let wasi = builder.build_p1();
-    let mut store = Store::new(&engine, wasi);
 
-    let module = Module::from_file(&engine, pathname).map_err(|e| {
-        HandlerError::Message(format!("failed to compile module `{pathname}`: {e}"))
-    })?;
+    #[test]
+    fn module_output_and_exit_status_propagate() {
+        let dir = std::env::temp_dir().join(format!("rustrun-wasm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let module = dir.join("hello.wat");
+        std::fs::write(&module, HELLO_WAT).unwrap();
 
-    linker
-        .module(&mut store, "", &module)
-        .map_err(|e| HandlerError::Message(format!("failed to instantiate module: {e}")))?;
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "wasm::tests::child_runs_module", "--nocapture"])
+            .env(CHILD_ENV, &module)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
 
-    let func = linker
-        .get_default(&mut store, "")
-        .map_err(|e| {
-            HandlerError::Message(format!("failed to locate default export for module: {e}"))
-        })?
-        .typed::<(), ()>(&store)
-        .map_err(|e| HandlerError::Message(format!("default export has wrong type: {e}")))?;
+        assert_eq!(
+            out.status.code(),
+            Some(7),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hi\n"));
+    }
 
-    match func.call(&mut store, ()) {
-        Ok(()) => {
-            // C `libwasmtime_exec` exits on success and never returns.
-            std::process::exit(0);
-        }
-        Err(e) => {
-            if let Some(exit) = e.downcast_ref::<I32Exit>() {
-                std::process::exit(exit.0);
-            }
-            Err(HandlerError::Message(format!(
-                "error calling default export: {e}"
-            )))
-        }
+    #[test]
+    fn missing_module_is_an_error() {
+        let err = run_wasm("/nonexistent/module.wasm", &[]).unwrap_err();
+        assert!(err.to_string().contains("failed to read module"));
+    }
+
+    #[test]
+    fn invalid_module_is_an_error() {
+        let path = std::env::temp_dir().join(format!("rustrun-bad-{}.wasm", std::process::id()));
+        std::fs::write(&path, b"not wasm").unwrap();
+        let err = run_wasm(path.to_str().unwrap(), &[]).unwrap_err();
+        std::fs::remove_file(&path).ok();
+        assert!(err.to_string().contains("failed to compile module"));
     }
 }

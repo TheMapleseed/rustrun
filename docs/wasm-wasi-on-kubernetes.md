@@ -1,13 +1,10 @@
 # Running wasi workload natively on kubernetes using crun
 
-Crun natively supports running wasm/wasi workload on using `wasmedge`, `wasmer`, `wasmtime` and `wamr`.
-Each one of them (`wasmedge`, `wasmer`, `wasmtime` and `wamr`) comes with their own set of unique features.
-For instance `wasmer` can compile your `.wat` on the fly. Similarly `wasmedge` has its own perks. `wamr` has a layered JIT architecture which can tier up during runtime.
-Crun can support only one of them at a time. Please build crun with whatever runtime suits you the best.
+rustrun runs wasm/wasi workloads with the built-in pure-Rust `wasmi` interpreter (feature `wasm`, handler alias `wasm`), or hands them to a host `wasmedge`, `wamr` runtime. rustrun ships no C, so Wasmtime and Wasmer (which compile C helpers) are not linked in; the `wasmi` handler compiles `.wat` on the fly.
 
 #### How does crun detects if is a wasm workload ?
 * Make sure oci config propagated by your CRI implementation contains annotations `run.oci.handler: wasm` or `module.wasm.image/variant=compat`.
-* Entrypoint must point to a valid **.wat** (webassembly text) `**wasmer-only**` or **.wasm** (webassembly binary).
+* Entrypoint must point to a valid **.wat** (webassembly text) or **.wasm** (webassembly binary).
 * If your kubernetes infrastructure is using service-mesh, proxy or in general side-cars pattern then in such cases recommended annotations would be
   `module.wasm.image/variant=compat-smart` or `run.oci.handler: wasm-smart`.
 

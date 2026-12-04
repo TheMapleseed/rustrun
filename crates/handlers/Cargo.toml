@@ -14,11 +14,10 @@ workspace = true
 [features]
 default = []
 # Individual handlers (M4.4 / M6.4):
-# - wasm / wasmer: Cargo-linked pure-Rust engines (no dlopen)
+# - wasm: pure-Rust wasmi interpreter + WASI preview1 (no C, no dlopen)
 # - wasmedge / wamr / mono / spin: host CLI bind-mount + exec (no FFI)
 # - krun: configure/device scaffolding; microVM launch awaits libkrun Rust API
-wasm = ["dep:wasmtime", "dep:wasmtime-wasi"]
-wasmer = ["dep:wasmer", "dep:wasmer-wasix", "dep:tokio"]
+wasm = ["dep:wasmi", "dep:wasmi_wasi"]
 wasmedge = []
 wamr = []
 spin = []
@@ -29,29 +28,11 @@ krun = []
 crun-oci-spec = { path = "../oci-spec" }
 crun-utils = { path = "../utils" }
 libcrun-sys = { path = "../libcrun-sys" }
-# Pure-Rust Wasmtime (replaces C dlopen of libwasmtime.so).
-wasmtime = { version = "50.0.1", optional = true, default-features = false, features = [
-    "cranelift",
-    "runtime",
+# Pure-Rust Wasm interpreter + WASI preview1. Wasmtime/Wasmer are not used:
+# both compile C helpers, which the rustrun product must not contain.
+wasmi = { version = "2.0.5", optional = true, default-features = false, features = [
+    "std",
     "wat",
-    "async",
-    "component-model",
+    "validate",
 ] }
-wasmtime-wasi = { version = "50.0.1", optional = true, default-features = false, features = [
-    "p1",
-] }
-# Pure-Rust Wasmer + WASIX (replaces C dlopen of libwasmer.so).
-wasmer = { version = "7.5", optional = true, default-features = false, features = [
-    "cranelift",
-    "wat",
-    "sys",
-] }
-wasmer-wasix = { version = "0.705", optional = true, default-features = false, features = [
-    "sys",
-    "logging",
-] }
-tokio = { version = "1", optional = true, default-features = false, features = [
-    "rt",
-    "rt-multi-thread",
-    "macros",
-] }
+wasmi_wasi = { version = "2.0.5", optional = true }

@@ -20,15 +20,13 @@ members = [
     "crates/net",
 ]
 # Existing out-of-tree plugin; keep independent of the conversion workspace.
-# Vendored third-party crates keep their own lints (see [patch.crates-io]).
-exclude = ["testing/contrib/seccomp-notify-plugin-rust", "third_party/proc-macro-error2"]
+exclude = ["testing/contrib/seccomp-notify-plugin-rust"]
 
 [workspace.package]
 edition = "2024"
 license = "LGPL-2.1-or-later"
 repository = "https://github.com/TheMapleseed/rustrun"
-# Wasmtime 50 / Wasmer 7 need a recent stable; libcrun-capi variadic ABI
-# needs `c_variadic` (stable since 1.99).
+# wasmi 2 and the engine crates need a recent stable.
 rust-version = "1.99"
 
 [workspace.lints.rust]
@@ -41,9 +39,3 @@ panic = "abort"
 panic = "abort"
 lto = true
 codegen-units = 1
-
-# proc-macro-error2 2.0.1 (latest; via wasmer-derive) re-exports a private
-# `extern crate proc_macro`, a deny-by-default future-incompat error. Remove
-# once a fixed release is out. See RUST_CONVERSION_TODO.md "Vendored crates".
-[patch.crates-io]
-proc-macro-error2 = { path = "third_party/proc-macro-error2" }

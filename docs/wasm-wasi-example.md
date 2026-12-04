@@ -56,14 +56,11 @@ This is from a main function from a wasm module
 ## Rust build flags
 
 The Rust product binary (`crun`) enables Wasm handlers via Cargo features
-(MSRV **1.97**+):
+(MSRV **1.99**+):
 
 ```console
-# Wasmtime WASI (default Wasm handler name/alias)
+# Pure-Rust Wasm/WASI preview1 handler (wasmi interpreter; name `wasmi`, alias `wasm`)
 cargo build -p rustrun --release --features seccomp,wasm
-
-# Wasmer WASIX
-cargo build -p rustrun --release --features seccomp,wasmer
 
 # Selection / feature-tag scaffolds (fail closed at run until native bindings land)
 cargo build -p rustrun --release --features seccomp,wasmedge,wamr
