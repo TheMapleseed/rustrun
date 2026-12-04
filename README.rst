@@ -471,22 +471,19 @@ binary itself is the Rust crate.
 Static build
 ============
 
-You can build a statically linked binary from this repository with the Nix
-derivation in `nix/ <nix/>`_ (the flake builds ``rustrun`` with Cargo). The
-builds are reproducible and produce a stripped x86-64 ELF binary linked
-against `glibc <https://www.gnu.org/software/libc>`_.
-
-Nix
----
-
-To build it by installing the Nix package manager locally:
+The release binaries are fully static and linked against
+`musl <https://musl.libc.org>`_ by ``rust-lld``; no C compiler is needed. They
+are built for ``amd64``, ``arm64``, ``ppc64le`` and ``riscv64`` (``s390x`` has
+no musl standard library in stable Rust yet). With a Rust toolchain installed:
 
 .. code-block:: console
 
-   $ curl -L https://nixos.org/nix/install | sh
    $ git clone --recursive https://github.com/TheMapleseed/rustrun.git && cd rustrun
-   $ nix --extra-experimental-features "nix-command flakes" build "path:.#rustrun-static-amd64"
-   $ ./result/bin/rustrun --version
+   $ testing/build-aux/build-static.sh amd64 ./rustrun systemd
+   $ ./rustrun --version
+
+The second argument of ``build-static.sh`` is the output file; the optional
+third argument is ``systemd`` (default) or ``no-systemd``.
 
 
 Lua bindings

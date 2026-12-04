@@ -350,9 +350,6 @@ git-version.h: FORCE
 
 FORCE:
 
-nixpkgs:
-	@nix --extra-experimental-features "nix-command flakes" flake update
-
 dist-hook:
 	$(AM_V_GEN)echo $(VERSION) > $(distdir)/.tarball-version
 	$(AM__GEN)cp git-version.h $(distdir)/.tarball-git-version.h
