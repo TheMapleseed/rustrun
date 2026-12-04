@@ -8,40 +8,77 @@
 rustrun
 =======
 
-A container runtime written in Rust.
+The small program that actually starts containers, rewritten in Rust.
 
 .. contents:: On this page
    :local:
    :depth: 1
 
 
-What is this?
-=============
+In plain terms
+==============
 
-When you run ``podman run``, or Kubernetes starts a pod, the tool you talked
-to does not create the container itself. It hands that job to a small,
-low-level program called an *OCI runtime*, which sets up the namespaces,
-cgroups, mounts, seccomp filter and capabilities, and then starts your
-process inside them. ``runc`` and ``crun`` are the two you are most likely to
-have met.
+Most server software today runs in *containers*: an application packed up
+together with everything it needs, and walled off from the rest of the
+machine so that it behaves the same everywhere and cannot trample its
+neighbours.
 
-**rustrun** is an OCI runtime written in Rust (edition 2024). It follows the
+Tools like Docker and Podman make containers pleasant to use, but they do not
+build those walls themselves. When it is time to actually start a container,
+they hand the job to a small program that talks directly to the Linux kernel.
+That program is called a **container runtime**. If Docker or Podman is the
+front of the restaurant taking your order, the runtime is the kitchen.
+
+**rustrun is a container runtime.** It is a rewrite, in the Rust programming
+language, of an existing runtime called
+`crun <https://github.com/containers/crun>`_, which is written in C. Rust was
+chosen because the compiler catches a whole family of memory bugs before the
+program ever runs, and a container runtime is exactly the kind of program
+(often running with administrator rights, always handling input it should not
+trust) where those bugs hurt the most.
+
+Who is this for?
+----------------
+
+* **If you just use Docker or Podman day to day,** you do not need to do
+  anything. This is plumbing underneath those tools, and you would only ever
+  switch to it on purpose.
+* **If you run or build container infrastructure,** rustrun is meant as a
+  drop-in replacement for crun that you can try and compare. Read
+  `Where we stand`_ before you do.
+* **If you read or write systems code,** this is a large, careful port with a
+  candid to-do list. Start at `What you may have to contend with`_.
+
+
+What is this, more precisely?
+=============================
+
+Technically, rustrun is an *OCI runtime*. It implements the
 `OCI runtime specification <https://github.com/opencontainers/runtime-spec>`_,
-and it is a port of `crun <https://github.com/containers/crun>`_, the C
-implementation from the containers project. It is not a fresh design: the C
-code was reimplemented piece by piece and checked, over and over, against
-crun's own test suite.
+the standard that Podman, CRI-O and containerd all use to ask a runtime to
+start a container. Given a container's configuration, it sets up the isolation
+the Linux kernel provides and then starts your process inside it. That means
+*namespaces* (which give the container its own view of processes, network and
+files), *cgroups* (which cap how much CPU and memory it can use), mounts, a
+*seccomp* filter (which limits the system calls it may make) and Linux
+*capabilities* (which limit what "root" inside the container is allowed to
+do). ``runc`` and ``crun`` are the runtimes you are most likely to have met.
+
+rustrun is written in Rust (edition 2024) and is a port of crun, not a fresh
+design: the C code was reimplemented piece by piece and checked, over and over,
+against crun's own test suite.
 
 The build also produces a binary named ``crun``, so Podman, CRI-O or
 containerd can use rustrun as a drop-in replacement without being told
 anything has changed.
 
-On top of the runtime, the default build includes an optional "engine":
-Podman-shaped ``pull``, ``build``, ``run``, ``ps``, ``logs``, ``stop``,
-``rm``, ``volume`` and ``compose`` commands in the same single binary, with no
-daemon. If you only want the runtime, build with ``--no-default-features``.
-The engine is the newer and less proven half of the project; see
-`What you may have to contend with`_ below.
+On top of the runtime, the default build includes an optional "engine": a
+Docker- or Podman-style command line (``pull``, ``build``, ``run``, ``ps``,
+``logs``, ``stop``, ``rm``, ``volume`` and ``compose``) inside the same single
+file, with no background service (daemon) to install. If you only want the
+runtime, build with ``--no-default-features``. The engine is the newer and
+less proven half of the project; see `What you may have to contend with`_
+below.
 
 
 Where we stand
@@ -58,8 +95,9 @@ Which crun?
 * **Current stable crun: 1.31**, published on 12 November 2026
   (`release notes <https://github.com/containers/crun/releases/tag/1.31>`_).
   rustrun has **not** been compared against 1.31 yet. That release is mostly
-  security hardening (two CVE fixes plus a long list of mount, exec and
-  symlink fixes), so the comparison matters. It is tracked as an open item in
+  security hardening (fixes for two published security vulnerabilities, known
+  as CVEs, plus a long list of smaller fixes to how mounts, commands and
+  symlinks are handled), so the comparison matters. It is tracked as an open item in
   `RUST_CONVERSION_TODO.md <RUST_CONVERSION_TODO.md>`_.
 * **rustrun's own version is 0.0.0.** There are no tagged rustrun releases
   yet.
@@ -67,50 +105,52 @@ Which crun?
 Measured parity with crun 1.30.1
 --------------------------------
 
-We run crun's own Python and C test files, unmodified, against both binaries
-in a Fedora x86-64 virtual machine, in five "legs" (default root, rootless,
-SELinux enforcing, systemd cgroups, and pty/terminal). Last measured on
-4 December 2026:
+We take crun's own test files, unmodified, and run them against both rustrun
+and the real crun 1.30.1 inside a Fedora x86-64 virtual machine. The tests are
+split into five groups, each covering a different way of running a container.
+"Pass / fail" is the number of individual tests that passed and failed. Last
+measured on 4 December 2026:
 
 .. list-table::
    :header-rows: 1
-   :widths: 30 35 35
+   :widths: 40 30 30
 
-   * - Leg
+   * - Test group
      - rustrun (pass / fail)
      - crun 1.30.1 (pass / fail)
-   * - root (default)
+   * - Default (running as administrator, "root")
      - 540 / 0
      - 493 / 47
-   * - rootless
+   * - Rootless (running without administrator rights)
      - 540 / 0
      - 522 / 18
-   * - SELinux
+   * - SELinux (an extra Linux security mode)
      - 1 / 0
      - 1 / 0
-   * - systemd
+   * - systemd (resource limits managed by systemd)
      - 115 / 0
      - 111 / 4
-   * - pty / terminal
+   * - Terminal (interactive shells and terminals)
      - 38 / 4
      - 34 / 8
 
 How to read that table honestly:
 
-* **No test that crun passes fails on rustrun**, on any leg.
-* **The four rustrun failures are shared with crun.** ``terminal-allocation``,
-  ``terminal-detach``, ``terminal-exec`` and ``terminal-exec-no-tty`` also fail
-  on real crun in this VM. They come from terminal allocation in the test
-  environment, not from a rustrun difference, so they are not being chased as
-  rustrun bugs.
+* **No test that crun passes fails on rustrun**, in any group.
+* **The four rustrun failures are shared with crun.** They are all about giving
+  a container an interactive terminal (``terminal-allocation``,
+  ``terminal-detach``, ``terminal-exec`` and ``terminal-exec-no-tty``), and
+  they also fail on real crun in this virtual machine. They come from how
+  terminals work in the test environment, not from a rustrun difference, so
+  they are not being chased as rustrun bugs.
 * **Do not read "540 vs 493" as "rustrun is better than crun".** The test
   files are newer than the 1.30.1 binary, so crun 1.30.1 fails tests for
   features it did not have yet. rustrun is held to the tests, not to the
   older binary. Against 1.31 the gap should narrow.
-* **This is a slice, not the whole suite.** The five legs are what we re-run
-  after every change. The wider frozen suite was last recorded at 453 pass,
-  1 fail and 86 skip (2 December 2026), and that run is not repeated on every
-  change.
+* **This is a slice, not the whole suite.** The five groups are what we re-run
+  after every change. The full crun test suite was last recorded at 453 pass,
+  1 fail and 86 skipped (2 December 2026), and that run is not repeated on
+  every change.
 * **Only x86-64 Linux has been tested.**
 * **Speed and memory have not been benchmarked** for rustrun. See
   `Performance`_.
