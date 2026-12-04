@@ -89,7 +89,6 @@ pub struct PreparedRun {
     pub log_path: PathBuf,
     pub rm: bool,
     pub store_root: PathBuf,
-    pub net_teardown_id: String,
 }
 
 /// Prepare bundle + network + volumes + state.
@@ -194,19 +193,30 @@ pub fn prepare_run(
     let rootfs = bundle.path.join("rootfs");
     let net = net_engine.setup(&id, mode, &rootfs, &ports, progress)?;
 
-    let cfg_path = bundle.path.join("config.json");
-    let cfg_bytes = fs::read(&cfg_path)?;
-    let mut cfg: serde_json::Value = serde_json::from_slice(&cfg_bytes)?;
-    apply_network_to_config(&mut cfg, &net)?;
-    apply_volume_mounts(&mut cfg, &mounts)?;
-    apply_process_overrides(&mut cfg, opts)?;
-    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg)?)?;
+    let finish = || -> Result<PathBuf, EngineError> {
+        let cfg_path = bundle.path.join("config.json");
+        let mut cfg: serde_json::Value = serde_json::from_slice(&fs::read(&cfg_path)?)?;
+        apply_network_to_config(&mut cfg, &net)?;
+        apply_volume_mounts(&mut cfg, &mounts)?;
+        apply_process_overrides(&mut cfg, opts)?;
+        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg)?)?;
 
-    let log_path = ContainerStore::log_path_for(store.root(), &id);
-    if let Some(parent) = log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _ = fs::File::create(&log_path);
+        let log_path = ContainerStore::log_path_for(store.root(), &id);
+        if let Some(parent) = log_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::File::create(&log_path)?;
+        Ok(log_path)
+    };
+    let log_path = match finish() {
+        Ok(log_path) => log_path,
+        Err(e) => {
+            // The error that stopped the run is the one to report.
+            let _ = net_engine.teardown(&id);
+            let _ = fs::remove_dir_all(&bundle.path);
+            return Err(e);
+        }
+    };
 
     let rec = ContainerRecord {
         id: id.clone(),
@@ -233,7 +243,11 @@ pub fn prepare_run(
         entrypoint: opts.entrypoint.clone(),
         restart_count: 0,
     };
-    cstore.save(&rec)?;
+    if let Err(e) = cstore.save(&rec) {
+        let _ = net_engine.teardown(&id);
+        let _ = fs::remove_dir_all(&bundle.path);
+        return Err(e);
+    }
 
     Ok(PreparedRun {
         id,
@@ -242,7 +256,6 @@ pub fn prepare_run(
         log_path,
         rm: opts.rm,
         store_root: store.root().to_path_buf(),
-        net_teardown_id: net.container_id,
     })
 }
 
@@ -327,7 +340,6 @@ pub fn run_image(
 ) -> Result<i32, EngineError> {
     use crate::lifecycle::{finalize_exit, spawn_shim};
     use crate::state::{ContainerStatus, ContainerStore};
-    use rustrun_net::netns_name;
 
     let prepared = prepare_run(store, image, cmd, opts, progress)?;
 
@@ -373,14 +385,12 @@ pub fn run_image(
         Err(_) => 1,
     };
 
-    if let Ok(cstore) = ContainerStore::open(store.root())
-        && let Ok(mut rec) = cstore.load(&prepared.id)
-    {
-        let _ = finalize_exit(store.root(), &mut rec, code);
+    let finalized = ContainerStore::open(store.root())
+        .and_then(|cstore| cstore.load(&prepared.id))
+        .and_then(|mut rec| finalize_exit(store.root(), &mut rec, code));
+    if let Err(e) = finalized {
+        progress(&format!("warning: cleaning up after the container: {e}"));
     }
-    let _ = std::process::Command::new("ip")
-        .args(["netns", "delete", &netns_name(&prepared.net_teardown_id)])
-        .output();
 
     if opts.rm {
         let _ = ctx.delete(&prepared.id, true);
@@ -407,7 +417,6 @@ pub fn run_shim(
 
     use crate::lifecycle::finalize_exit;
     use crate::state::{ContainerStatus, ContainerStore};
-    use rustrun_net::netns_name;
 
     let log = fs::OpenOptions::new()
         .create(true)
@@ -433,14 +442,15 @@ pub fn run_shim(
         .map_err(|e| EngineError::Runtime(e.to_string()))?;
 
     let _ = writeln!(logf, "shim exit={code}");
-    if let Ok(cstore) = ContainerStore::open(store_root)
-        && let Ok(mut rec) = cstore.load(id)
-    {
-        rec.rm = rm;
-        let _ = finalize_exit(std::path::Path::new(store_root), &mut rec, code);
+    let store_root = std::path::Path::new(store_root);
+    let finalized = ContainerStore::open(store_root)
+        .and_then(|cstore| cstore.load(id))
+        .and_then(|mut rec| {
+            rec.rm = rm;
+            finalize_exit(store_root, &mut rec, code)
+        });
+    if let Err(e) = finalized {
+        let _ = writeln!(logf, "shim cleanup failed: {e}");
     }
-    let _ = std::process::Command::new("ip")
-        .args(["netns", "delete", &netns_name(id)])
-        .output();
     Ok(code)
 }

@@ -108,12 +108,17 @@ impl NetworkEngine {
         progress: &mut dyn FnMut(&str),
     ) -> Result<ContainerNet, NetError> {
         check_container_id(container_id)?;
-        match mode {
+        let net = match mode {
             NetworkMode::Host => Ok(ContainerNet::unaddressed(mode, None, container_id)),
             NetworkMode::None => self.setup_loopback_only(container_id, rootfs, progress),
             NetworkMode::Pasta => self.setup_pasta(container_id, rootfs, progress),
             NetworkMode::Bridge => self.setup_bridge(container_id, rootfs, ports, progress),
+        };
+        if net.is_err() {
+            // The setup error is the one to report.
+            let _ = self.teardown(container_id);
         }
+        net
     }
 
     fn setup_loopback_only(
@@ -258,16 +263,19 @@ impl NetworkEngine {
         Ok(path)
     }
 
-    /// Remove what [`Self::setup`] created: published port rules, the host
-    /// veth, the netns and the address lease. Parts already gone are skipped.
-    pub fn teardown(&self, net: &ContainerNet) -> Result<(), NetError> {
-        unpublish_ports(&net.container_id);
-        if let Some(veth) = &net.host_veth {
-            ip_ignore_failure(&format!("link delete {veth}"));
-        }
-        ip_ignore_failure(&format!("netns delete {}", netns_name(&net.container_id)));
-        let _ = self.ipam()?.release(&net.container_id);
-        Ok(())
+    /// Remove what [`Self::setup`] created for `container_id`, whatever the
+    /// mode was: published port rules, the host veth, the netns and the
+    /// address lease. Parts that are already gone, or were never made, are
+    /// skipped, so this is safe to call more than once.
+    pub fn teardown(&self, container_id: &str) -> Result<(), NetError> {
+        check_container_id(container_id)?;
+        unpublish_ports(container_id);
+        ip_ignore_failure(&format!("link delete {}", host_veth_name(container_id)));
+        let name = netns_name(container_id);
+        ip_ignore_failure(&format!("netns delete {name}"));
+        // Only a record; see create_netns.
+        let _ = fs::remove_file(self.netns_dir().join(&name));
+        self.ipam()?.release(container_id)
     }
 }
 

@@ -194,14 +194,12 @@ pub fn remove_container(
         let _ = stop_container(ctx, store_root, &rec.id, 2);
     }
     let _ = ctx.delete(&rec.id, true);
-    let _ = Command::new("ip")
-        .args(["netns", "delete", &rustrun_net::netns_name(&rec.id)])
-        .output();
+    let network = teardown_network(store_root, &rec.id);
     if rec.bundle.exists() {
         let _ = fs::remove_dir_all(&rec.bundle);
     }
     cstore.remove(&rec.id)?;
-    Ok(())
+    network
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -296,12 +294,28 @@ pub fn inspect_container_json(store_root: &Path, id_or_name: &str) -> Result<Str
     Ok(serde_json::to_string_pretty(&rec)?)
 }
 
+/// Release what a container's network setup holds (port rules, address,
+/// netns). Safe to repeat.
+#[cfg(target_os = "linux")]
+fn teardown_network(store_root: &Path, id: &str) -> Result<(), EngineError> {
+    rustrun_net::NetworkEngine::open(store_root)?.teardown(id)?;
+    Ok(())
+}
+
+/// Record that the container exited with `code`, release its network, and
+/// restart or remove it as its options say. The network goes first: a
+/// restarted container reuses the id and sets its network up again.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn finalize_exit(
     store_root: &Path,
     rec: &mut ContainerRecord,
     code: i32,
 ) -> Result<(), EngineError> {
+    #[cfg(target_os = "linux")]
+    let network = teardown_network(store_root, &rec.id);
+    #[cfg(not(target_os = "linux"))]
+    let network: Result<(), EngineError> = Ok(());
+
     let cstore = ContainerStore::open(store_root)?;
     rec.status = ContainerStatus::Exited;
     rec.exit_code = Some(code);
@@ -314,7 +328,8 @@ pub fn finalize_exit(
     {
         #[cfg(target_os = "linux")]
         {
-            return schedule_restart(store_root, rec);
+            schedule_restart(store_root, rec)?;
+            return network;
         }
     }
 
@@ -329,7 +344,7 @@ pub fn finalize_exit(
             let _ = cstore.remove(&rec.id);
         }
     }
-    Ok(())
+    network
 }
 
 /// Re-spawn detached run with the same engine options (best-effort restart).
