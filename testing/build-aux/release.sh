@@ -100,13 +100,13 @@ fi
 mkdir -p "$OUTDIR"
 
 if test "$SKIP_DIST" = ""; then
-    rm -f crun-*.tar*
+    rm -f rustrun-*.tar*
 
     make dist-gzip
     make ZSTD_OPT="--ultra -c22" dist-zstd
 
-    mv crun-*.tar.gz "$OUTDIR"
-    mv crun-*.tar.zst "$OUTDIR"
+    mv rustrun-*.tar.gz "$OUTDIR"
+    mv rustrun-*.tar.zst "$OUTDIR"
 fi
 
 test -e Makefile && make distclean

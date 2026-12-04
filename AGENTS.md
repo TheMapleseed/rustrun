@@ -78,7 +78,7 @@
 
 ## Man pages
 
-- `crun.1` and `krun.1` are generated from `testing/crun.1.md` and `testing/krun.1.md` and
+- `rustrun.1` and `krun.1` are generated from `testing/rustrun.1.md` and `testing/krun.1.md` and
   kept in git. After changing a `.md` file, run `make generate-man` (in `testing/`) and
   commit the regenerated man page in the same commit.
 

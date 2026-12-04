@@ -85,7 +85,7 @@ full configure tree is present.
 
 ## Man pages
 
-The man pages are generated from `testing/crun.1.md` and `testing/krun.1.md` and kept in
+The man pages are generated from `testing/rustrun.1.md` and `testing/krun.1.md` and kept in
 git. After changing either of these files, run
 
 ```bash

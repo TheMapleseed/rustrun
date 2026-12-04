@@ -153,7 +153,7 @@ EXTRA_DIST = ../COPYING COPYING.libcrun ../README.rst TESTING.rst NEWS ../SECURI
 	tests/libcrun/json_gen_utils.h \
 	tests/libcrun/net_device.h tests/libcrun/spec.h \
 	tests/libcrun/syscalls.h \
-	crun.1.md crun.1 libcrun.lds \
+	rustrun.1.md rustrun.1 libcrun.lds \
 	krun.1.md krun.1 \
 	lua/luacrun.rockspec lua/test_lua_bindings.lua \
 	python/test_python_bindings.py
@@ -372,7 +372,7 @@ BUILT_SOURCES = .version git-version.h
 
 CLEANFILES = .version git-version.h $(LUACRUN_ROCKSPEC)
 
-man1_MANS = crun.1
+man1_MANS = rustrun.1
 
 if ENABLE_KRUN
 man1_MANS += krun.1
@@ -456,7 +456,7 @@ endif
 MD2MAN = go-md2man
 
 generate-man:
-	$(MD2MAN) -in $(srcdir)/crun.1.md -out $(srcdir)/crun.1
+	$(MD2MAN) -in $(srcdir)/rustrun.1.md -out $(srcdir)/rustrun.1
 	$(MD2MAN) -in $(srcdir)/krun.1.md -out $(srcdir)/krun.1
 
 sync:

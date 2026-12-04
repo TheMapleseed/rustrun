@@ -134,7 +134,7 @@ Users and examples
 
    * - Document
      - What it answers
-   * - `crun.1.md <../testing/crun.1.md>`_
+   * - `rustrun.1.md <../testing/rustrun.1.md>`_
      - The command-line manual. The generated man page is kept in git.
    * - `krun.1.md <../testing/krun.1.md>`_
      - The manual for the ``krun`` variant.

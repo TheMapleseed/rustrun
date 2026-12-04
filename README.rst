@@ -217,7 +217,7 @@ Other documents worth knowing about:
 * `docs/FULL_STACK_FUTURE.md <docs/FULL_STACK_FUTURE.md>`_: where the engine is
   going.
 * `AGENTS.md <AGENTS.md>`_: layout and contribution rules.
-* `testing/crun.1.md <testing/crun.1.md>`_: the user documentation (the command-line manual).
+* `testing/rustrun.1.md <testing/rustrun.1.md>`_: the user documentation (the command-line manual).
 
 
 Building and testing

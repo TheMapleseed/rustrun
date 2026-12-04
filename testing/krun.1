@@ -1,19 +1,22 @@
 .nh
-.TH crun 1 "User Commands"
+.TH rustrun 1 "User Commands"
 
 .SH NAME
-krun \- crun based OCI runtime using libkrun to run containerized programs in
+.PP
+krun - rustrun based OCI runtime using libkrun to run containerized programs in
 isolated KVM environments
 
 
 .SH SYNOPSIS
+.PP
 krun [global options] command [command options] [arguments...]
 
 
 .SH DESCRIPTION
-krun is a sub package of the crun command line program for running Linux
+.PP
+krun is a sub package of the rustrun command line program for running Linux
 containers that follow the Open Container Initiative (OCI) format. The krun
-command is a symbolic link to the crun executable, that tells crun to run in
+command is a symbolic link to the rustrun executable, that tells rustrun to run in
 krun mode.
 
 .PP
@@ -31,17 +34,20 @@ containers outside of the krun VM is more difficult.
 
 
 .SH ARCHITECTURE
+.PP
 krun operates by first setting up a standard OCI container namespace and
-cgroup configuration using crun's normal container setup code. Once the
-container environment is prepared, crun invokes libkrun to launch a
+cgroup configuration using rustrun's normal container setup code. Once the
+container environment is prepared, rustrun invokes libkrun to launch a
 microVM. The workload inside the container then runs within this microVM
 rather than directly on the host kernel.
 
 .PP
 The architecture consists of three main components:
+
+.RS
 .IP "  1." 5
-\fBcrun\fP: Sets up the container namespaces (user, pid, mount, ipc, uts, cgroup),
-mounts the root file system, and configures cgroup resource limits. crun then
+\fBrustrun\fP: Sets up the container namespaces (user, pid, mount, ipc, uts, cgroup),
+mounts the root file system, and configures cgroup resource limits. rustrun then
 hands off execution to libkrun.
 .IP "  2." 5
 \fBlibkrun\fP: The VMM (Virtual Machine Monitor) that creates and manages the
@@ -56,15 +62,19 @@ abstracts away most KVM/hypervisor complexity.
 intercepts socket operations in the guest and proxies them in the VMM's
 network context. This provides network connectivity without a guest network
 interface. TCP ports listened to by the guest can be published with Podman's
-\fB-p\fR flag. Listening on guest SOCK_DGRAM sockets is not supported.
+\fB\fC-p\fR flag. Listening on guest SOCK_DGRAM sockets is not supported.
 .IP \(bu 2
 \fBpasst\fP: A user-space networking daemon that provides port forwarding and
-NAT. crun spawns passt with a virtio-net interface backed by a Unix socket
-supplied through \fBkrun_add_net_unixstream()\fR\&. crun starts passt with
-\fB--no-dhcp-dns\fR and does not provide DNS configuration.
+NAT. rustrun spawns passt with a virtio-net interface backed by a Unix socket
+supplied through \fB\fCkrun_add_net_unixstream()\fR\&. rustrun starts passt with
+\fB\fC--no-dhcp-dns\fR and does not provide DNS configuration.
 .IP \(bu 2
 \fBTAP\fP: Direct attachment to an existing TAP interface via virtio-net, for
 advanced networking scenarios.
+
+.RE
+
+
 .RE
 
 .PP
@@ -74,8 +84,11 @@ When using passt or TAP networking, the microVM has a conventional virtio-net in
 .SH NETWORKING
 .SH Networking Modes
 .SS TSI (Transparent Socket Impersonation) - Default
+.PP
 TSI is the default networking mode when no special networking annotations are
 used. In this mode:
+
+.RS
 .IP \(bu 2
 libkrun proxies guest socket operations in the VMM's network context
 .IP \(bu 2
@@ -89,36 +102,46 @@ The guest uses the host's routing table
 .IP \(bu 2
 Listening on SOCK_DGRAM sockets is not supported
 
+.RE
+
 .PP
 TSI works by intercepting socket system calls in the guest kernel and relaying
 them to the host, making the networking appear transparent.
 
 .SS passt Networking
-When the \fBkrun.use_passt\fP annotation is set, crun spawns the passt daemon to
+.PP
+When the \fBkrun.use_passt\fP annotation is set, rustrun spawns the passt daemon to
 provide networking:
+
+.RS
 .IP \(bu 2
-crun creates a virtio-net interface backed by a Unix socket supplied through
-\fBkrun_add_net_unixstream()\fR
+rustrun creates a virtio-net interface backed by a Unix socket supplied through
+\fB\fCkrun_add_net_unixstream()\fR
 .IP \(bu 2
 passt binds to privileged ports on the host if allowed (requires CAP_NET_BIND_SERVICE
 or net.ipv4.ip_unprivileged_port_start sysctl)
 .IP \(bu 2
 passt provides NAT and port forwarding services
 .IP \(bu 2
-crun starts passt with \fB--no-dhcp-dns\fR and does not provide DNS configuration
+rustrun starts passt with \fB\fC--no-dhcp-dns\fR and does not provide DNS configuration
 .IP \(bu 2
 The microVM gets its own IP address (typically in a private range)
 .IP \(bu 2
 Port publishing works via passt's port forwarding configuration
 
+.RE
+
 .PP
-passt is invoked with \fB-t all -u all\fR to forward all TCP and UDP ports. Note
+passt is invoked with \fB\fC-t all -u all\fR to forward all TCP and UDP ports. Note
 that binding to privileged ports (< 1024) requires either the CAP_NET_BIND_SERVICE
 capability or setting the net.ipv4.ip_unprivileged_port_start sysctl.
 
 .SS TAP Networking
+.PP
 When the \fBkrun.tap_name\fP annotation is set, the microVM attaches to an
 existing TAP interface through a virtio-net device:
+
+.RS
 .IP \(bu 2
 Requires libkrun built with virtio-net support
 .IP \(bu 2
@@ -126,11 +149,11 @@ The TAP interface must already exist in the VMM's network namespace
 .IP \(bu 2
 The TAP interface must be usable by the user running the VMM
 .IP \(bu 2
-crun does not create or configure the TAP interface
+rustrun does not create or configure the TAP interface
 .IP \(bu 2
-\fB/dev/net/tun\fR must be available to the VMM
+\fB\fC/dev/net/tun\fR must be available to the VMM
 .IP \(bu 2
-The guest sees the network device as \fBeth0\fR
+The guest sees the network device as \fB\fCeth0\fR
 .IP \(bu 2
 Guest IP addressing and routes must be configured separately
 .IP \(bu 2
@@ -142,12 +165,17 @@ TSI is disabled when TAP networking is used
 .IP \(bu 2
 Mutually exclusive with \fBkrun.use_passt\fP
 
+.RE
+
 .SH Port Publishing
+.PP
 Port publishing behavior depends on the networking mode:
+
+.RS
 .IP \(bu 2
 \fBTSI mode\fP: TCP port publishing works like regular containers since libkrun proxies
-socket operations in the VMM's network context. Podman's \fB-p\fR flag works for TCP
-ports listened to by the guest. Listening on \fBSOCK_DGRAM\fR sockets from the guest
+socket operations in the VMM's network context. Podman's \fB\fC-p\fR flag works for TCP
+ports listened to by the guest. Listening on \fB\fCSOCK_DGRAM\fR sockets from the guest
 is not supported.
 .IP \(bu 2
 \fBpasst mode\fP: Port publishing works through passt's port forwarding. passt
@@ -160,30 +188,40 @@ The host network stack sees traffic from the microVM's MAC address, so port
 publishing must be configured at the network layer (e.g., via iptables rules
 or bridge configuration).
 
+.RE
+
 
 .SH TROUBLESHOOTING
 .SH Verifying krun Mode
+.PP
 To verify that a container is running in krun mode, check the kernel version
 inside the container:
 
-.EX
+.PP
+.RS
+
+.nf
 podman run --runtime krun alpine uname -a
-.EE
+
+.fi
+.RE
 
 .PP
 The kernel version will differ from the host kernel, indicating a microVM.
 
 .SH Network Issues
 .SS TSI Mode
+.PP
 If networking appears broken in TSI mode:
 - Verify the host network is functional
 - Check that the container has the correct capabilities
-- Review crun debug output with \fB--debug\fR flag
+- Review rustrun debug output with \fB\fC--debug\fR flag
 
 .SS passt Mode
+.PP
 If passt networking fails:
-- Verify passt is installed at \fB/usr/bin/passt\fR
-- Check passt logs (currently redirected to /dev/null by crun)
+- Verify passt is installed at \fB\fC/usr/bin/passt\fR
+- Check passt logs (currently redirected to /dev/null by rustrun)
 - Verify the passt socket pair was created successfully
 - For privileged port issues, check:
   - CAP_NET_BIND_SERVICE capability
@@ -191,47 +229,65 @@ If passt networking fails:
 - Test passt directly with a simple configuration
 
 .SS TAP Mode
+.PP
 If TAP networking fails:
 - Verify the TAP interface exists and is up in the VMM's network namespace:
-  \fBip link show tap0\fR
+  \fB\fCip link show tap0\fR
 - Check libkrun was built with virtio-net support
 - Verify the TAP interface is accessible to the user running the VMM
-- Check that \fB/dev/net/tun\fR is available to the VMM
+- Check that \fB\fC/dev/net/tun\fR is available to the VMM
 - Check for SELinux/AppArmor denials
 
 .SH Debug Output
-Increase crun's verbosity for troubleshooting:
+.PP
+Increase rustrun's verbosity for troubleshooting:
 
-.EX
+.PP
+.RS
+
+.nf
 podman run --runtime krun --log-level=debug ...
-.EE
+
+.fi
+.RE
 
 .PP
 This shows detailed information about libkrun initialization, networking setup,
 and microVM configuration.
 
 .SH Checking microVM State
+.PP
 To inspect the microVM's configuration, there are two relevant configuration
 files:
+
+.RS
 .IP "  1." 5
-\fBOCI config.json\fP: Kept in the crun state directory (typically
+\fBOCI config.json\fP: Kept in the rustrun state directory (typically
 /run/crun or the configured state root). This contains the OCI container
 configuration.
 .IP "  2." 5
-\fBGuest /.krun_config.json\fP: Written by crun into the container root
+\fBGuest /.krun_config.json\fP: Written by rustrun into the container root
 file system for the guest. This contains the libkrun VM configuration.
+
+.RE
 
 .PP
 For OCI configuration, check the state directory. For VM-specific settings,
 inspect the guest-side configuration file from within the container.
 
 .SH Inspecting Network Layout
+.PP
 To understand the network configuration inside a running krun container:
 
-.EX
+.PP
+.RS
+
+.nf
 podman exec -it <container> ip addr show
 podman exec -it <container> ip route show
-.EE
+
+.fi
+.RE
 
 .PP
 This shows the network interfaces and routing table from inside the microVM.
@@ -241,28 +297,40 @@ networking mode affects the container's view of the network.
 .PP
 For passt mode, you can also check the passt process on the host:
 
-.EX
+.PP
+.RS
+
+.nf
 ps aux | grep passt
-.EE
+
+.fi
+.RE
 
 .SH Common Issues
 .SS Container fails to start with KVM errors
+.RS
 .IP \(bu 2
-Verify KVM is available: \fBlsmod | grep kvm\fR
+Verify KVM is available: \fB\fClsmod | grep kvm\fR
 .IP \(bu 2
 Check hardware virtualization is enabled in BIOS/UEFI
 .IP \(bu 2
 Verify nested virtualization if using \fBkrun.nested_virt\fP
 
+.RE
+
 .SS passt fails to start
+.RS
 .IP \(bu 2
-Ensure passt is installed at \fB/usr/bin/passt\fR
+Ensure passt is installed at \fB\fC/usr/bin/passt\fR
 .IP \(bu 2
 Check that passt can be executed by the container user
 .IP \(bu 2
 Verify no firewall rules block passt operation
 
+.RE
+
 .SS Performance issues
+.RS
 .IP \(bu 2
 Increase VM memory with krun.ram_mib
 .IP \(bu 2
@@ -270,22 +338,32 @@ Increase vCPUs with krun.cpus
 .IP \(bu 2
 Consider using virtio-fs optimization options in a \fB\&.krun_vm.json\fP file
 
+.RE
+
 
 .SH CONFIGURATION
+.PP
 The microVM can be configured through OCI annotations or a
 \fB\&.krun_vm.json\fP file placed at the root of the container image.
 When both are present, OCI annotations take precedence.
 
 .SH OCI Annotations
+.PP
 OCI annotations can be passed at container creation time. For
 example, with podman:
 
-.EX
+.PP
+.RS
+
+.nf
 podman run --runtime=krun --annotation krun.nested_virt=1 ...
-.EE
+
+.fi
+.RE
 
 .PP
 The following annotations are supported:
+
 .TP
 \fBkrun.cpus\fP=\fINUM\fP
 Number of vCPUs for the microVM (maximum 16). If not set, defaults
@@ -312,18 +390,21 @@ so the same limitations apply to passt as to the container. In particular,
 forwarding to a container port below 1024 may fail unless
 net.ipv4.ip_unprivileged_port_start is set to a value lower than or equal
 to the target port. For example:
+.PP
+.RS
 
-.EX
+.nf
 podman run --runtime krun \\
   --annotation krun.use_passt=1 \\
   --rm \\
   -p 10000:100 \\
   --sysctl net.ipv4.ip_unprivileged_port_start=100 \\
   alpine nc -l -p 100
-.EE
 
+.fi
+.RE
 This is expected behavior caused by the confinement in which passt runs,
-not a crun port-forwarding implementation bug.
+not a rustrun port-forwarding implementation bug.
 
 .TP
 \fBkrun.tap_name\fP=\fINAME\fP
@@ -357,10 +438,13 @@ Select an alternative libkrun variant. Supported values are
 Nitro Enclaves).
 
 .SH VM Configuration File
+.PP
 A \fB\&.krun_vm.json\fP file can be placed at the root of the container
 image to provide default VM settings. It must be a regular file not
 bigger than 64 KiB. The file is a JSON object with the following
 optional fields:
+
+.RS
 .IP \(bu 2
 \fBcpus\fP (integer): same as the \fBkrun.cpus\fP annotation.
 .IP \(bu 2
@@ -383,6 +467,8 @@ optional fields:
 \fBvirtiofs_shm_size\fP (integer): VirtioFS DAX shared memory size in
 bytes (defaults to 512 MiB).
 
+.RE
+
 .PP
 The following options are only available through OCI annotations and
 are not read from the configuration file: \fBgpu_flags\fP,
@@ -391,14 +477,21 @@ are not read from the configuration file: \fBgpu_flags\fP,
 .PP
 Example:
 
-.EX
+.PP
+.RS
+
+.nf
 {"cpus": 4, "ram_mib": 2048}
-.EE
+
+.fi
+.RE
 
 
 .SH COMMANDS
-See crun.1 man page for the commands available to krun
+.PP
+See rustrun.1 man page for the commands available to krun
 
 
 .SH SEE ALSO
-crun.1
+.PP
+rustrun.1

@@ -1,7 +1,7 @@
 AC_PREREQ([2.69])
-AC_INIT([crun],
+AC_INIT([rustrun],
 	m4_esyscmd([build-aux/git-version-gen --prefix "" .tarball-version]),
-	[giuseppe@scrivano.org])
+	[https://github.com/TheMapleseed/rustrun/issues])
 AC_CONFIG_AUX_DIR([build-aux])
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_MACRO_DIR([m4])

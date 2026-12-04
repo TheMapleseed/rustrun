@@ -78,18 +78,18 @@ jobs:
 
       - run: |
           mkdir /tmp/artifact
-          mv out/*.tar.gz /tmp/artifact/crun.tar.gz
-          mv out/*.tar.zst /tmp/artifact/crun.tar.zst
+          mv out/*.tar.gz /tmp/artifact/rustrun.tar.gz
+          mv out/*.tar.zst /tmp/artifact/rustrun.tar.zst
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: crun.tar.gz
-          path: /tmp/artifact/crun.tar.gz
+          name: rustrun.tar.gz
+          path: /tmp/artifact/rustrun.tar.gz
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: crun.tar.zst
-          path: /tmp/artifact/crun.tar.zst
+          name: rustrun.tar.zst
+          path: /tmp/artifact/rustrun.tar.zst
 
   # Keep the "artifact" name: it is a required status check.
   artifact:
@@ -136,19 +136,19 @@ jobs:
             mv "artifacts/rustrun-linux-${ARCH}" "release/rustrun-${VERSION}-linux-${ARCH}"
             mv "artifacts/rustrun-linux-${ARCH}-disable-systemd" "release/rustrun-${VERSION}-linux-${ARCH}-disable-systemd"
           done
-          mv artifacts/crun.tar.gz "release/crun-${VERSION}.tar.gz"
-          mv artifacts/crun.tar.zst "release/crun-${VERSION}.tar.zst"
+          mv artifacts/rustrun.tar.gz "release/rustrun-${VERSION}.tar.gz"
+          mv artifacts/rustrun.tar.zst "release/rustrun-${VERSION}.tar.zst"
           (cd release && sha256sum -- * > CHECKSUMS)
 
       - name: Extract release notes from NEWS
         run: |
-          awk -v hdr="* crun-${GITHUB_REF_NAME}" '
+          awk -v hdr="* rustrun-${GITHUB_REF_NAME}" '
             $0 == hdr { capture = 1; next }
-            capture && /^\* crun-/ { exit }
+            capture && /^\* rustrun-/ { exit }
             capture { print }
-          ' testing/NEWS > release-notes.md
+          ' NEWS > release-notes.md
           if ! grep -q '[^[:space:]]' release-notes.md; then
-            echo "no '* crun-${GITHUB_REF_NAME}' section found in NEWS" >&2
+            echo "no '* rustrun-${GITHUB_REF_NAME}' section found in NEWS" >&2
             exit 1
           fi
           cat release-notes.md

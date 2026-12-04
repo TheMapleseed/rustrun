@@ -1,9 +1,9 @@
-crun 1 "User Commands"
+rustrun 1 "User Commands"
 ==================================================
 
 # NAME
 
-krun - crun based OCI runtime using libkrun to run containerized programs in
+krun - rustrun based OCI runtime using libkrun to run containerized programs in
 isolated KVM environments
 
 # SYNOPSIS
@@ -12,9 +12,9 @@ krun [global options] command [command options] [arguments...]
 
 # DESCRIPTION
 
-krun is a sub package of the crun command line program for running Linux
+krun is a sub package of the rustrun command line program for running Linux
 containers that follow the Open Container Initiative (OCI) format. The krun
-command is a symbolic link to the crun executable, that tells crun to run in
+command is a symbolic link to the rustrun executable, that tells rustrun to run in
 krun mode.
 
 krun uses the dynamic libkrun library to run processes in an isolated
@@ -30,15 +30,15 @@ containers outside of the krun VM is more difficult.
 # ARCHITECTURE
 
 krun operates by first setting up a standard OCI container namespace and
-cgroup configuration using crun's normal container setup code. Once the
-container environment is prepared, crun invokes libkrun to launch a
+cgroup configuration using rustrun's normal container setup code. Once the
+container environment is prepared, rustrun invokes libkrun to launch a
 microVM. The workload inside the container then runs within this microVM
 rather than directly on the host kernel.
 
 The architecture consists of three main components:
 
-1. **crun**: Sets up the container namespaces (user, pid, mount, ipc, uts, cgroup),
-   mounts the root file system, and configures cgroup resource limits. crun then
+1. **rustrun**: Sets up the container namespaces (user, pid, mount, ipc, uts, cgroup),
+   mounts the root file system, and configures cgroup resource limits. rustrun then
    hands off execution to libkrun.
 
 2. **libkrun**: The VMM (Virtual Machine Monitor) that creates and manages the
@@ -53,8 +53,8 @@ The architecture consists of three main components:
      interface. TCP ports listened to by the guest can be published with Podman's
      `-p` flag. Listening on guest SOCK_DGRAM sockets is not supported.
    - **passt**: A user-space networking daemon that provides port forwarding and
-     NAT. crun spawns passt with a virtio-net interface backed by a Unix socket
-     supplied through `krun_add_net_unixstream()`. crun starts passt with
+     NAT. rustrun spawns passt with a virtio-net interface backed by a Unix socket
+     supplied through `krun_add_net_unixstream()`. rustrun starts passt with
      `--no-dhcp-dns` and does not provide DNS configuration.
    - **TAP**: Direct attachment to an existing TAP interface via virtio-net, for
      advanced networking scenarios.
@@ -82,15 +82,15 @@ them to the host, making the networking appear transparent.
 
 ### passt Networking
 
-When the **krun.use_passt** annotation is set, crun spawns the passt daemon to
+When the **krun.use_passt** annotation is set, rustrun spawns the passt daemon to
 provide networking:
 
-- crun creates a virtio-net interface backed by a Unix socket supplied through
+- rustrun creates a virtio-net interface backed by a Unix socket supplied through
   `krun_add_net_unixstream()`
 - passt binds to privileged ports on the host if allowed (requires CAP_NET_BIND_SERVICE
   or net.ipv4.ip_unprivileged_port_start sysctl)
 - passt provides NAT and port forwarding services
-- crun starts passt with `--no-dhcp-dns` and does not provide DNS configuration
+- rustrun starts passt with `--no-dhcp-dns` and does not provide DNS configuration
 - The microVM gets its own IP address (typically in a private range)
 - Port publishing works via passt's port forwarding configuration
 
@@ -106,7 +106,7 @@ existing TAP interface through a virtio-net device:
 - Requires libkrun built with virtio-net support
 - The TAP interface must already exist in the VMM's network namespace
 - The TAP interface must be usable by the user running the VMM
-- crun does not create or configure the TAP interface
+- rustrun does not create or configure the TAP interface
 - `/dev/net/tun` must be available to the VMM
 - The guest sees the network device as `eth0`
 - Guest IP addressing and routes must be configured separately
@@ -152,13 +152,13 @@ The kernel version will differ from the host kernel, indicating a microVM.
 If networking appears broken in TSI mode:
 - Verify the host network is functional
 - Check that the container has the correct capabilities
-- Review crun debug output with `--debug` flag
+- Review rustrun debug output with `--debug` flag
 
 ### passt Mode
 
 If passt networking fails:
 - Verify passt is installed at `/usr/bin/passt`
-- Check passt logs (currently redirected to /dev/null by crun)
+- Check passt logs (currently redirected to /dev/null by rustrun)
 - Verify the passt socket pair was created successfully
 - For privileged port issues, check:
   - CAP_NET_BIND_SERVICE capability
@@ -177,7 +177,7 @@ If TAP networking fails:
 
 ## Debug Output
 
-Increase crun's verbosity for troubleshooting:
+Increase rustrun's verbosity for troubleshooting:
 
     podman run --runtime krun --log-level=debug ...
 
@@ -189,11 +189,11 @@ and microVM configuration.
 To inspect the microVM's configuration, there are two relevant configuration
 files:
 
-1. **OCI config.json**: Kept in the crun state directory (typically
+1. **OCI config.json**: Kept in the rustrun state directory (typically
    /run/crun or the configured state root). This contains the OCI container
    configuration.
 
-2. **Guest /.krun_config.json**: Written by crun into the container root
+2. **Guest /.krun_config.json**: Written by rustrun into the container root
    file system for the guest. This contains the libkrun VM configuration.
 
 For OCI configuration, check the state directory. For VM-specific settings,
@@ -280,7 +280,7 @@ The following annotations are supported:
           alpine nc -l -p 100
 
     This is expected behavior caused by the confinement in which passt runs,
-    not a crun port-forwarding implementation bug.
+    not a rustrun port-forwarding implementation bug.
 
 **krun.tap_name**=*NAME*
 :   Attach the microVM to an existing TAP interface *NAME* through a
@@ -340,7 +340,7 @@ Example:
 
 # COMMANDS
 
-See crun.1 man page for the commands available to krun
+See rustrun.1 man page for the commands available to krun
 
 # SEE ALSO
-crun.1
+rustrun.1
