@@ -42,7 +42,7 @@ fn unpack_layer_stream(reader: &mut dyn Read, rootfs: &Path) -> Result<(), Engin
         return unpack_tar(dec, rootfs);
     }
     if n >= 4 && peek[0] == 0x28 && peek[1] == 0xb5 && peek[2] == 0x2f && peek[3] == 0xfd {
-        let dec = zstd::stream::read::Decoder::new(io::Cursor::new(chain))
+        let dec = ruzstd::decoding::StreamingDecoder::new(io::Cursor::new(chain))
             .map_err(|e| EngineError::Msg(format!("zstd: {e}")))?;
         return unpack_tar(dec, rootfs);
     }
@@ -152,4 +152,51 @@ fn remove_path(path: &Path) -> Result<(), EngineError> {
 pub fn unpack_layer_file(path: &Path, rootfs: &Path) -> Result<(), EngineError> {
     let mut f = File::open(path)?;
     unpack_layer_stream(&mut f, rootfs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use tempfile::tempdir;
+
+    fn sample_tar() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let body = b"hello from a zstd layer\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "etc/greeting", &body[..])
+            .unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn unpacks_zstd_compressed_layer() {
+        let layer = compress_to_vec(&sample_tar()[..], CompressionLevel::Fastest);
+        assert_eq!(layer[..4], [0x28, 0xb5, 0x2f, 0xfd], "zstd magic");
+        let rootfs = tempdir().unwrap();
+        unpack_layer_stream(&mut io::Cursor::new(layer), rootfs.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(rootfs.path().join("etc/greeting")).unwrap(),
+            "hello from a zstd layer\n"
+        );
+    }
+
+    #[test]
+    fn unpacks_uncompressed_layer() {
+        let rootfs = tempdir().unwrap();
+        unpack_layer_stream(&mut io::Cursor::new(sample_tar()), rootfs.path()).unwrap();
+        assert!(rootfs.path().join("etc/greeting").is_file());
+    }
+
+    #[test]
+    fn truncated_zstd_layer_is_an_error() {
+        let mut layer = compress_to_vec(&sample_tar()[..], CompressionLevel::Fastest);
+        layer.truncate(layer.len() / 2);
+        let rootfs = tempdir().unwrap();
+        assert!(unpack_layer_stream(&mut io::Cursor::new(layer), rootfs.path()).is_err());
+    }
 }

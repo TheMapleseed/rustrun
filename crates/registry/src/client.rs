@@ -328,7 +328,11 @@ struct Platform {
 /// HTTP agent for registry traffic. Error statuses come back as responses so
 /// a 401 challenge and error bodies can be read; `check_status` rejects them.
 fn new_agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls_rustcrypto::provider()))
+        .build();
     ureq::Agent::config_builder()
+        .tls_config(tls)
         .http_status_as_error(false)
         .build()
         .into()
