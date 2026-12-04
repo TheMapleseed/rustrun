@@ -1,12 +1,12 @@
-# crun threat model
+# rustrun threat model
 
-This document describes what crun considers a security vulnerability. It
+This document describes what rustrun considers a security vulnerability. It
 expands on the security scope in [SECURITY.md](SECURITY.md), which is
 authoritative.
 
-## What crun is
+## What rustrun is
 
-crun is a low-level OCI container runtime. The product binary is implemented in
+rustrun is a low-level OCI container runtime. The product binary is implemented in
 Rust (`crates/rustrun`, edition 2024). The public C library ABI (`libcrun.h`) is
 implemented by `crates/libcrun-capi`. Historical C under `testing/tests/libcrun/`
 is frozen test/fuzzer support only (see `testing/RUST_CONVERSION.md` **M5.4**).
@@ -17,23 +17,23 @@ the container process. It can also be used as a library (`libcrun`), run
 WebAssembly workloads through handlers, and start containers in a VM through
 libkrun.
 
-crun is not a container engine or daemon (Podman, CRI-O, containerd), an image
+rustrun is not a container engine or daemon (Podman, CRI-O, containerd), an image
 builder or puller, an orchestrator, a hypervisor, or a network or storage
 manager. It is invoked by an engine, usually on behalf of an unprivileged or
 privileged user.
 
 ## Core principle
 
-crun is responsible for correctly enforcing the isolation that the OCI
-configuration asks for. If crun implements what `config.json` requests and the
-container behaves as configured, there is no crun vulnerability, even if the
+rustrun is responsible for correctly enforcing the isolation that the OCI
+configuration asks for. If rustrun implements what `config.json` requests and the
+container behaves as configured, there is no rustrun vulnerability, even if the
 configuration is insecure. A vulnerability exists when untrusted content makes
-crun's actual behavior weaker than the isolation it was asked to provide.
+rustrun's actual behavior weaker than the isolation it was asked to provide.
 
 ## Assets
 
 - The host file system, processes and kernel state outside the container.
-- The privileges of the user running crun (root or rootless).
+- The privileges of the user running rustrun (root or rootless).
 - Other containers running on the same host.
 - The integrity of the security policy requested for the container
   (capabilities, seccomp, LSM, masked/read-only paths, no-new-privileges).
@@ -44,16 +44,16 @@ crun's actual behavior weaker than the isolation it was asked to provide.
 |-------|-------------|-------|
 | OCI runtime configuration (`config.json`) | **Trusted** | Provided by the container engine, which is responsible for validating user input. |
 | Command line, environment, `--root`, `--log`, console socket, pid file paths | **Trusted** | Provided by the engine/operator. |
-| crun-specific annotations, including the ones listed under `potentiallyUnsafeConfigAnnotations` in `crun features` | **Trusted** | Callers must validate them; they intentionally weaken isolation. |
+| rustrun-specific annotations, including the ones listed under `potentiallyUnsafeConfigAnnotations` in `rustrun features` | **Trusted** | Callers must validate them; they intentionally weaken isolation. |
 | Container rootfs contents (binaries, libraries, symlinks, device nodes, mount points, `/proc` and `/sys` content seen from inside) | **Untrusted** | Primary attacker-controlled input. |
-| Processes running inside the container | **Untrusted** | They can race crun while it is setting up the container. |
-| Files read from the rootfs by crun (e.g. `/etc/passwd`, `/etc/group`, `/etc/hosts` handling, `/etc/ld.so.*`, shared libraries loaded by handlers) | **Untrusted** | |
+| Processes running inside the container | **Untrusted** | They can race rustrun while it is setting up the container. |
+| Files read from the rootfs by rustrun (e.g. `/etc/passwd`, `/etc/group`, `/etc/hosts` handling, `/etc/ld.so.*`, shared libraries loaded by handlers) | **Untrusted** | |
 | Bundle files other than `config.json` and the rootfs | Trusted | Provided by the engine. |
 
 ## Attacker model
 
 The attacker controls the contents of a container image/rootfs and the code
-running inside the container, but does not control `config.json`, crun's
+running inside the container, but does not control `config.json`, rustrun's
 arguments, or the host. The attacker's goals are to:
 
 1. Escape the container (read or write host files, access host processes or
@@ -67,23 +67,23 @@ arguments, or the host. The attacker's goals are to:
 ## In scope (vulnerabilities)
 
 - Symlink, bind-mount, `..` traversal, or mount-point tricks in the rootfs
-  that make crun read, write, mount, chmod/chown or create files outside the
+  that make rustrun read, write, mount, chmod/chown or create files outside the
   rootfs (TOCTOU races included, e.g. against `openat2`/`O_PATH` based
   resolution, `/proc/self/fd` usage, and mount destination handling).
 - Memory-safety or parsing bugs triggered by attacker-controlled rootfs data
-  (e.g. when crun parses `/etc/passwd`, `/etc/group`, or other files located
-  inside the container) that lead to code execution in crun's context.
-- File system layouts that cause crun to apply an incorrect or weaker security
+  (e.g. when rustrun parses `/etc/passwd`, `/etc/group`, or other files located
+  inside the container) that lead to code execution in rustrun's context.
+- File system layouts that cause rustrun to apply an incorrect or weaker security
   policy than the one requested (e.g. dropped seccomp filter, missing
   capability drop, skipped masked/readonly paths, wrong LSM label).
 - Leaking host file descriptors, host mounts or host namespaces into the
   container process, or leaving the container process able to reach them.
-- Races between crun's setup phase and container processes that let the
-  container affect crun's behavior (`/proc/<pid>` handling, `exec` into a
-  running container, `crun exec` joining namespaces/cgroups, checkpoint and
+- Races between rustrun's setup phase and container processes that let the
+  container affect rustrun's behavior (`/proc/<pid>` handling, `exec` into a
+  running container, `rustrun exec` joining namespaces/cgroups, checkpoint and
   restore handling).
-- Container escape through crun's own binary, e.g. re-executing a
-  rootfs-controlled copy of crun (see the cloned-binary protection against
+- Container escape through rustrun's own binary, e.g. re-executing a
+  rootfs-controlled copy of rustrun (see the cloned-binary protection against
   CVE-2019-5736 style attacks).
 - Privilege escalation in the rootless path (user namespace setup,
   `newuidmap`/`newgidmap` interaction, `/proc/self/uid_map` handling).
@@ -96,20 +96,20 @@ arguments, or the host. The attacker's goals are to:
 - Misuse of `potentiallyUnsafeConfigAnnotations`; validating them is the
   responsibility of the caller.
 - Bugs that need the attacker to already control the host, the container
-  engine, crun's command line or environment, or the crun binary itself.
+  engine, rustrun's command line or environment, or the rustrun binary itself.
 - Denial of service by a container against itself, or resource exhaustion that
-  is bounded by the cgroup limits the engine requested. If crun fails to apply
+  is bounded by the cgroup limits the engine requested. If rustrun fails to apply
   limits that are present in the configuration, that is in scope.
 - Kernel vulnerabilities or weaknesses in kernel isolation primitives
-  (namespaces, cgroups, seccomp, LSMs) that crun merely uses.
+  (namespaces, cgroups, seccomp, LSMs) that rustrun merely uses.
 - The shared-kernel model of containers: containers run on the host kernel by
   design, and stronger isolation needs a hypervisor-based runtime.
 - The content of container images (malicious binaries, vulnerable libraries,
-  leaked secrets). crun does not build, pull or scan images; only a rootfs
-  that tricks crun itself is in scope.
+  leaked secrets). rustrun does not build, pull or scan images; only a rootfs
+  that tricks rustrun itself is in scope.
 - Vulnerabilities in third-party WebAssembly runtimes, libkrun, CRIU,
   libseccomp, libcap, systemd or other dynamically loaded libraries; these
-  should be reported to the respective projects unless crun misuses them.
+  should be reported to the respective projects unless rustrun misuses them.
 - Issues only reproducible in unsupported or end-of-life releases (see
   "Supported Versions" in SECURITY.md).
 - Findings in tests, CI configuration, documentation, fuzzing harnesses and
@@ -121,7 +121,7 @@ arguments, or the host. The attacker's goals are to:
 
 - Path resolution confined to the rootfs using `openat2`/`O_PATH` and
   descriptors rather than string paths where possible.
-- Execution through a sealed memfd clone of the crun binary
+- Execution through a sealed memfd clone of the rustrun binary
   (`cloned_binary.c`) to defend against binary overwrite.
 - Fuzzing (honggfuzz), AddressSanitizer runs, `clang-check` and
   `clang-format` in CI.
@@ -131,8 +131,8 @@ arguments, or the host. The attacker's goals are to:
 The code that handles the container rootfs and applies the security policy:
 rootfs and mount setup, path resolution, namespace and user namespace setup,
 `exec` into a running container, seccomp and capabilities, cgroup setup, and
-the container state files that later crun invocations read back. The sealed
-copy of the crun binary also matters.
+the container state files that later rustrun invocations read back. The sealed
+copy of the rustrun binary also matters.
 
 Less important: the generated OCI JSON parser in `testing/libocispec/` (it only reads
 the trusted `config.json`), the bundled BLAKE3 code, packaging, documentation,
@@ -156,7 +156,7 @@ the bindings and `testing/tests/`.
   controlled. A realistic proof of concept builds a malicious rootfs (for
   example one containing symlinks, odd mount points or device nodes), runs it
   through a container engine, and shows a read, write or privilege effect on
-  the host. Running crun by hand, as above, is fine for development, but it
+  the host. Running rustrun by hand, as above, is fine for development, but it
   does not by itself demonstrate a vulnerability; see "Reporting".
 
 ## How to rate severity
@@ -181,21 +181,21 @@ the bindings and `testing/tests/`.
   for (host mounts, added capabilities, disabled seccomp, host namespaces).
 - Do not report build, packaging, CI, test or documentation issues.
 - Do not report problems in the kernel, libseccomp, libcap, CRIU, systemd or
-  other libraries unless crun uses them incorrectly.
-- Do not report a crash that only happens when running crun as a library with
+  other libraries unless rustrun uses them incorrectly.
+- Do not report a crash that only happens when running rustrun as a library with
   invalid arguments from a trusted caller.
 
 ## Reporting
 
 The proof of concept must use at least one high-level container runtime or
 engine (for example Podman, CRI-O, containerd or Kubernetes) and must not
-invoke crun directly. When crun is invoked directly, the reporter controls
+invoke rustrun directly. When rustrun is invoked directly, the reporter controls
 `config.json`, which is trusted, so the issue cannot be told apart from an
 explicit configuration request. If an issue can only be reproduced by running
-crun directly, it is not a crun vulnerability.
+rustrun directly, it is not a rustrun vulnerability.
 
 Prefer a short reproducer and a small patch that matches the surrounding code
 style (see `AGENTS.md`).
 
 Report suspected vulnerabilities privately through GitHub Security Advisories:
-<https://github.com/containers/crun/security>.
+<https://github.com/TheMapleseed/rustrun/security>.

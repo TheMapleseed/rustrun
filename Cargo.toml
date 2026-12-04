@@ -26,7 +26,7 @@ exclude = ["testing/contrib/seccomp-notify-plugin-rust", "third_party/proc-macro
 [workspace.package]
 edition = "2024"
 license = "LGPL-2.1-or-later"
-repository = "https://github.com/containers/crun"
+repository = "https://github.com/TheMapleseed/rustrun"
 # Wasmtime 50 / Wasmer 7 need a recent stable; libcrun-capi variadic ABI
 # needs `c_variadic` (stable since 1.99).
 rust-version = "1.99"

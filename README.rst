@@ -1,9 +1,3 @@
-.. image:: docs/crun.svg
-   :width: 450
-   :height: 450
-   :align: center
-   :alt: rustrun logo
-
 =======
 rustrun
 =======

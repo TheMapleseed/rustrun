@@ -1,6 +1,6 @@
 # **Reporting a Security Vulnerability or Incident**
 
-Please do not report security vulnerabilities or security incidents via public channels (such as GitHub Issues or Pull Requests). To ensure coordinated disclosure, submit your findings through [GitHub Security Advisories](https://github.com/containers/crun/security).
+Please do not report security vulnerabilities or security incidents via public channels (such as GitHub Issues or Pull Requests). To ensure coordinated disclosure, submit your findings through [GitHub Security Advisories](https://github.com/TheMapleseed/rustrun/security).
 
 ## **Submission Guidelines**
 
@@ -25,7 +25,7 @@ Our goal is to assess the report, coordinate fix and disclosure as quickly as po
 
 Direct all security questions and vulnerability reports to:
 
-- **GitHub**: [Security Advisories](https://github.com/containers/crun/security)
+- **GitHub**: [Security Advisories](https://github.com/TheMapleseed/rustrun/security)
 
 ## **Security Scope**
 
@@ -36,9 +36,9 @@ trust boundaries and of what is in and out of scope.
 
 A security vulnerability is any issue where untrusted content can be used to escape the container sandbox, escalate privileges, or otherwise compromise the host. The primary source of untrusted content is the **container rootfs** — everything inside it (binaries, libraries, symlinks, device nodes, etc.) must be treated as potentially malicious. For example:
 
-- A crafted symlink or mount point inside the rootfs that tricks crun into writing or reading files on the host.
-- A malicious binary in the rootfs that exploits a parsing bug in crun to escape the container.
-- A specially crafted file system layout that causes crun to apply incorrect security policies.
+- A crafted symlink or mount point inside the rootfs that tricks rustrun into writing or reading files on the host.
+- A malicious binary in the rootfs that exploits a parsing bug in rustrun to escape the container.
+- A specially crafted file system layout that causes rustrun to apply incorrect security policies.
 
 ### What is NOT considered a security vulnerability
 
@@ -52,21 +52,21 @@ These are expected behaviors when the configuration explicitly requests them.
 
 ### Annotations
 
-Some crun-specific annotations are marked as **potentially unsafe** and are listed in the output of `crun features` under `potentiallyUnsafeConfigAnnotations`. These annotations intentionally accept arbitrary values and modify container behavior in ways that may weaken isolation. It is the sole responsibility of the caller (the container engine or orchestrator) to validate these values before passing them to crun. A misconfigured unsafe annotation is not a crun security vulnerability.
+Some rustrun-specific annotations are marked as **potentially unsafe** and are listed in the output of `rustrun features` under `potentiallyUnsafeConfigAnnotations`. These annotations intentionally accept arbitrary values and modify container behavior in ways that may weaken isolation. It is the sole responsibility of the caller (the container engine or orchestrator) to validate these values before passing them to rustrun. A misconfigured unsafe annotation is not a rustrun security vulnerability.
 
 ## **Security Policy**
 
 ### Secure Development Practices
 
-crun adheres to secure development practices throughout its lifecycle. The codebase is subject to fuzz testing with [honggfuzz](https://github.com/google/honggfuzz), runtime analysis with AddressSanitizer, and automated code quality checks using clang-check and clang-format. These tools run as part of the CI pipeline on every pull request to detect and prevent security issues before they are merged.
+rustrun adheres to secure development practices throughout its lifecycle. The codebase is subject to fuzz testing with [honggfuzz](https://github.com/google/honggfuzz), runtime analysis with AddressSanitizer, and automated code quality checks using clang-check and clang-format. These tools run as part of the CI pipeline on every pull request to detect and prevent security issues before they are merged.
 
 ### Vulnerability Management and Coordinated Disclosure
 
-When a security vulnerability is reported, the maintainers will acknowledge receipt, assess severity, and work on a fix under embargo. We follow coordinated vulnerability disclosure (CVD) practices: fixes are developed privately, a CVE is requested when appropriate, and the fix is released alongside a public advisory. Security advisories are published at [GitHub Security Advisories](https://github.com/containers/crun/security/advisories). We coordinate with downstream distributors and affected parties before public disclosure to allow them time to prepare patches.
+When a security vulnerability is reported, the maintainers will acknowledge receipt, assess severity, and work on a fix under embargo. We follow coordinated vulnerability disclosure (CVD) practices: fixes are developed privately, a CVE is requested when appropriate, and the fix is released alongside a public advisory. Security advisories are published at [GitHub Security Advisories](https://github.com/TheMapleseed/rustrun/security/advisories). We coordinate with downstream distributors and affected parties before public disclosure to allow them time to prepare patches.
 
 ## **Supported Versions**
 
-We regularly perform patch releases for the supported latest version ([latest release](https://github.com/containers/crun/releases/latest)), which contains fixes for relevant security vulnerabilities and important bugs. Prior releases might receive critical security fixes on a best-effort basis. However, we cannot guarantee that security fixes will get back-ported to these unsupported versions, unless stated otherwise in our support matrix.
+We regularly perform patch releases for the supported latest version ([latest release](https://github.com/TheMapleseed/rustrun/releases/latest)), which contains fixes for relevant security vulnerabilities and important bugs. Prior releases might receive critical security fixes on a best-effort basis. However, we cannot guarantee that security fixes will get back-ported to these unsupported versions, unless stated otherwise in our support matrix.
 
 ## **EU Cyber Resilience Act — Open Source Steward Statement**
 
