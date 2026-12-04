@@ -2,6 +2,23 @@
 rustrun
 =======
 
+.. raw:: html
+
+   <p align="center">
+     <picture>
+       <source media="(prefers-color-scheme: dark)" srcset="docs/rustrun-dark.svg">
+       <img src="docs/rustrun-light.svg" alt="rustrun logo" width="260">
+     </picture>
+   </p>
+
+   <p align="center">
+     <a href="https://github.com/TheMapleseed/rustrun/actions/workflows/test.yaml"><img src="https://github.com/TheMapleseed/rustrun/actions/workflows/test.yaml/badge.svg" alt="test workflow status"></a>
+     <a href="https://github.com/TheMapleseed/rustrun/actions/workflows/rust.yml"><img src="https://github.com/TheMapleseed/rustrun/actions/workflows/rust.yml/badge.svg" alt="rust workflow status"></a>
+     <a href="https://github.com/TheMapleseed/rustrun/actions/workflows/release.yaml"><img src="https://github.com/TheMapleseed/rustrun/actions/workflows/release.yaml/badge.svg" alt="artifact and release workflow status"></a>
+     <a href="https://github.com/TheMapleseed/rustrun/releases"><img src="https://img.shields.io/github/v/release/TheMapleseed/rustrun?label=release" alt="latest release"></a>
+     <a href="https://github.com/TheMapleseed/rustrun/pkgs/container/rustrun"><img src="https://img.shields.io/badge/ghcr.io-themapleseed%2Frustrun-2188ff?logo=docker&logoColor=white" alt="container image on GHCR"></a>
+   </p>
+
 The small program that actually starts containers, rewritten in Rust.
 
 .. contents:: On this page
