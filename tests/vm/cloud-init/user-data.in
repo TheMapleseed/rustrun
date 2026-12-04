@@ -1,0 +1,11 @@
+#cloud-config
+# Template rendered by tests/vm/start-vm.sh and tests/vm/start-vm-ubuntu.sh.
+# @GUEST_USER@ and @SSH_PUBKEY@ are substituted at boot-disk creation time.
+users:
+  - name: @GUEST_USER@
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - @SSH_PUBKEY@
+ssh_pwauth: false

@@ -381,6 +381,10 @@ dist-hook:
 	$(AM_V_GEN)echo $(VERSION) > $(distdir)/.tarball-version
 	$(AM__GEN)cp git-version.h $(distdir)/.tarball-git-version.h
 
+EXTRA_DIST += tests/vm/apparmor-leg.sh tests/vm/guest-run.sh tests/vm/rootless-leg.sh \
+	tests/vm/start-vm.sh tests/vm/start-vm-ubuntu.sh tests/vm/crun-test-bpf.te \
+	tests/vm/cloud-init/meta-data.in tests/vm/cloud-init/user-data.in \
+	tests/vm/checksums/criu-4.3.1.tar.gz.sha256 tests/vm/checksums/criu.sha256
 EXTRA_DIST += $(PYTHON_TESTS) tests/run_rootless_systemd.sh tests/tests_utils.py tests/tap.h build-aux/git-version-gen tests/libcrun/signals.perf tests/libcrun/mount_flags.perf \
 	tests/run-rust-tests-docker.sh tests/run-rust-tests-docker-inner.sh \
 	tests/run-rust-oci-validation-docker.sh tests/run-rust-oci-validation-docker-inner.sh \

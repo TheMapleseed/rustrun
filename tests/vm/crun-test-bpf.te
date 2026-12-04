@@ -1,0 +1,40 @@
+module crun_test_bpf 1.1;
+
+# Local policy for the x86-64 QEMU test guest (Fedora 41, SELinux Enforcing).
+# Both rules close gaps in the distro's targeted policy that affect the
+# upstream crun 1.30.1 reference binary exactly as they affect rustrun, so they
+# are guest-policy gaps, not runtime differences. SELinux stays Enforcing and
+# only this access is added.
+#
+# 1. systemd (init_t) may not run a BPF program loaded by an unconfined
+#    domain. crun's systemd cgroup manager hands the device-filter program to
+#    systemd through `BPFProgram=` (a pinned bpffs object); without this rule
+#    systemd logs
+#      bpf-foreign: Failed to create foreign BPF program: Permission denied
+#    and every `bpf-devices-*` test reports "eBPF device filter not supported".
+#
+# 2. `criu dump` runs `ip addr|route|rule save` and `iptables-save` with their
+#    stdout pointing at the image files. Those tools transition into the
+#    confined domains ifconfig_t / iptables_t, which may not write the image
+#    files because the test tree lives under /home (user_home_t). The images
+#    come out empty (0 bytes), and `criu restore` then fails with
+#    `ip addr restore: Magic mismatch (0 elems, 0 magic)`.
+
+require {
+	type init_t;
+	type unconfined_t;
+	type unconfined_service_t;
+	type initrc_t;
+	type ifconfig_t;
+	type iptables_t;
+	type user_home_t;
+	class bpf prog_run;
+	class file { write append ioctl getattr };
+}
+
+allow init_t unconfined_t:bpf prog_run;
+allow init_t unconfined_service_t:bpf prog_run;
+allow init_t initrc_t:bpf prog_run;
+
+allow ifconfig_t user_home_t:file { write append ioctl getattr };
+allow iptables_t user_home_t:file { write append ioctl getattr };
