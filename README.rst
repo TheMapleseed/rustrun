@@ -29,13 +29,22 @@ they hand the job to a small program that talks directly to the Linux kernel.
 That program is called a **container runtime**. If Docker or Podman is the
 front of the restaurant taking your order, the runtime is the kitchen.
 
-**rustrun is a container runtime.** It is a rewrite, in the Rust programming
-language, of an existing runtime called
-`crun <https://github.com/containers/crun>`_, which is written in C. Rust was
-chosen because the compiler catches a whole family of memory bugs before the
-program ever runs, and a container runtime is exactly the kind of program
-(often running with administrator rights, always handling input it should not
-trust) where those bugs hurt the most.
+**rustrun is a container runtime.** Its goal is to be a drop-in replacement for
+an existing runtime called `crun <https://github.com/containers/crun>`_, which
+is written in C: the same command line and behaviour, so that Podman, CRI-O
+and containerd can switch to it without being changed. The runtime itself is
+written entirely in the Rust programming language. Rust was chosen because the
+compiler catches a whole family of memory bugs before the program ever runs,
+and a container runtime is exactly the kind of program (often running with
+administrator rights, always handling input it should not trust) where those
+bugs hurt the most.
+
+"Drop-in" is the goal, not a finished claim. How close it is today is in
+`Where we stand`_. The C code has not disappeared from the repository: the
+old test sources, the Automake install wrapper and the C interface used by the
+Python and Lua bindings are still there. The runtime's own code, including its
+seccomp, systemd and CRIU support, is Rust. Like any Linux program it still
+uses the system C library (glibc) underneath.
 
 Who is this for?
 ----------------
