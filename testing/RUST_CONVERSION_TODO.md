@@ -74,13 +74,14 @@ Stage 1 checklist:
 - [ ] **A.1** Release targets switch to `*-unknown-linux-musl` (x86_64, aarch64,
       riscv64gc, powerpc64le, s390x); `pure_rust_dependency_graph` guard and
       `rust.yml` / `release.yaml` updated to match
-- [ ] **A.2** Static binary verified: no `PT_INTERP`, no `DT_NEEDED`
+- [x] **A.2** Static binary verified: no `PT_INTERP`, no `DT_NEEDED` (aarch64 musl: statically linked; x86_64 musl: static-pie; both cross-link with `rust-lld`, no C linker)
 - [ ] **A.3** Pure-Rust global allocator (musl malloc is slow with threads)
 - [ ] **A.4** Resolver / user lookup audited for musl (no NSS; engine DNS, `-p`,
       `getpwnam` users)
 - [ ] **A.5** Remaining `libc::` calls moved to `rustix` where it covers them
 - [ ] **A.6** Full frozen suite + five guest legs green on the musl binary
       (baseline: parity numbers in the "Do not delete — guest-legs parity" note)
+      **Measured 2026-12-04 (native arm64 OrbStack, debug, `--all`):** musl 526 ok / 14 not ok vs glibc 526 / 14 with the identical failing set (cgroup-io-weight, cgroup-hugetlb, 8 checkpoint-restore, mount-idmapped-mounts-without-userns, mount-overlay-fs, mount-no-proc-sysfs-cgroup, update-blkio-weight), so no musl-only regression there. **Still open:** x86_64 musl under OrbStack/Rosetta dies in Rosetta with `true_path_length_other underflowed` (emulator assertion, not in our binary; glibc x86_64 ran fine) so x86_64 needs the real guest legs; the five legs and the oracle comparison have not been run on musl.
 
 Stage 2 checklist (blocked on A.6):
 
