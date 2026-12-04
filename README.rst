@@ -214,6 +214,45 @@ Other documents worth knowing about:
 * `testing/rustrun.1.md <testing/rustrun.1.md>`_: the user documentation (the command-line manual).
 
 
+Getting rustrun
+===============
+
+Each release tag is published from CI with a signed build-provenance record.
+
+In your own container build
+---------------------------
+
+Every release publishes a multi-architecture image, ``ghcr.io/themapleseed/rustrun``
+(amd64, arm64, ppc64le, riscv64, s390x). It contains only the static
+``rustrun`` binary at ``/usr/local/bin/rustrun``, so you can copy it into your
+own image without installing anything. Replace ``<tag>`` with a release tag
+from the `releases page <https://github.com/TheMapleseed/rustrun/releases>`_:
+
+.. code-block:: dockerfile
+
+   FROM your-base-image
+   COPY --from=ghcr.io/themapleseed/rustrun:<tag> /usr/local/bin/rustrun /usr/local/bin/rustrun
+
+Docker and Podman pick the matching architecture automatically. To check that
+the image was built by this project's CI:
+
+.. code-block:: console
+
+   $ gh attestation verify oci://ghcr.io/themapleseed/rustrun:<tag> --repo TheMapleseed/rustrun
+
+From the release page
+---------------------
+
+Each release attaches one static binary per architecture
+(``rustrun-<tag>-linux-<arch>``, plus a ``-disable-systemd`` variant), source
+tarballs and a ``CHECKSUMS`` file. Check a download against the checksums and
+its provenance before you run it:
+
+.. code-block:: console
+
+   $ sha256sum --check --ignore-missing CHECKSUMS
+   $ gh attestation verify rustrun-<tag>-linux-amd64 --repo TheMapleseed/rustrun
+
 Building and testing
 ====================
 
