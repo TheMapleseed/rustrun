@@ -65,7 +65,7 @@ pub fn set_loopback_up() -> Result<(), (Errno, &'static str)> {
         let mut ifr = Ifreq::lo_up();
         // SAFETY: sock owned by us; ifr has name "lo" and IFF_UP|IFF_RUNNING.
         #[allow(unsafe_code)]
-        let ret = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS, &mut ifr as *mut _) };
+        let ret = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &mut ifr as *mut _) };
         let err = if ret < 0 { Some(errno_last()) } else { None };
         // SAFETY: close the socket we opened.
         #[allow(unsafe_code)]

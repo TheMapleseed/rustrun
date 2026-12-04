@@ -474,7 +474,7 @@ pub fn set_named_interface_up(name: &str) -> Result<(), Errno> {
     let mut ifr = Ifreq::named(name);
     // SAFETY: get current flags.
     #[allow(unsafe_code)]
-    let get = unsafe { libc::ioctl(sock, libc::SIOCGIFFLAGS, &mut ifr as *mut _) };
+    let get = unsafe { libc::ioctl(sock, libc::SIOCGIFFLAGS as _, &mut ifr as *mut _) };
     if get < 0 {
         let e = errno_last();
         // SAFETY: close socket we opened.
@@ -487,7 +487,7 @@ pub fn set_named_interface_up(name: &str) -> Result<(), Errno> {
     ifr.flags |= libc::IFF_UP as libc::c_short;
     // SAFETY: apply IFF_UP.
     #[allow(unsafe_code)]
-    let ret = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS, &mut ifr as *mut _) };
+    let ret = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &mut ifr as *mut _) };
     // SAFETY: close socket we opened.
     #[allow(unsafe_code)]
     unsafe {

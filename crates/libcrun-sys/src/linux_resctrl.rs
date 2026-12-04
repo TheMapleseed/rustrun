@@ -21,6 +21,6 @@ pub fn is_resctrl_mounted() -> Result<bool, Errno> {
                 .unwrap_or(libc::ENOENT),
         ))
     } else {
-        Ok(sfs.f_type == RDTGROUP_SUPER_MAGIC)
+        Ok(sfs.f_type == (RDTGROUP_SUPER_MAGIC as _))
     }
 }
