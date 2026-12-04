@@ -1,5 +1,8 @@
-{ stdenv
-, pkgs
+{ lib
+, stdenv
+, glibc
+, rustPlatform
+, pkg-config
 , enableCriu
 , enableSystemd
 , libcap
@@ -8,43 +11,46 @@
 , json_c
 , criu
 }:
-with pkgs; let
+let
   cargoFeatures = lib.concatStringsSep "," (
     [ "seccomp" ]
     ++ lib.optional enableSystemd "systemd"
     ++ lib.optional enableCriu "criu"
   );
-in stdenv.mkDerivation {
-  name = "rustrun";
+  # The Rust target of this package (differs from the build host when cross-compiling).
+  target = stdenv.hostPlatform.rust.rustcTarget;
+in rustPlatform.buildRustPackage {
+  pname = "rustrun";
+  version = (lib.importTOML ../crates/rustrun/Cargo.toml).package.version;
   src = ./..;
-  vendorSha256 = null;
+
+  # Every crate is vendored from Cargo.lock, so the build never touches the
+  # network. The Nix sandbox does not allow network access during a build.
+  cargoLock.lockFile = ../Cargo.lock;
   doCheck = false;
-  enableParallelBuilding = true;
-  outputs = [ "out" ];
-  nativeBuildInputs = with buildPackages; [
-    bash
-    cargo
-    git
-    pkg-config
-    python3
-    rustc
-    which
-  ];
-  buildInputs = [
-      glibc
-    ] ++ [
-      libcap
-      libseccomp
-      libsystemd
-    ] ++ lib.optionals enableCriu [ criu ];
-  # Product binary is pure Rust (`crates/rustrun`).
+
+  # Only the final rustrun link gets the static flags, so dependencies and
+  # build scripts stay dynamically linked and can run on the build host.
+  # The binary links glibc statically: it runs on any Linux system and
+  # inside the scratch container image.
   buildPhase = ''
-    export CARGO_HOME=$NIX_BUILD_TOP/.cargo
-    export CARGO_TARGET_DIR=$NIX_BUILD_TOP/target
-    mkdir -p "$CARGO_HOME"
-    cargo build --release -p rustrun --features "${cargoFeatures}"
+    runHook preBuild
+    cargo rustc --release --offline --target ${target} -p rustrun --bin rustrun \
+      --features "${cargoFeatures}" \
+      -- -C target-feature=+crt-static \
+      -C link-arg=-L${glibc.static}/lib
+    runHook postBuild
   '';
   installPhase = ''
-    install -Dm755 $CARGO_TARGET_DIR/release/rustrun $out/bin/rustrun
+    runHook preInstall
+    install -Dm755 target/${target}/release/rustrun $out/bin/rustrun
+    runHook postInstall
   '';
+
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [
+    libcap
+    libseccomp
+    libsystemd
+  ] ++ lib.optionals enableCriu [ criu ];
 }
