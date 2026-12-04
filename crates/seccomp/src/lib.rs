@@ -20,6 +20,12 @@ pub use notify::{
     load_notify_plugins, parse_plugin_list, resolve_plugins_spec,
 };
 
+#[cfg(all(feature = "native", target_os = "linux"))]
+pub use libcrun_sys::{
+    NotifyDisposition, SeccompNotifyLoadConf, SeccompNotifyPlugin, SeccompNotifyPluginFactory,
+    register_seccomp_notify_plugin,
+};
+
 #[cfg(feature = "native")]
 use bpf_emit::{
     Arch, CmpOp, Condition, FilterAction, Rule, SyscallRef, compile_filter, syscall_name_known,

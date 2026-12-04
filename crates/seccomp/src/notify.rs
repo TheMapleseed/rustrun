@@ -1,8 +1,8 @@
-//! Seccomp user-notify plugin loader (C `seccomp_notify.c` / plugin ABI).
+//! Seccomp user-notify plugin chain (crun `seccomp_notify.c`).
 //!
-//! Shared-object plugins use the C `run_oci_seccomp_notify_*` ABI. Loading and
-//! ioctl handling live in `libcrun-sys`; this module owns option parsing and
-//! C-compatible error messages.
+//! Plugins are in-process Rust values (see `SeccompNotifyPlugin`); shared
+//! objects are never loaded. Dispatch and ioctl handling live in `libcrun-sys`;
+//! this module owns option parsing and crun-compatible error messages.
 
 use std::fmt;
 use std::os::fd::RawFd;
@@ -93,7 +93,8 @@ pub fn resolve_plugins_spec(annotation: Option<&str>, env_plugins: Option<&str>)
     env_plugins.filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// Validate and `dlopen` plugins (C `libcrun_load_seccomp_notify_plugins`).
+/// Validate the list and build the registered plugin chain (crun
+/// `libcrun_load_seccomp_notify_plugins`).
 pub fn load_notify_plugins(
     plugins: &str,
     conf: &NotifyLoadConf,
@@ -244,7 +245,7 @@ mod tests {
 
     #[cfg(not(all(feature = "native", target_os = "linux")))]
     #[test]
-    fn load_records_paths_without_dlopen() {
+    fn load_refuses_plugins_without_native_support() {
         // On non-Linux / without native, non-empty lists are refused.
         let conf = NotifyLoadConf::default();
         assert!(load_notify_plugins("x.so:y.so", &conf).is_err());

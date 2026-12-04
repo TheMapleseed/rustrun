@@ -132,8 +132,9 @@ pub use linux_seccomp::{
 #[cfg(target_os = "linux")]
 pub use linux_seccomp_notify::{
     NOTIFY_HANDLE_DELAYED_RESPONSE, NOTIFY_HANDLE_NOT_HANDLED, NOTIFY_HANDLE_SEND_RESPONSE,
-    NOTIFY_HANDLE_SEND_RESPONSE_AND_CONTINUE, SeccompNotifyContext, SeccompNotifyLoadConf,
-    last_dlerror,
+    NOTIFY_HANDLE_SEND_RESPONSE_AND_CONTINUE, NotifyDisposition, SeccompNotifyContext,
+    SeccompNotifyLoadConf, SeccompNotifyPlugin, SeccompNotifyPluginFactory,
+    register_seccomp_notify_plugin,
 };
 #[cfg(target_os = "linux")]
 pub use linux_term::{dup_to_stdio, ioctl_tiocgptpeer, ioctl_tiocsctty, ioctl_tiocswinsz};

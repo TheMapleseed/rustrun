@@ -1,12 +1,15 @@
-//! Seccomp user-notify plugin loader (C `seccomp_notify.c` + plugin ABI).
+//! Seccomp user-notify plugin chain (crun `seccomp_notify.c`, in pure Rust).
 //!
-//! Shared-object plugins export `run_oci_seccomp_notify_*`. Business crates
-//! call the safe APIs here; `dlopen` / callback invocation stay in this facade.
+//! crun loads `run_oci_seccomp_notify_*` shared objects with `dlopen`. rustrun
+//! never loads native code, so plugins are in-process Rust values that
+//! implement [`SeccompNotifyPlugin`] and are registered by name with
+//! [`register_seccomp_notify_plugin`]. Requests naming a shared object are
+//! refused rather than loaded. Out-of-process handling stays available through
+//! the OCI `seccomp.listenerPath` mechanism.
 
-use std::ffi::{CStr, CString};
+use std::collections::HashMap;
 use std::os::fd::RawFd;
-use std::os::raw::{c_char, c_int, c_void};
-use std::ptr;
+use std::sync::{Mutex, OnceLock};
 
 use rustix::io::Errno;
 
@@ -14,47 +17,38 @@ use crate::linux_seccomp::{
     SeccompNotifBuffers, SeccompNotifResponse, SeccompNotifSizes, seccomp_get_notif_sizes,
 };
 
-/// How a plugin handled one notification (C `RUN_OCI_SECCOMP_NOTIFY_HANDLE_*`).
-pub const NOTIFY_HANDLE_NOT_HANDLED: c_int = 0;
-pub const NOTIFY_HANDLE_SEND_RESPONSE: c_int = 1;
-pub const NOTIFY_HANDLE_DELAYED_RESPONSE: c_int = 2;
-pub const NOTIFY_HANDLE_SEND_RESPONSE_AND_CONTINUE: c_int = 3;
+/// How a plugin handled one notification (crun `RUN_OCI_SECCOMP_NOTIFY_HANDLE_*`).
+pub const NOTIFY_HANDLE_NOT_HANDLED: i32 = 0;
+pub const NOTIFY_HANDLE_SEND_RESPONSE: i32 = 1;
+pub const NOTIFY_HANDLE_DELAYED_RESPONSE: i32 = 2;
+pub const NOTIFY_HANDLE_SEND_RESPONSE_AND_CONTINUE: i32 = 3;
 
-/// C `struct libcrun_load_seccomp_notify_conf_s` layout.
-#[repr(C)]
-struct LoadConfC {
-    runtime_root_path: *const c_char,
-    name: *const c_char,
-    bundle_path: *const c_char,
-    oci_config_path: *const c_char,
+/// A plugin's verdict for one notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyDisposition {
+    /// Leave the notification to the next plugin (default reply is `-ENOTSUP`).
+    NotHandled,
+    /// Send the response the plugin filled in.
+    SendResponse,
+    /// The plugin keeps the notification and answers it later itself.
+    DelayedResponse,
+    /// Let the syscall continue in the target.
+    SendResponseAndContinue,
 }
 
-type VersionCb = unsafe extern "C" fn() -> c_int;
-type StartCb = unsafe extern "C" fn(*mut *mut c_void, *mut LoadConfC, usize) -> c_int;
-type HandleRequestCb = unsafe extern "C" fn(
-    *mut c_void,
-    *mut libc::seccomp_notif_sizes,
-    *mut libc::seccomp_notif,
-    *mut libc::seccomp_notif_resp,
-    c_int,
-    *mut c_int,
-) -> c_int;
-type StopCb = unsafe extern "C" fn(*mut c_void) -> c_int;
-
-struct Plugin {
-    handle: *mut c_void,
-    opaque: *mut c_void,
-    handle_request: HandleRequestCb,
+/// An in-process seccomp user-notify handler.
+pub trait SeccompNotifyPlugin: Send {
+    /// Inspect `request`; fill `response` when returning
+    /// [`NotifyDisposition::SendResponse`]. `seccomp_fd` is the listener fd.
+    fn handle_request(
+        &mut self,
+        request: &libc::seccomp_notif,
+        response: &mut libc::seccomp_notif_resp,
+        seccomp_fd: RawFd,
+    ) -> Result<NotifyDisposition, Errno>;
 }
 
-/// Owned plugin chain + ioctl scratch buffers (C `seccomp_notify_context_s`).
-pub struct SeccompNotifyContext {
-    plugins: Vec<Plugin>,
-    sizes: libc::seccomp_notif_sizes,
-    bufs: SeccompNotifBuffers,
-}
-
-/// Configuration strings for plugin `start` (C `libcrun_load_seccomp_notify_conf_s`).
+/// Configuration handed to a plugin factory (crun `libcrun_load_seccomp_notify_conf_s`).
 #[derive(Debug, Clone, Default)]
 pub struct SeccompNotifyLoadConf {
     pub runtime_root_path: Option<String>,
@@ -63,177 +57,71 @@ pub struct SeccompNotifyLoadConf {
     pub oci_config_path: Option<String>,
 }
 
+/// Builds a plugin instance for one container.
+pub type SeccompNotifyPluginFactory =
+    fn(&SeccompNotifyLoadConf) -> Result<Box<dyn SeccompNotifyPlugin>, String>;
+
+fn registry() -> &'static Mutex<HashMap<String, SeccompNotifyPluginFactory>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, SeccompNotifyPluginFactory>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register a plugin under `name` (replaces an earlier registration).
+///
+/// Names are plain identifiers; anything containing `/` is reserved for
+/// (unsupported) shared-object paths.
+pub fn register_seccomp_notify_plugin(
+    name: &str,
+    factory: SeccompNotifyPluginFactory,
+) -> Result<(), String> {
+    if name.is_empty() || name.contains('/') || name.contains(':') {
+        return Err(format!("invalid seccomp notify plugin name `{name}`"));
+    }
+    registry()
+        .lock()
+        .map_err(|_| "seccomp notify plugin registry poisoned".to_string())?
+        .insert(name.to_string(), factory);
+    Ok(())
+}
+
+/// Owned plugin chain + ioctl scratch buffers (crun `seccomp_notify_context_s`).
+pub struct SeccompNotifyContext {
+    plugins: Vec<Box<dyn SeccompNotifyPlugin>>,
+    bufs: SeccompNotifBuffers,
+}
+
 impl SeccompNotifyContext {
-    /// Load `:`-separated plugin paths (C `libcrun_load_seccomp_notify_plugins`).
+    /// Build the chain from a `:`-separated plugin list (crun
+    /// `libcrun_load_seccomp_notify_plugins`).
     ///
     /// Empty / whitespace-only `plugins` yields an empty context that still
     /// answers notifications with `-ENOTSUP`.
     pub fn load(plugins: &str, conf: &SeccompNotifyLoadConf) -> Result<Self, String> {
-        let sizes = seccomp_get_notif_sizes()
-            .map(|s| libc::seccomp_notif_sizes {
-                seccomp_notif: s.notif,
-                seccomp_notif_resp: s.notif_resp,
-                seccomp_data: s.data,
-            })
-            .map_err(|e| {
-                // C `seccomp GET_NOTIF_SIZES` + strerror (no `(os error N)`).
-                let full = std::io::Error::from_raw_os_error(e.raw_os_error()).to_string();
-                let msg = full.split(" (os error").next().unwrap_or(full.as_str());
-                format!("seccomp GET_NOTIF_SIZES: {msg}")
-            })?;
-        let bufs = SeccompNotifBuffers::with_sizes(SeccompNotifSizes {
-            notif: sizes.seccomp_notif,
-            notif_resp: sizes.seccomp_notif_resp,
-            data: sizes.seccomp_data,
-        });
-
+        let sizes = seccomp_get_notif_sizes().map_err(|e| {
+            // crun `seccomp GET_NOTIF_SIZES` + strerror (no `(os error N)`).
+            let full = std::io::Error::from_raw_os_error(e.raw_os_error()).to_string();
+            let msg = full.split(" (os error").next().unwrap_or(full.as_str());
+            format!("seccomp GET_NOTIF_SIZES: {msg}")
+        })?;
         let mut ctx = Self {
             plugins: Vec::new(),
-            sizes,
-            bufs,
+            bufs: SeccompNotifBuffers::with_sizes(sizes),
         };
 
         if plugins.trim().is_empty() {
             return Ok(ctx);
         }
 
-        for part in plugins.split(':') {
-            if part.is_empty() {
-                continue;
-            }
+        for part in plugins.split(':').filter(|p| !p.is_empty()) {
             if part.contains('/') && !part.starts_with('/') {
                 return Err(format!("invalid relative plugin path: `{part}`"));
             }
-            ctx.load_one(part, conf)?;
+            ctx.plugins.push(instantiate(part, conf)?);
         }
         Ok(ctx)
     }
 
-    fn load_one(&mut self, path: &str, conf: &SeccompNotifyLoadConf) -> Result<(), String> {
-        let c_path = CString::new(path).map_err(|_| format!("invalid plugin path `{path}`"))?;
-        // Clear any stale dlerror before dlopen.
-        let _ = last_dlerror();
-        // SAFETY: `c_path` is a NUL-terminated C string; RTLD_NOW matches C.
-        #[allow(unsafe_code)]
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW) };
-        if handle.is_null() {
-            let detail = last_dlerror().unwrap_or_else(|| "dlopen failed".into());
-            return Err(format!("cannot load `{path}`: {detail}"));
-        }
-
-        let load_err = |handle: *mut c_void| {
-            // SAFETY: handle from successful dlopen; closing on error path.
-            #[allow(unsafe_code)]
-            unsafe {
-                libc::dlclose(handle);
-            }
-        };
-
-        // SAFETY: dlsym on a live handle; symbol names match the plugin ABI.
-        #[allow(unsafe_code)]
-        let version_cb: Option<VersionCb> = unsafe {
-            let p = libc::dlsym(
-                handle,
-                c"run_oci_seccomp_notify_version".as_ptr() as *const _,
-            );
-            if p.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<*mut c_void, VersionCb>(p))
-            }
-        };
-        if let Some(cb) = version_cb {
-            // SAFETY: plugin-exported version callback.
-            #[allow(unsafe_code)]
-            let version = unsafe { cb() };
-            if version != 1 {
-                load_err(handle);
-                return Err(format!("invalid version supported by the plugin `{path}`"));
-            }
-        }
-
-        // SAFETY: required plugin symbol.
-        #[allow(unsafe_code)]
-        let handle_request: HandleRequestCb = {
-            let p = unsafe {
-                libc::dlsym(
-                    handle,
-                    c"run_oci_seccomp_notify_handle_request".as_ptr() as *const _,
-                )
-            };
-            if p.is_null() {
-                load_err(handle);
-                return Err(format!(
-                    "plugin `{path}` doesn't export `run_oci_seccomp_notify_handle_request`"
-                ));
-            }
-            // SAFETY: ABI matches typedef in seccomp_notify_plugin.h.
-            #[allow(unsafe_code)]
-            unsafe {
-                std::mem::transmute::<*mut c_void, HandleRequestCb>(p)
-            }
-        };
-
-        let mut opaque: *mut c_void = ptr::null_mut();
-        // SAFETY: optional start symbol.
-        #[allow(unsafe_code)]
-        let start_cb: Option<StartCb> = unsafe {
-            let p = libc::dlsym(handle, c"run_oci_seccomp_notify_start".as_ptr() as *const _);
-            if p.is_null() {
-                None
-            } else {
-                Some(std::mem::transmute::<*mut c_void, StartCb>(p))
-            }
-        };
-        if let Some(cb) = start_cb {
-            let runtime = conf
-                .runtime_root_path
-                .as_deref()
-                .map(CString::new)
-                .transpose()
-                .map_err(|_| format!("invalid runtime_root_path for `{path}`"))?;
-            let name = conf
-                .name
-                .as_deref()
-                .map(CString::new)
-                .transpose()
-                .map_err(|_| format!("invalid name for `{path}`"))?;
-            let bundle = conf
-                .bundle_path
-                .as_deref()
-                .map(CString::new)
-                .transpose()
-                .map_err(|_| format!("invalid bundle_path for `{path}`"))?;
-            let oci = conf
-                .oci_config_path
-                .as_deref()
-                .map(CString::new)
-                .transpose()
-                .map_err(|_| format!("invalid oci_config_path for `{path}`"))?;
-            let mut c_conf = LoadConfC {
-                runtime_root_path: runtime.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
-                name: name.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
-                bundle_path: bundle.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
-                oci_config_path: oci.as_ref().map(|s| s.as_ptr()).unwrap_or(ptr::null()),
-            };
-            // SAFETY: conf pointers live for the call; opaque out-param owned by plugin.
-            #[allow(unsafe_code)]
-            let ret = unsafe { cb(&mut opaque, &mut c_conf, std::mem::size_of::<LoadConfC>()) };
-            if ret != 0 {
-                load_err(handle);
-                return Err(format!("error loading `{path}`"));
-            }
-        }
-
-        self.plugins.push(Plugin {
-            handle,
-            opaque,
-            handle_request,
-        });
-        Ok(())
-    }
-
-    /// One notification: ask plugins, else reply `-ENOTSUP` (C
+    /// One notification: ask plugins, else reply `-ENOTSUP` (crun
     /// `libcrun_seccomp_notify_plugins`).
     ///
     /// Returns `Ok(false)` on `ENOENT` (spurious wake / already answered).
@@ -245,39 +133,19 @@ impl SeccompNotifyContext {
         }
 
         let mut response = SeccompNotifResponse::Enotsup;
-        let (req, resp) = self.bufs.raw_parts();
-        for plugin in &self.plugins {
-            let mut handled: c_int = 0;
-            // SAFETY: aligned buffers sized from GET_NOTIF_SIZES (and no smaller
-            // than the libc structs); plugin ABI matches C.
-            #[allow(unsafe_code)]
-            let ret = unsafe {
-                (plugin.handle_request)(
-                    plugin.opaque,
-                    &mut self.sizes,
-                    req,
-                    resp,
-                    seccomp_fd,
-                    &mut handled,
-                )
-            };
-            if ret != 0 {
-                return Err(Errno::IO);
-            }
-            match handled {
-                NOTIFY_HANDLE_NOT_HANDLED => {}
-                NOTIFY_HANDLE_SEND_RESPONSE => {
+        for plugin in &mut self.plugins {
+            let (request, resp) = self.bufs.request_and_response_mut();
+            match plugin.handle_request(request, resp, seccomp_fd)? {
+                NotifyDisposition::NotHandled => {}
+                NotifyDisposition::SendResponse => {
                     response = SeccompNotifResponse::AsPrepared;
                     break;
                 }
-                NOTIFY_HANDLE_DELAYED_RESPONSE => {
-                    return Ok(true);
-                }
-                NOTIFY_HANDLE_SEND_RESPONSE_AND_CONTINUE => {
+                NotifyDisposition::DelayedResponse => return Ok(true),
+                NotifyDisposition::SendResponseAndContinue => {
                     response = SeccompNotifResponse::Continue;
                     break;
                 }
-                _ => return Err(Errno::INVAL),
             }
         }
 
@@ -298,35 +166,92 @@ impl SeccompNotifyContext {
     }
 }
 
-impl Drop for SeccompNotifyContext {
-    fn drop(&mut self) {
-        for plugin in self.plugins.drain(..) {
-            // SAFETY: stop is optional; handle from our dlopen.
-            #[allow(unsafe_code)]
-            unsafe {
-                let p = libc::dlsym(
-                    plugin.handle,
-                    c"run_oci_seccomp_notify_stop".as_ptr() as *const _,
-                );
-                if !p.is_null() {
-                    let cb: StopCb = std::mem::transmute(p);
-                    let _ = cb(plugin.opaque);
-                }
-                libc::dlclose(plugin.handle);
-            }
-        }
+fn instantiate(
+    entry: &str,
+    conf: &SeccompNotifyLoadConf,
+) -> Result<Box<dyn SeccompNotifyPlugin>, String> {
+    if entry.contains('/') || entry.ends_with(".so") {
+        return Err(format!(
+            "cannot load `{entry}`: shared-object plugins are not supported \
+             (rustrun loads no native code); register an in-process plugin or \
+             use `seccomp.listenerPath`"
+        ));
     }
+    let factory = registry()
+        .lock()
+        .map_err(|_| "seccomp notify plugin registry poisoned".to_string())?
+        .get(entry)
+        .copied()
+        .ok_or_else(|| format!("cannot load `{entry}`: no such seccomp notify plugin"))?;
+    factory(conf).map_err(|e| format!("error loading `{entry}`: {e}"))
 }
 
-/// Prefer `dlerror` text when available (best-effort; not Sync).
-pub fn last_dlerror() -> Option<String> {
-    // SAFETY: dlerror returns a thread-local message pointer.
-    #[allow(unsafe_code)]
-    let p = unsafe { libc::dlerror() };
-    if p.is_null() {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Noop;
+
+    impl SeccompNotifyPlugin for Noop {
+        fn handle_request(
+            &mut self,
+            _: &libc::seccomp_notif,
+            _: &mut libc::seccomp_notif_resp,
+            _: RawFd,
+        ) -> Result<NotifyDisposition, Errno> {
+            Ok(NotifyDisposition::NotHandled)
+        }
     }
-    // SAFETY: C string from dlerror.
-    #[allow(unsafe_code)]
-    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+
+    fn noop_factory(_: &SeccompNotifyLoadConf) -> Result<Box<dyn SeccompNotifyPlugin>, String> {
+        Ok(Box::new(Noop))
+    }
+
+    fn failing_factory(_: &SeccompNotifyLoadConf) -> Result<Box<dyn SeccompNotifyPlugin>, String> {
+        Err("boom".into())
+    }
+
+    #[test]
+    fn registered_plugin_is_instantiated_by_name() {
+        register_seccomp_notify_plugin("test-noop", noop_factory).unwrap();
+        let ctx = SeccompNotifyContext::load("test-noop", &SeccompNotifyLoadConf::default());
+        // Skip silently where the kernel has no seccomp user notification.
+        if let Ok(ctx) = ctx {
+            assert_eq!(ctx.plugin_count(), 1);
+        }
+    }
+
+    #[test]
+    fn unknown_plugin_is_refused() {
+        let err = instantiate("does-not-exist", &SeccompNotifyLoadConf::default())
+            .err()
+            .unwrap();
+        assert!(err.contains("cannot load"), "{err}");
+    }
+
+    #[test]
+    fn shared_objects_are_never_loaded() {
+        for entry in ["/usr/lib/plugin.so", "plugin.so"] {
+            let err = instantiate(entry, &SeccompNotifyLoadConf::default())
+                .err()
+                .unwrap();
+            assert!(err.contains("not supported"), "{err}");
+        }
+    }
+
+    #[test]
+    fn factory_failure_is_reported() {
+        register_seccomp_notify_plugin("test-failing", failing_factory).unwrap();
+        let err = instantiate("test-failing", &SeccompNotifyLoadConf::default())
+            .err()
+            .unwrap();
+        assert!(err.contains("error loading"), "{err}");
+    }
+
+    #[test]
+    fn invalid_plugin_names_are_rejected() {
+        for name in ["", "a/b", "a:b"] {
+            assert!(register_seccomp_notify_plugin(name, noop_factory).is_err());
+        }
+    }
 }

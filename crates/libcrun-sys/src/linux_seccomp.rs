@@ -411,11 +411,20 @@ impl SeccompNotifBuffers {
         }
     }
 
-    /// Raw pointers for the C plugin ABI (`handle_request`).
-    pub(crate) fn raw_parts(
+    /// The received request and the response to fill in, borrowed together.
+    pub fn request_and_response_mut(
         &mut self,
-    ) -> (*mut libc::seccomp_notif, *mut libc::seccomp_notif_resp) {
-        (self.req.as_mut_ptr().cast(), self.resp.as_mut_ptr().cast())
+    ) -> (&libc::seccomp_notif, &mut libc::seccomp_notif_resp) {
+        // SAFETY: `req` and `resp` are distinct allocations, each aligned,
+        // zero-initialised and at least as large as its libc struct; every bit
+        // pattern is a valid value of either struct.
+        #[allow(unsafe_code)]
+        unsafe {
+            (
+                &*self.req.as_ptr().cast::<libc::seccomp_notif>(),
+                &mut *self.resp.as_mut_ptr().cast::<libc::seccomp_notif_resp>(),
+            )
+        }
     }
 
     #[cfg(test)]
