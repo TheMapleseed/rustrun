@@ -745,6 +745,42 @@ fn check_integer(opt: &str, value: &str) -> Result<String, String> {
 }
 
 fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
+    // How a valued `update` flag's value is validated before it is recorded.
+    enum Check {
+        // Plain integer (C `check_integer`); recorded as a numeric field.
+        Integer,
+        // Memory size with optional suffix (C `parse_memory_size`); numeric.
+        Memory,
+        // Taken verbatim as a string field (cpuset lists).
+        Raw,
+    }
+    // (flag, OCI resources section, field, how to validate). All of these flags
+    // take one value and map to a single resources field; the arms used to be
+    // written out one by one, which is why this table replaces ~200 lines.
+    const VALUED_FLAGS: &[(&str, &str, &str, Check)] = &[
+        ("--blkio-weight", "blockIO", "weight", Check::Integer),
+        ("--cpu-period", "cpu", "period", Check::Integer),
+        ("--cpu-quota", "cpu", "quota", Check::Integer),
+        ("--cpu-share", "cpu", "shares", Check::Integer),
+        ("--cpu-burst", "cpu", "burst", Check::Integer),
+        ("--cpu-rt-period", "cpu", "realtimePeriod", Check::Integer),
+        ("--cpu-rt-runtime", "cpu", "realtimeRuntime", Check::Integer),
+        ("--cpu-idle", "cpu", "idle", Check::Integer),
+        ("--cpuset-cpus", "cpu", "cpus", Check::Raw),
+        ("--cpuset-mems", "cpu", "mems", Check::Raw),
+        ("--kernel-memory", "memory", "kernel", Check::Memory),
+        ("--kernel-memory-tcp", "memory", "kernelTCP", Check::Memory),
+        ("--memory", "memory", "limit", Check::Memory),
+        (
+            "--memory-reservation",
+            "memory",
+            "reservation",
+            Check::Memory,
+        ),
+        ("--memory-swap", "memory", "swap", Check::Memory),
+        ("--pids-limit", "pids", "limit", Check::Integer),
+    ];
+
     let mut values: Vec<(String, String, bool, String)> = Vec::new();
     let mut id = None;
     let mut resources_owned: Option<String> = None;
@@ -772,216 +808,38 @@ fn cmd_update(ctx: &RuntimeContext, args: &[String]) -> ExitCode {
                 resources_owned = Some(s["--resources=".len()..].to_string());
                 i += 1;
             }
-            "--blkio-weight" => {
+            s if VALUED_FLAGS.iter().any(|(f, ..)| *f == s) => {
                 let Some(v) = need(i) else {
-                    eprintln!("crun update: --blkio-weight needs a value");
+                    eprintln!("crun update: {s} needs a value");
                     return ExitCode::from(1);
                 };
-                match check_integer("blkio-weight", v) {
-                    Ok(v) => push("blockIO", "weight", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpu-period" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpu-period needs a value");
-                    return ExitCode::from(1);
+                let entry = VALUED_FLAGS.iter().find(|(f, ..)| *f == s).unwrap();
+                let (section, field, check) = (entry.1, entry.2, &entry.3);
+                // The checker name is the flag without its leading `--`.
+                let value = match check {
+                    Check::Integer => match check_integer(&s[2..], v) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("crun update: {e}");
+                            return ExitCode::from(1);
+                        }
+                    },
+                    Check::Memory => match parse_memory_size(&s[2..], v) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("crun update: {e}");
+                            return ExitCode::from(1);
+                        }
+                    },
+                    Check::Raw => v.to_string(),
                 };
-                match check_integer("cpu-period", v) {
-                    Ok(v) => push("cpu", "period", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpu-quota" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpu-quota needs a value");
-                    return ExitCode::from(1);
-                };
-                match check_integer("cpu-quota", v) {
-                    Ok(v) => push("cpu", "quota", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpu-share" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpu-share needs a value");
-                    return ExitCode::from(1);
-                };
-                match check_integer("cpu-share", v) {
-                    Ok(v) => push("cpu", "shares", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpu-burst" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpu-burst needs a value");
-                    return ExitCode::from(1);
-                };
-                match check_integer("cpu-burst", v) {
-                    Ok(v) => push("cpu", "burst", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpu-rt-period" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpu-rt-period needs a value");
-                    return ExitCode::from(1);
-                };
-                match check_integer("cpu-rt-period", v) {
-                    Ok(v) => push("cpu", "realtimePeriod", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpu-rt-runtime" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpu-rt-runtime needs a value");
-                    return ExitCode::from(1);
-                };
-                match check_integer("cpu-rt-runtime", v) {
-                    Ok(v) => push("cpu", "realtimeRuntime", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpu-idle" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpu-idle needs a value");
-                    return ExitCode::from(1);
-                };
-                match check_integer("cpu-idle", v) {
-                    Ok(v) => push("cpu", "idle", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--cpuset-cpus" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpuset-cpus needs a value");
-                    return ExitCode::from(1);
-                };
-                push("cpu", "cpus", false, v.to_string(), &mut values);
-                i += 2;
-            }
-            "--cpuset-mems" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --cpuset-mems needs a value");
-                    return ExitCode::from(1);
-                };
-                push("cpu", "mems", false, v.to_string(), &mut values);
-                i += 2;
-            }
-            "--kernel-memory" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --kernel-memory needs a value");
-                    return ExitCode::from(1);
-                };
-                match parse_memory_size("kernel-memory", v) {
-                    Ok(v) => push("memory", "kernel", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--kernel-memory-tcp" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --kernel-memory-tcp needs a value");
-                    return ExitCode::from(1);
-                };
-                match parse_memory_size("kernel-memory-tcp", v) {
-                    Ok(v) => push("memory", "kernelTCP", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--memory" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --memory needs a value");
-                    return ExitCode::from(1);
-                };
-                match parse_memory_size("memory", v) {
-                    Ok(v) => push("memory", "limit", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--memory-reservation" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --memory-reservation needs a value");
-                    return ExitCode::from(1);
-                };
-                match parse_memory_size("memory-reservation", v) {
-                    Ok(v) => push("memory", "reservation", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--memory-swap" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --memory-swap needs a value");
-                    return ExitCode::from(1);
-                };
-                match parse_memory_size("memory-swap", v) {
-                    Ok(v) => push("memory", "swap", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-                i += 2;
-            }
-            "--pids-limit" => {
-                let Some(v) = need(i) else {
-                    eprintln!("crun update: --pids-limit needs a value");
-                    return ExitCode::from(1);
-                };
-                match check_integer("pids-limit", v) {
-                    Ok(v) => push("pids", "limit", true, v, &mut values),
-                    Err(e) => {
-                        eprintln!("crun update: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
+                push(
+                    section,
+                    field,
+                    !matches!(check, Check::Raw),
+                    value,
+                    &mut values,
+                );
                 i += 2;
             }
             "--l3-cache-schema" => {
