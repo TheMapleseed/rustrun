@@ -21,7 +21,7 @@ members = [
 ]
 # Existing out-of-tree plugin; keep independent of the conversion workspace.
 # Vendored third-party crates keep their own lints (see [patch.crates-io]).
-exclude = ["contrib/seccomp-notify-plugin-rust", "third_party/proc-macro-error2"]
+exclude = ["testing/contrib/seccomp-notify-plugin-rust", "third_party/proc-macro-error2"]
 
 [workspace.package]
 edition = "2024"

@@ -7,10 +7,12 @@ RUN dnf install -y --setopt=install_weak_deps=False \
       python3-libmount systemd-devel \
     && dnf clean all -y
 
+# The build context is the repository root:
+#   docker build -f testing/.oss-scanner/Dockerfile .
 COPY . /src
-WORKDIR /src
+WORKDIR /src/testing
 
-RUN git clean -fdx
+RUN git -C /src clean -fdx
 
 RUN ./autogen.sh \
     && ./configure --enable-embedded-blake3 \
