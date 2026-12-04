@@ -71,9 +71,18 @@ ppc64le / s390x support. Do not retry without a maintained upstream.
 
 Stage 1 checklist:
 
-- [ ] **A.1** Release targets switch to `*-unknown-linux-musl` (x86_64, aarch64,
-      riscv64gc, powerpc64le, s390x); `pure_rust_dependency_graph` guard and
-      `rust.yml` / `release.yaml` updated to match
+- [x] **A.1** Release targets switch to `*-unknown-linux-musl` (x86_64, aarch64,
+      riscv64gc, powerpc64le); `pure_rust_dependency_graph` guard,
+      `release.yaml` and `testing/build-aux/build-static.sh` / `release.sh`
+      updated to match; Nix removed. Release builds verified 2026-12-04 in an
+      arm64 container: all four are stripped, fully static, no `PT_INTERP`
+      (x86_64 static-pie; riscv64 needs `+crt-static`, set by the script;
+      ppc64le needs the vendored `syscalls`).
+      **Open gap, decided by the owner 2026-12-04:** `s390x-unknown-linux-musl`
+      has no prebuilt Rust standard library on stable (tier 3), so s390x is not
+      in the release matrix or the container image. Re-add it when Rust ships
+      a musl `rust-std` for s390x (the guard already lists the triple; the
+      vendored `syscalls` already compiles there).
 - [x] **A.2** Static binary verified: no `PT_INTERP`, no `DT_NEEDED` (aarch64 musl: statically linked; x86_64 musl: static-pie; both cross-link with `rust-lld`, no C linker)
 - [ ] **A.3** Pure-Rust global allocator (musl malloc is slow with threads)
 - [ ] **A.4** Resolver / user lookup audited for musl (no NSS; engine DNS, `-p`,
