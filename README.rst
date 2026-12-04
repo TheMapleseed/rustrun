@@ -347,13 +347,24 @@ repository. To verify, for example, the 1.31 amd64 binary:
 Dependencies
 ============
 
+rustrun depends on the Linux kernel, not on a particular distribution. The
+requirements below use generic names; install the equivalent packages with
+your distribution's package manager (development headers are usually called
+``*-dev`` or ``*-devel``). The distributions the project has actually been
+run on are listed in `TESTING.rst <TESTING.rst>`_.
+
 Product (Rust) build
 --------------------
 
-.. code-block:: console
+* A Rust toolchain. `rustup <https://rustup.rs/>`_ provides one on any Linux
+  distribution; the repository pins edition 2024.
+* A C compiler and linker (``gcc`` or ``clang``), which ``rustc`` uses to link.
 
-   $ # Fedora
-   $ sudo dnf install -y cargo rust gcc libseccomp-devel systemd-devel libcap-devel
+The Cargo build needs no other distribution libraries: none of the crates
+links a system library or calls ``pkg-config``, and the CI ``crun`` build job
+installs nothing but the Rust toolchain. The one exception is the C-ABI
+library ``libcrun-capi``, whose CI job installs the libseccomp headers and
+``binutils`` (for the ``nm`` symbol check).
 
 Cargo features of interest: ``seccomp``, ``systemd``, ``criu``, ``wasm``,
 ``wasmer``, ``wasmedge``, ``wamr``, ``spin``, ``mono`` and ``krun``. The
@@ -362,74 +373,41 @@ Cargo features of interest: ``seccomp``, ``systemd``, ``criu``, ``wasm``,
 Legacy Automake and C tree (optional)
 -------------------------------------
 
-These are only needed to rebuild the legacy C sources, or to generate the
-libocispec parsers used by the C unit tests.
+These are only needed to rebuild the frozen C test tree, to generate the
+libocispec parsers used by the C unit tests, or to build the Python and Lua
+bindings. Neither the runtime nor the Rust tests need them. See
+`TESTING.rst <TESTING.rst>`_ for what this tree is used for.
 
-Fedora
-~~~~~~
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
 
-.. code-block:: console
+   * - Requirement
+     - Used for
+   * - ``autoconf``, ``automake``, ``libtool``, ``make``, ``pkg-config``
+     - Generating and running the build system (``./autogen.sh``).
+   * - A C compiler (``gcc`` or ``clang``)
+     - The C unit tests, the fuzzer and ``tests/init``.
+   * - ``git``
+     - Fetching the ``libocispec`` submodule.
+   * - Python 3
+     - The conformance suite and the libocispec generator.
+   * - Development headers for ``libcap``, ``libseccomp``, ``json-c`` and
+       ``systemd``
+     - Compiling the C library the unit tests exercise.
+   * - Static C library (``glibc-static`` or the equivalent)
+     - Linking ``tests/init`` as a static binary.
+   * - ``argp-standalone``
+     - Only on libcs that lack ``argp``, such as musl.
 
-   $ sudo dnf install -y \
-       autoconf automake gcc git-core glibc-static \
-       libcap-devel libseccomp-devel libtool make pkg-config \
-       python python-libmount systemd-devel json-c-devel
-
-RHEL / CentOS Stream 9
-~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: console
-
-   $ sudo dnf config-manager --set-enabled crb
-   $ sudo dnf install -y \
-       autoconf automake gcc git-core glibc-static \
-       libcap-devel libseccomp-devel libtool make pkg-config \
-       python python-libmount systemd-devel json-c-devel
-
-RHEL / CentOS Stream 10
-~~~~~~~~~~~~~~~~~~~~~~~
-
-.. code-block:: console
-
-   $ sudo dnf config-manager --set-enabled crb
-   $ sudo dnf install -y \
-       autoconf automake gcc git-core glibc-static \
-       libcap-devel libseccomp-devel libtool make pkg-config \
-       python python-libmount systemd-devel
-
-Ubuntu
-~~~~~~
+If ``configure`` cannot find ``seccomp.h``, pass its directory in ``CFLAGS``:
 
 .. code-block:: console
 
-   $ sudo apt-get install -y make git gcc build-essential pkgconf libtool \
-      libsystemd-dev libprotobuf-c-dev libcap-dev libseccomp-dev libjson-c-dev \
-      autoconf python3 automake
+   $ ./autogen.sh
+   $ ./configure CFLAGS='-I/usr/include/libseccomp'
+   $ make
 
-Alpine
-~~~~~~
-
-.. code-block:: console
-
-   # apk add gcc automake autoconf libtool gettext pkgconf git make musl-dev \
-       python3 libcap-dev libseccomp-dev json-c-dev argp-standalone
-
-Tumbleweed
-~~~~~~~~~~
-
-.. code-block:: console
-
-   # zypper install make automake autoconf gettext libtool gcc libcap-devel \
-   systemd-devel libjson-c-devel libseccomp-devel python3 \
-   glibc-static;
-
-Tumbleweed needs libseccomp's header location passed as a compiler flag:
-
-.. code-block:: console
-
-   # ./autogen.sh
-   # ./configure CFLAGS='-I/usr/include/libseccomp'
-   # make
 
 Shared libraries
 ----------------
@@ -458,25 +436,6 @@ To build it by installing the Nix package manager locally:
    $ git clone --recursive https://github.com/TheMapleseed/rustrun.git && cd rustrun
    $ nix --extra-experimental-features "nix-command flakes" build "path:.#crun-static-amd64"
    $ ./result/bin/crun --version
-
-Ansible
--------
-
-An `Ansible role <https://github.com/alvistack/ansible-role-crun>`_ is
-available that automates installing a statically linked **upstream crun**
-binary on the operating systems it supports. It installs upstream crun, not
-rustrun:
-
-.. code-block:: console
-
-   $ sudo su -
-   # mkdir -p ~/.ansible/roles
-   # cd ~/.ansible/roles
-   # git clone https://github.com/alvistack/ansible-role-crun.git crun
-   # cd ~/.ansible/roles/crun
-   # pip3 install --upgrade --ignore-installed --requirement requirements.txt
-   # molecule converge
-   # molecule verify
 
 
 Lua bindings
