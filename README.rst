@@ -195,6 +195,8 @@ Other documents worth knowing about:
   crates, and the rules of the conversion.
 * `RUST_CODING.md <RUST_CODING.md>`_: the readability and safety rules the code
   is held to.
+* `TESTING.rst <TESTING.rst>`_: every test suite in the repository, and how to
+  run each one.
 * `THREAT_MODEL.md <THREAT_MODEL.md>`_ and `SECURITY.md <SECURITY.md>`_.
 * `docs/TEST-ENVIRONMENT.md <docs/TEST-ENVIRONMENT.md>`_: how the test virtual
   machine and the crun comparison binary are set up, and every quirk we hit.
@@ -235,6 +237,9 @@ binary:
 
 The frozen C unit-test sources live under ``tests/libcrun/``. They are test
 fixtures, not part of the product.
+
+Every test suite in the repository, what it covers, how CI runs it and how to
+run it locally, is listed in `TESTING.rst <TESTING.rst>`_.
 
 With the Automake wrapper
 -------------------------

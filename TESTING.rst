@@ -1,0 +1,444 @@
+=======
+Testing
+=======
+
+This document lists every test suite in the repository, what each one covers,
+and how to run it. It is the reference for contributors and for anyone deciding
+how far to trust rustrun. For what the project is and how close it is to crun,
+read `README.rst <README.rst>`_ first.
+
+.. contents:: On this page
+   :local:
+   :depth: 2
+
+
+Quick reference
+===============
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 35 25
+
+   * - I want to
+     - Run
+     - Needs
+   * - Check formatting, lints and the Rust unit and integration tests
+     - ``cargo fmt --all -- --check``, ``cargo clippy --workspace --all-targets -- -D warnings``, ``cargo test --workspace``
+     - Rust toolchain
+   * - Run a quick OCI conformance check
+     - ``./tests/run-rust-tests-docker.sh --smoke``
+     - Docker or OrbStack (works from macOS)
+   * - Run the whole OCI conformance suite on Linux
+     - ``./tests/run-rust-tests.sh --all``
+     - Linux, root or user namespaces
+   * - Run one conformance file
+     - ``./tests/run-rust-tests.sh test_commands.py``
+     - Linux, root or user namespaces
+   * - Run the same checks CI runs
+     - ``./tests/ci.sh <job>`` (job names are in `Continuous integration`_)
+     - Depends on the job
+
+Continuous integration runs most of these on every change. The workflow
+definitions are in ``.github/workflows/``: ``rust.yml`` for the Rust checks and
+``test.yaml`` for the C build and the ecosystem jobs. The body of each C job is
+in ``tests/ci.sh``, so every job can be reproduced locally.
+
+
+Rust tests
+==========
+
+The product is ``crates/rustrun``. The workspace has 236 unit tests across the
+crates listed below, plus one integration test file for the binary,
+``crates/rustrun/tests/stdout_errors.rs``. That file checks that a closed pipe
+or a full device does not make the program panic.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 15 60
+
+   * - Crate
+     - Unit tests
+     - Purpose (from the crate's own description)
+   * - ``utils``
+     - 46
+     - Shared utilities for the conversion
+   * - ``linux``
+     - 47
+     - Linux isolation primitives: namespaces, mounts, signals, pivot, exec
+   * - ``cgroup``
+     - 41
+     - Cgroup management
+   * - ``seccomp``
+     - 19
+     - Seccomp filter apply (OCI ``linux.seccomp``)
+   * - ``registry``
+     - 16
+     - OCI Distribution Spec client
+   * - ``image-build``
+     - 9
+     - Containerfile and Dockerfile builds
+   * - ``status``
+     - 9
+     - On-disk status and container listing
+   * - ``criu``
+     - 6
+     - CRIU checkpoint and restore
+   * - ``oci-spec``
+     - 6
+     - Serde types for the OCI runtime spec (``config.json``)
+   * - ``net``
+     - 6
+     - Engine networking (bridge, host, none, pasta)
+   * - ``libcrun``
+     - 6
+     - Safe Rust library API for the product binary
+   * - ``libcrun-sys``
+     - 5
+     - Safe OS facade (``rustix`` and thin Linux wrappers)
+   * - ``handlers``
+     - 5
+     - Custom container handlers
+   * - ``image-store``
+     - 7
+     - OCI Image Layout content store
+   * - ``engine``
+     - 4
+     - Daemonless engine orchestration (pull, unpack, run, compose)
+   * - ``rustrun``
+     - 4
+     - The command-line binary
+   * - ``libcrun-capi``
+     - 0
+     - C ABI for the bindings (checked by the ``build-capi`` gate below)
+
+The ``rust.yml`` workflow runs these checks on every change:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Job
+     - What it checks
+   * - ``cargo fmt``
+     - ``cargo fmt --all -- --check``
+   * - ``cargo clippy``
+     - ``cargo clippy --workspace --all-targets -- -D warnings``, with warnings
+       treated as errors
+   * - ``cargo test``
+     - ``cargo test --workspace``
+   * - ``cargo forbid-unsafe``
+     - Fails if ``unsafe`` appears under ``crates/`` outside ``crates/libcrun-sys``
+       (system calls) and ``crates/libcrun-capi`` (the C ABI)
+   * - ``cargo build-capi``
+     - Builds ``libcrun-capi`` and runs ``tests/abi/check-libcrun-capi-symbols.sh``
+       on the static library, so the C interface cannot drift silently
+   * - ``build crun``
+     - Builds the product binary with each feature set in its matrix
+
+
+OCI conformance suite (Python)
+==============================
+
+The main test suite is the OCI conformance suite in ``tests/test_*.py``. It is
+the suite crun uses, and it is kept unmodified: rustrun is run against it, not
+the other way round. Each file is a standalone program that checks one area of
+the runtime. The files are grouped below by the area they cover.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 75
+
+   * - Area
+     - Files
+   * - Container lifecycle
+     - ``test_create.py``, ``test_start.py``, ``test_delete.py``,
+       ``test_detach.py``, ``test_commands.py``, ``test_error_handling.py``,
+       ``test_null_config_values.py``, ``test_custom_handler.py``,
+       ``test_hooks.py``
+   * - Processes and exec
+     - ``test_exec.py``, ``test_pid.py``, ``test_pid_file.py``,
+       ``test_cwd.py``, ``test_preserve_fds.py``
+   * - Terminals and I/O
+     - ``test_terminal.py``, ``test_tty.py``
+   * - Filesystem, mounts and devices
+     - ``test_mounts.py``, ``test_paths.py``, ``test_devices.py``,
+       ``test_bpf_devices.py``
+   * - Users, privileges and security
+     - ``test_uid_gid.py``, ``test_capabilities.py``, ``test_seccomp.py``,
+       ``test_sysctl.py``, ``test_hostname.py``, ``test_domainname.py``
+   * - Namespaces, networking and OCI features
+     - ``test_namespaces.py``, ``test_net_device.py``, ``test_linux_features.py``,
+       ``test_oci_features.py``, ``test_annotations.py``, ``test_time.py``
+   * - Resources, cgroups and scheduling
+     - ``test_cgroup_setup.py``, ``test_cgroup_resources.py``,
+       ``test_resources.py``, ``test_update.py``, ``test_limits.py``,
+       ``test_rlimits.py``, ``test_scheduler.py``, ``test_io_priority.py``,
+       ``test_mempolicy.py``
+   * - Checkpoint and restore
+     - ``test_checkpoint_restore.py``
+
+All 42 files are listed in ``PYTHON_TESTS`` in ``Makefile.am``, so ``make check``
+runs every one of them.
+
+Running it
+----------
+
+.. code-block:: console
+
+   $ ./tests/run-rust-tests.sh test_commands.py    # one file
+   $ ./tests/run-rust-tests.sh --all                # every file
+   $ ./tests/run-rust-tests-docker.sh --smoke       # quick check, in a container
+   $ ./tests/run-rust-tests-docker.sh --all         # full run, in a container
+
+``run-rust-tests.sh`` builds rustrun, sets ``OCI_RUNTIME`` to the binary and runs
+the files. ``--smoke`` in the Docker wrapper runs three core files
+(``test_commands.py``, ``test_start.py`` and ``test_create.py``), which is the
+quick check to run before a commit.
+
+You can also point any file at a binary yourself:
+
+.. code-block:: console
+
+   $ OCI_RUNTIME=$PWD/target/debug/rustrun python3 tests/test_commands.py
+
+Some files need a specific environment, such as a systemd host or CRIU. The CI
+jobs below show how each group is run.
+
+Running it in a container
+-------------------------
+
+On macOS, or on any host without the right kernel features, the Docker wrapper
+runs the suite in a privileged Linux container:
+
+.. code-block:: console
+
+   $ ./tests/run-rust-tests-docker.sh --smoke
+
+The container image defaults to ``fedora:41`` (override with
+``CRUN_DOCKER_IMAGE``). The cargo features default to ``seccomp,systemd,criu``
+(override with ``CRUN_RS_FEATURES``).
+
+
+C unit tests (historic library)
+===============================
+
+``tests/tests_libcrun_*.c`` (13 programs) test the **historic C library** kept
+under ``tests/libcrun/``. That code is the reference for parity and the basis
+of the C ABI. It is not the product, so these tests do not exercise the rustrun
+binary.
+
+``make check`` builds and runs them, and the ``check`` CI job runs ``make check``.
+Each test returns ``0`` on pass, ``-1`` on fail and ``77`` on skip.
+
+``tests/no_openat2.c`` is also built for the ``check-no-openat2`` CI job, which
+runs the suite with ``openat2(2)`` blocked to exercise the fallback path.
+
+
+Engine tests
+============
+
+The default build includes an engine with Podman-style ``pull``, ``build``,
+``run``, ``ps``, ``logs``, ``stop``, ``rm``, ``volume`` and ``compose``. These
+scripts exercise it. They are in addition to the conformance suite and do not
+replace it.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - Script
+     - What it checks
+   * - ``tests/engine/01-pull-run.sh``
+     - ``pull``, then ``run --rm``
+   * - ``tests/engine/02-lifecycle.sh``
+     - Detached run, then ``ps``, ``logs``, ``stop``, rename and ``rm``
+   * - ``tests/engine/03-compose-yaml.sh``
+     - Converts a YAML compose file to KDL, then ``compose up`` and ``down``
+   * - ``tests/engine/bench-cold-run.sh``
+     - Measures the wall-clock time of a cold run of a cached image (a
+       benchmark, not a pass/fail gate)
+
+``tests/run-rust-engine-smoke-docker.sh`` runs the smoke set (pull, build and
+run) in a privileged Linux container. ``tests/engine/run-corpus-docker.sh`` runs
+the corpus in the same way.
+
+Untrusted rootfs tests
+----------------------
+
+``tests/rust/adversarial/`` covers a hostile **container rootfs**: symlink races,
+mount flips, ``..`` traversal and dangling links. The OCI config and the bundle
+are trusted in this model. The unit-level cases run with ``cargo test``. The
+Linux cases run with the conformance suite, in ``test_paths.py`` and
+``test_mounts.py``. The threat model is in `THREAT_MODEL.md <THREAT_MODEL.md>`_.
+
+
+Ecosystem integration
+=====================
+
+These check that rustrun works under the tools that call it. The ``ci.sh`` jobs
+run in CI. The ``*-docker.sh`` wrappers run the same suites in a privileged
+container on a developer machine.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 45 30
+
+   * - Suite
+     - What it runs
+     - Entry point
+   * - Podman
+     - Podman's end-to-end tests with rustrun as the runtime. ``--smoke`` runs a
+       few core cases; ``--run-suite`` runs the ``run`` group.
+     - ``tests/run-rust-podman-docker.sh``; CI job ``podman``
+   * - containerd
+     - containerd's integration tests with rustrun as the runtime. ``--smoke``
+       runs a few core tests.
+     - ``tests/run-rust-containerd-docker.sh``; CI job ``containerd``
+   * - OCI runtime-tools
+     - The validation suite from ``opencontainers/runtime-tools``.
+     - ``tests/run-rust-oci-validation-docker.sh``; CI job ``oci-validation``
+   * - Parity compare
+     - The same bundle run through the C build and the Rust build, with the
+       results compared.
+     - ``tests/run-rust-parity-compare-docker.sh``
+   * - runc integration
+     - runc's integration suite run against crun, with a rootful and a rootless
+       variant.
+     - CI job ``runc-integration``
+   * - Rootless systemd
+     - The conformance suite with the systemd cgroup manager, run rootless inside
+       a systemd user session.
+     - ``tests/run_rootless_systemd.sh``
+
+Packaging checks (tmt)
+----------------------
+
+The ``tests/tmt/`` plans are ``sanity``, ``podman`` (the Podman system tests)
+and ``shellcheck``.
+
+
+Continuous integration
+======================
+
+The ``test.yaml`` workflow runs one job per entry below. Each one calls
+``tests/ci.sh <job>`` (the ``build`` jobs call the ``cross-*`` cases).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Job
+     - What it checks
+   * - ``check``
+     - ``make check`` (the frozen suites and the conformance suite)
+   * - ``check-sanitizers``
+     - ``make check`` built with the address and undefined-behaviour sanitizers
+   * - ``check-no-openat2``
+     - The suite with ``openat2(2)`` blocked
+   * - ``check-systemd``
+     - The suite with the systemd cgroup manager
+   * - ``disable-systemd``
+     - A build without systemd support
+   * - ``enable-shared``
+     - A shared-library build
+   * - ``embedded-blake3``, ``system-blake3``
+     - Builds using the embedded and the system BLAKE3 library
+   * - ``podman``, ``containerd``, ``oci-validation``
+     - The ecosystem suites in `Ecosystem integration`_
+   * - ``runc-integration``
+     - The runc integration suite, rootful and rootless
+   * - ``checkpoint-restore``
+     - The checkpoint and restore checks
+   * - ``bindings``
+     - Builds the Python and Lua bindings and runs
+       ``python/test_python_bindings.py`` and ``lua/test_lua_bindings.lua``
+   * - ``alpine-build``, ``centos9-build``, ``centos10-build``
+     - Build checks on those distributions
+   * - ``wasmedge-build``, ``krun-build``
+     - Build checks for the WasmEdge and krun variants
+   * - ``clang-format``, ``clang-check``, ``cppcheck``
+     - Formatting and static analysis of the C code
+   * - ``fuzzing``
+     - The honggfuzz run (see `Fuzzing`_)
+   * - ``build`` (static and shared), ``cross``
+     - Builds on ``armv7`` and ``riscv64``
+   * - ``shellcheck``
+     - ``shellcheck`` on the shell scripts
+   * - ``lint``
+     - ``codespell`` and ``ruff``
+   * - ``keyring``
+     - Validates ``crun.keyring`` with ``build-aux/keyring_validate.sh``
+   * - ``zizmor``, ``codeql``
+     - Workflow security analysis and CodeQL code scanning
+
+The ``rust.yml`` workflow runs the Rust jobs listed in `Rust tests`_.
+
+
+Fuzzing
+=======
+
+``tests/fuzzing/run-tests.sh`` runs honggfuzz on ``tests_libcrun_fuzzer``, the
+fuzz driver for the historic C library. The run time is split across the test
+cases. The default is 600 seconds; the ``fuzzing`` CI job uses 300. Crashing
+inputs are saved to a crash directory. The fuzzer targets the C library, so it
+does not fuzz rustrun directly.
+
+
+ABI and bindings
+================
+
+* **Symbol gate.** ``tests/abi/check-libcrun-capi-symbols.sh`` checks the
+  exported symbols of ``libcrun-capi`` against the expected list. It runs in CI
+  as ``build-capi``.
+* **Smoke program.** ``tests/abi/smoke.c`` calls the library from C.
+* **Bindings.** The Python and Lua bindings each have a test script (see the
+  ``bindings`` job).
+
+
+Known results
+=============
+
+Results change as the code and the test files change, so the numbers live in
+one place: the parity table in `README.rst <README.rst>`_ and the detailed
+run log in ``RUST_CONVERSION_TODO.md``.
+
+Guest-legs parity with crun 1.30.1
+----------------------------------
+
+The guest legs are five groups run inside a virtual machine, against crun
+1.30.1 in the same environment: the default (root) group, rootless, SELinux,
+systemd cgroups and the terminal (PTY) group. The harness is part of the local
+``.oracle/`` directory, which is not committed, and is described in
+`docs/TEST-ENVIRONMENT.md <docs/TEST-ENVIRONMENT.md>`_.
+
+* No test that crun 1.30.1 passes fails on rustrun, in any group.
+* Four terminal tests fail on rustrun, and crun fails the same four in the same
+  environment: ``terminal-allocation``, ``terminal-detach``, ``terminal-exec``
+  and ``terminal-exec-no-tty``. This is a limit of the test environment, not a
+  rustrun regression.
+
+Full conformance suite
+----------------------
+
+The last full run recorded in ``RUST_CONVERSION_TODO.md`` was 453 passed,
+1 failed and 86 skipped. The failure was ``cgroup-exec-frozen-subcgroup``, which
+is tracked as item CP.1. The full run is not repeated on every change.
+
+Comparison with crun 1.31
+-------------------------
+
+Every number above is against crun 1.30.1. The current stable release is 1.31,
+which adds security hardening that rustrun has not yet been checked against.
+The open item is in ``RUST_CONVERSION_TODO.md``.
+
+
+Adding tests
+============
+
+* Put new Rust tests next to the code they test, in the relevant crate.
+* Do not modify the frozen suites (``tests/test_*.py``, ``tests/tests_libcrun_*.c``).
+  To add a Python test, register it in ``PYTHON_TESTS`` in ``Makefile.am``.
+* If a test needs an environment the default runners do not provide, document
+  the requirement in the test and in the CI job that runs it.
+* Run ``cargo fmt`` and ``cargo clippy -- -D warnings`` before you push. CI fails
+  on either.
