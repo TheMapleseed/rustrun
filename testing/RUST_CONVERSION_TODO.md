@@ -90,6 +90,53 @@ Stage 2 checklist (blocked on A.6):
 - [ ] **B.3** Wire `create`/`exec` through it behind a flag; legs green both ways
 - [ ] **B.4** MicroVM launcher (KVM / Firecracker / Cloud Hypervisor) using it as `/init`
 
+### Open research items (do not delete)
+
+These block "every test in the frozen suite passes" and are for a human to
+research. Nothing here is to be fixed by changing runtime behaviour away from
+crun, and the frozen tests are not to be edited until the owner decides.
+
+- [ ] **R.1 Four pty-leg cases fail on rustrun and on real crun 1.30.1 alike**
+      (`terminal-allocation`, `terminal-detach`, `terminal-exec`,
+      `terminal-exec-no-tty` in `tests/test_terminal.py`). Measured 2026-12-04 on
+      the x86_64 guest legs with the static musl binary: pty leg 38 ok / 4 not ok;
+      all other legs 0 failures (root 540, rootless 540, systemd 115, selinux 1).
+      They are skipped in a normal run (each starts with
+      `if os.isatty(1) == False: return (77, "requires TTY")`); only our pty leg
+      forces a TTY with `script` and so runs them.
+      Evidence: the three `detach=True` cases run `run --detach` with
+      `terminal: true` and no `--console-socket`; crun rejects that on purpose
+      (`testing/tests/libcrun/container.c:3037`, message "use --console-socket
+      with --detach when a terminal is used"; the oracle prints the same).
+      `terminal-allocation` runs `/init isatty` with no fd while
+      `testing/tests/init.c:834-838` requires two arguments (`test_tty.py` passes
+      the fd). To research: (a) does upstream crun main or 1.31 change the test
+      files, or the detach rule, or ever run these with a real TTY; (b) is the
+      intended contract "accept detach + terminal when stdin is a TTY" (then the
+      runtime and `container.c` are both wrong) or "tests are wrong"; (c) file or
+      find the upstream issue; (d) the owner then picks: fix the four tests,
+      change both runtimes' contract, or document them as unpassable. Until then
+      they are the only known failures on any leg.
+- [ ] **R.2 `libcrun-capi` is restored as a test-and-bindings-only crate.** It
+      backs the frozen Python/Lua binding tests (`python/test_python_bindings.py`,
+      `lua/test_lua_bindings.lua`) and the `check-libcrun-capi-symbols.sh` gate.
+      Verified 2026-12-04 (Fedora 41 arm64): bindings smoke tests OK, 67 of 67
+      `libcrun.h` symbols present, workspace clippy `-D warnings` and tests green.
+      The 12 C unit tests (`tests_libcrun_*`, 108 cases) pass too, but they link
+      the historic C tree under `testing/tests/libcrun/`, not this crate, so they
+      never depended on it. The `pure_rust_dependency_graph` guard now denies
+      `libcrun-capi` in rustrun's graph so it cannot reach the shipped binary.
+      To research for a permanent resolution: (a) who consumes `libcrun.a` /
+      `libcrun.so` outside the frozen tests; if nobody, retire the bindings and
+      their tests with the owner's sign-off instead of carrying a C ABI;
+      (b) `testing/Makefile.am` installs `libcrun.a` / `libcrun.so` from this crate
+      by default (`--enable-libcrun` is on by default), which would ship a C ABI
+      library with a release, so decide the default; (c) the crate uses libc
+      `vasprintf` / `strdup` and builds a `cdylib`, which cannot be produced for a
+      static musl target, so it must build on the glibc host only and stays out of
+      the musl release jobs; (d) whether the bindings should become Rust-native
+      (PyO3 / mlua) so the frozen binding tests can pass without a C ABI.
+
 ---
 
 ## Global gates (apply to every milestone)
