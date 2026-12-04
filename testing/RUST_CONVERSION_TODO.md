@@ -84,9 +84,9 @@ Stage 1 checklist:
       a musl `rust-std` for s390x (the guard already lists the triple; the
       vendored `syscalls` already compiles there).
 - [x] **A.2** Static binary verified: no `PT_INTERP`, no `DT_NEEDED` (aarch64 musl: statically linked; x86_64 musl: static-pie; both cross-link with `rust-lld`, no C linker)
-- [ ] **A.3** Pure-Rust global allocator (musl malloc is slow with threads)
-- [ ] **A.4** Resolver / user lookup audited for musl (no NSS; engine DNS, `-p`,
-      `getpwnam` users)
+- [x] **A.3** Pure-Rust global allocator: **not needed, decided on evidence 2026-12-04.** musl's malloc is slow only under multithreaded contention. The product path is single-threaded and fork-heavy (`create` forks without exec in places); the only `thread::spawn` is a test-only HTTP server in `crates/registry/src/client.rs`. A third-party allocator would add an unsafe dependency and a lock that has to survive `fork`, for no measured gain. Revisit only if the engine gains concurrent threads (parallel layer pulls) and a benchmark shows malloc contention.
+- [x] **A.4** Resolver / user lookup audited for musl (no NSS; engine DNS, `-p`,
+      `getpwnam` users). **Audited 2026-12-04.** User and group lookups already parse `/etc/passwd` and `/etc/group` in Rust (`crates/utils/src/passwd.rs`, `crates/linux/src/userns.rs`). Container DNS copies or writes `resolv.conf` and `hosts` files (`crates/net/src/dns.rs`) and `-p` uses netlink and sockets with no name lookup. The only hostname resolution is the registry client (`ureq` calls `getaddrinfo`, which musl implements itself: `/etc/hosts`, `/etc/resolv.conf`, UDP then TCP). Verified with a real `rustrun pull docker.io/library/alpine:3.20` over HTTPS from the aarch64 musl release binary. Known musl difference: `nsswitch.conf` and NSS plugins such as `systemd-resolved`'s `resolve` are ignored, so a host that resolves names only through an NSS plugin and not through `/etc/resolv.conf` would fail to pull.
 - [ ] **A.5** Remaining `libc::` calls moved to `rustix` where it covers them
 - [ ] **A.6** Full frozen suite + five guest legs green on the musl binary
       (baseline: parity numbers in the "Do not delete — guest-legs parity" note)
