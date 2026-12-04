@@ -20,7 +20,7 @@ members = [
     "crates/net",
 ]
 # Existing out-of-tree plugin; keep independent of the conversion workspace.
-exclude = ["testing/contrib/seccomp-notify-plugin-rust"]
+exclude = ["testing/contrib/seccomp-notify-plugin-rust", "third_party/syscalls"]
 
 [workspace.package]
 edition = "2024"
@@ -39,3 +39,9 @@ panic = "abort"
 panic = "abort"
 lto = true
 codegen-units = 1
+
+# Vendored with the nightly-only inline assembly compiled out on mips, s390x and
+# powerpc, so the seccomp syscall tables build on stable for ppc64le. See the
+# "Vendored crates" section of testing/RUST_CONVERSION_TODO.md.
+[patch.crates-io]
+syscalls = { path = "third_party/syscalls" }

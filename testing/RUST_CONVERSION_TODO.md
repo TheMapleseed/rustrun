@@ -1460,6 +1460,21 @@ commit.
   join_ns, config_file, feature checks); the vendored copy also carries the
   fd/process-lifetime fixes and restore-pid change from `748074ee`. Remove
   only if upstream gains all of that.
+- **`third_party/syscalls`** (jasonwhite/syscalls 0.8.1, BSD-2-Clause).
+  Wired through `[patch.crates-io]` in the root `Cargo.toml` and listed in
+  `[workspace] exclude`.
+  - **Why:** `crates/seccomp` uses only the `Sysno` tables, but the published
+    crate puts `#![feature(asm_experimental_arch)]` on mips, mips64, s390x,
+    powerpc and powerpc64, so it fails on stable for
+    `powerpc64le-unknown-linux-musl`. The vendored copy compiles out its
+    inline-assembly `syscall` entry points on those architectures; the
+    `Sysno` tables are untouched and rustrun never calls the assembly.
+  - **Source:** the published `syscalls-0.8.1.crate`; the only change is in
+    `src/lib.rs` (the `cfg_attr` feature gate and the `cfg(not(any(...)))`
+    on `mod syscall`, `raw`, `syscall0`..`syscall6`, `syscall` and the two
+    tests that call them).
+  - **Remove when:** a released `syscalls` builds on stable for powerpc64le
+    and s390x, or `crates/seccomp` stops depending on it.
 - **`third_party/proc-macro-error2`** (GnomedDev/proc-macro-error-2 2.0.1,
   MIT OR Apache-2.0). Wired through `[patch.crates-io]` in the root
   `Cargo.toml` and listed in `[workspace] exclude`, so it keeps its own lints
