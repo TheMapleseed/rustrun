@@ -33,15 +33,6 @@ fi
 # shellcheck disable=SC1091
 [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
 export PATH="${HOME}/.cargo/bin:${PATH}"
-[tool_request: Grep]
-- path: /Users/thempaleseed/Documents/crun/Makefile.am
-- pattern: run-rust-oci-validation|run-rust-tests-docker
-[tool_request: Shell]
-- command: chmod +x /Users/thempaleseed/Documents/crun/tests/run-rust-parity-compare-docker.sh /Users/thempaleseed/Documents/crun/tests/run-rust-parity-compare-docker-inner.sh
-# Check suite progress
-tail -20 /tmp/suite-all-after-oci.log 2>/dev/null; head -15 /Users/thempaleseed/.cursor/projects/Users-thempaleseed-Documents-crun/terminals/692467.txt
-
-- description: chmod compare scripts; check suite progress
 if [[ -f rust-toolchain.toml ]]; then
   rustup show >/dev/null
 fi
@@ -97,13 +88,6 @@ make -j"$(nproc)" >/tmp/make-c.log 2>&1 || {
   tail -60 /tmp/make-c.log
   exit 1
 }
-[tool_request: StrReplace]
-- path: /Users/thempaleseed/Documents/crun/RUST_CONVERSION_TODO.md
-- old_string: - [ ] **M3.10.1** Same-bundle comparison tool: namespaces, mounts, caps, seccomp, cgroup, rootfs (`tests/run-rust-parity-compare-docker.sh` builds C + Rust, diffs paused-init snapshots)
-- [x] **M3.10.2** Enable `tests/oci-validation` against Rust-linux binary (`tests/run-rust-oci-validation-docker.sh`; aarch64 synthesizes busybox rootfs). **PASSED** (18 files; hooks/poststop skipped as in C). Fixes: prepare binds only with userns/idmap (C gate) so mountinfo IDs follow config order; shared/slave/unbindable `open_tree` prop=0 at apply time; early pidns fork under userns before `do_mounts` so proc mounts as pid 1; apply preopened proc fds in order when present
-- new_string: - [ ] **M3.10.1** Same-bundle comparison tool: namespaces, mounts, caps, seccomp, cgroup, rootfs (`tests/run-rust-parity-compare-docker.sh` builds C + Rust, diffs paused-init snapshots; supplies `.tarball-git-version.h` when `.git` is rsynced away)
-- [x] **M3.10.2** Enable `tests/oci-validation` against Rust-linux binary (`tests/run-rust-oci-validation-docker.sh`; aarch64 synthesizes busybox rootfs). **PASSED** (18 files; hooks/poststop skipped as in C). Fixes: prepare binds only with userns/idmap (C gate) so mountinfo IDs follow config order; shared/slave/unbindable `open_tree` prop=0 at apply time; early pidns fork under userns before `do_mounts` so proc mounts as pid 1; apply preopened proc fds in order when present
-- Python suite (Docker/OrbStack, aarch64): **539 ok / 1 fail / 105 skip**. Remaining fail: `masked-dir-nlink` (`/proc/acpi` absent without ACPI — C skips ENOENT the same way). Create sync: `cgroup-ready`/`cgroup-done` before `enter_cgroup_ns`; early pidns fork for all `do_pidns_fork` (never delay setns); join-userns prepare binds; detach `wait_for_file` ignores ECHILD
 C_BIN="$(pwd)/crun"
 if [[ ! -x "$C_BIN" ]]; then
   echo "error: missing C binary $C_BIN" >&2
@@ -241,15 +225,7 @@ snapshot_container() {
       fi
     done
   } | sort >"$outdir/namespaces"
-[tool_request: StrReplace]
-- path: /Users/thempaleseed/Documents/crun/tests/run-rust-parity-compare-docker-inner.sh
-- old_string:   # Cgroup path (v2 preferred).
-  if [[ -f /proc/$pid/cgroup ]]; then
-    sort "/proc/$pid/cgroup" >"$outdir/cgroup"
-  else
-    echo "MISSING" >"$outdir/cgroup"
-  fi
-- new_string:   # Cgroup hierarchy shape (strip leaf name — C/Rust use different container ids).
+  # Cgroup hierarchy shape (strip leaf name — C/Rust use different container ids).
   if [[ -f /proc/$pid/cgroup ]]; then
     sed -E 's#/[^/]+$#'"/CONTAINER#" "/proc/$pid/cgroup" | sort >"$outdir/cgroup"
   else
@@ -284,13 +260,6 @@ PY
   # Capabilities from /proc/PID/status.
   awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/{print}' "/proc/$pid/status" \
     | sort >"$outdir/caps"
-
-  # Cgroup path (v2 preferred).
-  if [[ -f /proc/$pid/cgroup ]]; then
-    sort "/proc/$pid/cgroup" >"$outdir/cgroup"
-  else
-    echo "MISSING" >"$outdir/cgroup"
-  fi
 
   # Rootfs view: first-level listing under the container's root via /proc/PID/root.
   (cd "/proc/$pid/root" && find . -maxdepth 2 \( -type d -o -type l -o -type f \) \

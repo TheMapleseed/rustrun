@@ -108,14 +108,6 @@ if [[ ! -f "rootfs-${GOARCH_PROBE}.tar.gz" ]]; then
   fi
   rm -rf /tmp/oci-rootfs-synth
   mkdir -p /tmp/oci-rootfs-synth/{bin,dev,etc,proc,sys,tmp,usr/bin,usr/sbin,sbin,root,run,var/tmp}
-[tool_request: Read]
-- path: /Users/thempaleseed/Documents/crun/RUST_CONVERSION_TODO.md
-- offset: 500
-- limit: 15
-[tool_request: CallDynamicTool]
-- namespace: cursor
-- toolName: TodoWrite
-- arguments: {"merge":true,"todos":[{"id":"oci-retest","content":"Re-run OCI validation after stdio/seccomp/mount-order fixes","status":"completed"},{"id":"oci-remaining-fails","content":"Fix remaining OCI fails (prop/uid_mappings/ns_nopath/mounts)","status":"in_progress"}]}
   cp -a "$BB" /tmp/oci-rootfs-synth/bin/busybox
   # Install every applet busybox knows (runtimetest expects a fuller userland
   # than a hand-picked symlink list).
