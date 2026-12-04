@@ -59,6 +59,16 @@ Who is this for?
   candid to-do list. Start at `What you may have to contend with`_.
 
 
+Reading the documentation
+=========================
+
+This repository has several documents, each written for a different reader. The
+documentation guide says which document answers which question, and the order to
+read them in: `docs/index.rst <docs/index.rst>`_.
+
+To get the source, keep it up to date and run it, read
+`docs/getting-started.rst <docs/getting-started.rst>`_.
+
 What is this, more precisely?
 =============================
 
@@ -191,6 +201,10 @@ find:
 
 Other documents worth knowing about:
 
+* `docs/index.rst <docs/index.rst>`_: the documentation guide, with a glossary of
+  the terms used across the documents.
+* `docs/getting-started.rst <docs/getting-started.rst>`_: cloning, updating,
+  building and running rustrun.
 * `RUST_CONVERSION.md <RUST_CONVERSION.md>`_: how the C code maps onto the Rust
   crates, and the rules of the conversion.
 * `RUST_CODING.md <RUST_CODING.md>`_: the readability and safety rules the code

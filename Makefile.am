@@ -381,6 +381,7 @@ dist-hook:
 	$(AM_V_GEN)echo $(VERSION) > $(distdir)/.tarball-version
 	$(AM__GEN)cp git-version.h $(distdir)/.tarball-git-version.h
 
+EXTRA_DIST += docs/index.rst docs/getting-started.rst docs/TEST-ENVIRONMENT.rst tests/vm/checksums/Fedora-Cloud-41-1.4-x86_64-CHECKSUM tests/vm/checksums/ubuntu-noble-cloudimg-amd64.sha256
 EXTRA_DIST += tests/vm/apparmor-leg.sh tests/vm/guest-run.sh tests/vm/rootless-leg.sh \
 	tests/vm/start-vm.sh tests/vm/start-vm-ubuntu.sh tests/vm/crun-test-bpf.te \
 	tests/vm/cloud-init/meta-data.in tests/vm/cloud-init/user-data.in \
