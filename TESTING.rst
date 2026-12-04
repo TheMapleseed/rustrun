@@ -5,7 +5,8 @@ Testing
 This document lists every test suite in the repository, what each one covers,
 and how to run it. It is the reference for contributors and for anyone deciding
 how far to trust rustrun. For what the project is and how close it is to crun,
-read `README.rst <README.rst>`_ first.
+read `README.rst <README.rst>`_ first. The Linux distributions it has been
+exercised on are listed in `Distributions tested`_.
 
 .. contents:: On this page
    :local:
@@ -205,7 +206,7 @@ Some files need a specific environment, such as a systemd host or CRIU. The CI
 jobs below show how each group is run.
 
 Running against the reference crun
----------------------------------
+----------------------------------
 
 To compare against the pinned upstream binary (crun 1.30.1) instead of rustrun,
 set ``CRUN_ORACLE=1``. The Docker wrapper then runs the same files against the
@@ -235,19 +236,88 @@ The container image defaults to ``fedora:41`` (override with
 (override with ``CRUN_RS_FEATURES``).
 
 
-C unit tests (historic library)
-===============================
+The C tree: testing rig and comparison rig
+==========================================
 
-``tests/tests_libcrun_*.c`` (13 programs) test the **historic C library** kept
-under ``tests/libcrun/``. That code is the reference for parity and the basis
-of the C ABI. It is not the product, so these tests do not exercise the rustrun
-binary.
+rustrun contains no C in the product. The repository still carries the
+historic crun C code, and the Automake build around it, because they are the
+**testing rig** and the **comparison rig** for the Rust implementation. They
+are kept on purpose and are not shipped.
 
-``make check`` builds and runs them, and the ``check`` CI job runs ``make check``.
-Each test returns ``0`` on pass, ``-1`` on fail and ``77`` on skip.
+How the pieces fit together:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 38 40
+
+   * - Layer
+     - What it is
+     - Where
+   * - Product
+     - The Rust workspace. ``crates/rustrun`` builds ``rustrun`` and the
+       ``crun`` alias. ``crates/libcrun-capi`` builds ``libcrun.a`` and
+       ``libcrun.so``, which implement the public C header.
+     - ``crates/``
+   * - Build wrapper
+     - A thin Automake layer. Its ``rust-rustrun``, ``rust-crun`` and
+       ``rust-libcrun`` targets call ``cargo``, ``make install`` installs the
+       result, and the same layer builds ``tests/init`` and the Python and Lua
+       bindings.
+     - ``configure.ac``, ``Makefile.am``
+   * - Frozen C tree
+     - The historic C library, the ``libocispec`` submodule that generates
+       the OCI parsers, the 13 C unit tests and the fuzzer. Nothing in the
+       product links it.
+     - ``tests/libcrun/``, ``libocispec/``, ``tests/tests_libcrun_*.c``
+
+The links between them:
+
+.. code-block:: text
+
+   tests/libcrun/libcrun.h     the public C API (the compatibility bar)
+        ^                          ^
+        | implemented by           | compiled into, for tests only
+   crates/libcrun-capi        libcrun_testing.la  (built by `make check`)
+        |                          ^
+        | linked by                | linked by
+   Python and Lua bindings    C unit tests, fuzzer, no_openat2
+
+Three jobs follow from this layout.
+
+Testing rig: C unit tests
+-------------------------
+
+``tests/tests_libcrun_*.c`` (13 programs) test the **historic C library**, not
+the rustrun binary. They link ``libcrun_testing.la``, a library that
+``make check`` builds from ``tests/libcrun/`` and that is never installed.
+``make check`` builds and runs them, and the ``check`` CI job runs
+``make check``. Each test returns ``0`` on pass, ``-1`` on fail and ``77`` on
+skip.
 
 ``tests/no_openat2.c`` is also built for the ``check-no-openat2`` CI job, which
 runs the suite with ``openat2(2)`` blocked to exercise the fallback path.
+
+Compatibility bar: the C ABI
+----------------------------
+
+``tests/libcrun/libcrun.h`` is the public C API. ``crates/libcrun-capi``
+implements it, and ``tests/abi/check-libcrun-capi-symbols.sh`` fails if the
+exported symbols drift from that header. The Python and Lua bindings link the
+Rust ``libcrun``. See `ABI and bindings`_.
+
+Comparison rig: the reference crun
+----------------------------------
+
+rustrun is judged against real crun. Two mechanisms do this:
+
+* The **guest legs** run the conformance suite against rustrun and against the
+  pinned crun 1.30.1 binary in the same virtual machine. This is the
+  comparison that produces the numbers in `Known results`_. See
+  `Guest legs (the parity runs)`_.
+* The **parity compare** runner (``tests/run-rust-parity-compare-docker.sh``)
+  creates one OCI bundle with two runtimes and diffs namespaces, mounts,
+  capabilities, cgroup layout, root filesystem and identity. See
+  `Ecosystem integration`_ for its current limit.
 
 
 Engine tests
@@ -311,11 +381,17 @@ container on a developer machine.
        runs a few core tests.
      - ``tests/run-rust-containerd-docker.sh``; CI job ``containerd``
    * - OCI runtime-tools
-     - The validation suite from ``opencontainers/runtime-tools``.
+     - The validation suite from ``opencontainers/runtime-tools``. The Docker
+       runner's inner script was repaired and has not been re-run since.
      - ``tests/run-rust-oci-validation-docker.sh``; CI job ``oci-validation``
    * - Parity compare
-     - The same bundle run through the C build and the Rust build, with the
-       results compared.
+     - One bundle created by two runtimes, with namespaces, mounts, capabilities,
+       cgroup layout, root filesystem and identity diffed. **Limit:** the script
+       takes ``./crun`` from the Automake build as its reference, and that build
+       now produces the Rust binary, so both sides are rustrun until the
+       reference is a real C crun. It passes ``bash -n`` but has not been run end
+       to end since it was repaired. The meaningful comparison today is the
+       guest legs.
      - ``tests/run-rust-parity-compare-docker.sh``
    * - runc integration
      - runc's integration suite run against crun, with a rootful and a rootless
@@ -446,6 +522,78 @@ The scripts are in ``tests/vm/``:
 
 The step-by-step procedure, the reasons behind each environment fix, and the
 recorded results are in `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_.
+
+Distributions tested
+====================
+
+rustrun is intended to run on any Linux distribution. It talks to the kernel
+directly and the Cargo build links no distribution libraries (see
+Dependencies in `README.rst <README.rst>`_). That is a design property, not a
+test result. The tables below record what has actually been run. A
+distribution that is not listed is untested, not unsupported.
+
+Run by us, with recorded results
+--------------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 30 28 20
+
+   * - Distribution
+     - Environment
+     - What ran
+     - Recorded in
+   * - Fedora 41, x86-64
+     - QEMU virtual machine under emulation (``tests/vm/start-vm.sh``)
+     - The ``root``, ``pty``, ``systemd``, ``selinux`` and ``rootless`` legs, with
+       crun 1.30.1 in the same guest
+     - `Known results`_; `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_
+   * - Ubuntu 24.04, x86-64
+     - QEMU virtual machine under emulation (``tests/vm/start-vm-ubuntu.sh``)
+     - The ``apparmor`` leg (the three AppArmor tests)
+     - `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_, item 30
+   * - Fedora 41 userland, aarch64
+     - Docker container on OrbStack (``tests/run-rust-tests-docker.sh``)
+     - The conformance suite; last full run 453 passed, 1 failed, 86 skipped
+     - ``RUST_CONVERSION_TODO.md``
+
+Configured in CI, results not recorded here
+-------------------------------------------
+
+The workflow definitions say where each job runs. Their results are on the CI
+service, not in this repository.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Environment
+     - Jobs
+   * - Ubuntu (GitHub-hosted ``ubuntu-latest``; ``ubuntu-24.04`` for
+       ``runc-integration``)
+     - The Rust jobs in ``rust.yml``, and the ``test.yaml`` jobs that have no
+       container image of their own (``check`` and its variants,
+       ``runc-integration``, ``shellcheck``, ``lint`` and the security scans)
+   * - Ubuntu on emulated ``armv7`` and ``riscv64``
+     - The ``build`` and ``cross`` jobs
+   * - Fedora container images (``quay.io/fedora/fedora``, ``latest`` and ``45``)
+     - ``podman``, ``oci-validation``, ``fuzzing``, ``krun-build``,
+       ``wasmedge-build``, ``clang-format``, ``clang-check`` and ``cppcheck``
+   * - Ubuntu container image (``ubuntu:noble``)
+     - ``containerd``
+
+Known gaps
+----------
+
+* The ``alpine-build``, ``centos9-build``, ``centos10-build``,
+  ``system-blake3`` and ``krun-build`` images install a C toolchain but no Rust
+  toolchain, and ``make`` stops with "cargo not found" without one. As
+  written, those jobs cannot build rustrun, so there is no evidence yet for
+  musl (Alpine) or for CentOS Stream. The images need a Rust toolchain.
+* Every virtual machine run is x86-64. The only arm64 evidence is the container
+  runs on OrbStack, which use the OrbStack kernel.
+* No distribution other than Fedora 41 and Ubuntu 24.04 has run the guest legs.
+
 
 Known results
 =============
