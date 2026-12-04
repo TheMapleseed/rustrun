@@ -67,10 +67,10 @@ Build the runtime with the features most users need:
 
    $ cargo build --release -p rustrun --features seccomp,systemd,criu
    $ ./target/release/rustrun --version
-   $ ./target/release/crun --version   # the same binary under the name OCI tools expect
 
-The build produces two names for one binary. ``crun`` is there so that tools
-which call ``crun`` can use rustrun unchanged.
+The build produces one binary, ``rustrun``. Tools that expect the name ``crun``
+can use rustrun through a symlink, which the testing rig creates; see
+`TESTING.rst <../testing/TESTING.rst>`_.
 
 The default build also includes an optional **engine**, which pulls images,
 builds them, and runs containers in a Podman-like style. To get only the OCI

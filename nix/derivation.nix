@@ -46,6 +46,5 @@ in stdenv.mkDerivation {
   '';
   installPhase = ''
     install -Dm755 $CARGO_TARGET_DIR/release/rustrun $out/bin/rustrun
-    install -Dm755 $CARGO_TARGET_DIR/release/crun $out/bin/crun
   '';
 }

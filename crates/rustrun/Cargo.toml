@@ -15,11 +15,6 @@ description = "rustrun — pure Rust OCI runtime (and future one-binary containe
 name = "rustrun"
 path = "src/main.rs"
 
-# OCI / Podman drop-in alias (same binary entrypoint).
-[[bin]]
-name = "crun"
-path = "src/bin/crun.rs"
-
 [lints]
 workspace = true
 

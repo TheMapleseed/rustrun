@@ -1,7 +1,8 @@
 //! Product-facing pure Rust **rustrun** CLI (OCI runtime).
 //!
-//! Also built as `crun` for drop-in OCI compatibility. Point the frozen suite at:
-//! `OCI_RUNTIME=$(pwd)/target/debug/rustrun` (or `…/crun`; see harness scripts).
+//! The testing rig (`testing/`) also exposes this binary as `crun` through a
+//! symlink, for the frozen suite's drop-in checks. Point the suite at:
+//! `OCI_RUNTIME=$(pwd)/target/debug/rustrun` (or the `crun` symlink).
 
 #![forbid(unsafe_code)]
 
