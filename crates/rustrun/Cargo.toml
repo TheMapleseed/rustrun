@@ -40,3 +40,6 @@ libcrun-sys = { path = "../libcrun-sys" }
 regex = "1"
 rustrun-engine = { path = "../engine", optional = true }
 rustrun-image-build = { path = "../image-build", optional = true }
+
+[dev-dependencies]
+serde_json = "1"

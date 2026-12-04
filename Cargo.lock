@@ -1097,15 +1097,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libcrun-capi"
-version = "0.0.0"
-dependencies = [
- "crun-utils",
- "libc",
- "libcrun",
-]
-
-[[package]]
 name = "libcrun-sys"
 version = "0.0.0"
 dependencies = [
@@ -1668,6 +1659,7 @@ dependencies = [
  "regex",
  "rustrun-engine",
  "rustrun-image-build",
+ "serde_json",
 ]
 
 [[package]]
