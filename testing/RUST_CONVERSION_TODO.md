@@ -38,6 +38,59 @@ are historical; prefer X.* and Rust-native M1 items).
 
 ---
 
+## Product goal and architecture (do not delete)
+
+**End goal (2026-12-04): `rustrun` replaces `crun` as a drop-in OCI runtime.**
+It must pass the full frozen crun suite (`testing/tests/test_*.py`, driven via
+`OCI_RUNTIME=…/rustrun`) with no test that crun passes and rustrun fails, and
+stay a drop-in for Podman, CRI-O and containerd (CLI, state dir `/run/crun`,
+annotations, handlers). Everything below is ordered behind that goal.
+
+**Architecture: hybrid, two crates, stage 1 first.**
+
+- **Stage 1 — `rustrun` (host / OCI control plane): static `musl` + `std` +
+  `rustix`.** OCI `create/start/exec/kill/delete/state`, `config.json`, cgroups
+  v2, seccomp, hooks, engine. This is the only stage required for drop-in
+  parity. No `#![no_std]` here: JSON, filesystem walking, sockets and state
+  locking gain no isolation from it.
+- **Stage 2 — `rustrun-init` (container / microVM `PID 1`): `#![no_std]` +
+  `rustix`, static, no allocator.** Mounts pseudo-filesystems, reaps zombies,
+  forwards signals, drops privileges and `execve`s the entrypoint. Optionally
+  embedded in `rustrun`. **Start only after stage 1 is green**; it also lets the
+  fork path run with no allocator (no post-fork malloc lock hazard) and is the
+  base for a later microVM launcher.
+
+**"No C" policy (decided 2026-12-04, replaces the earlier "no libc" goal):** no
+C in first-party code, no crate that compiles C, no FFI into crun's C. The one
+permitted C is the `musl` libc that ships with the Rust toolchain. Eyra / c-ward
+(libc-free `std`) was spiked on 2026-12-04 and rejected: unmaintained since
+2025-04, needs patched forks of `origin`, `c-scape`, `printf-compat`, a pinned
+nightly, tracks a rustix module name that rotates on purpose, its `syscall()`
+shim panics on unlisted syscalls (`fsopen` hit immediately), and it has no
+ppc64le / s390x support. Do not retry without a maintained upstream.
+
+Stage 1 checklist:
+
+- [ ] **A.1** Release targets switch to `*-unknown-linux-musl` (x86_64, aarch64,
+      riscv64gc, powerpc64le, s390x); `pure_rust_dependency_graph` guard and
+      `rust.yml` / `release.yaml` updated to match
+- [ ] **A.2** Static binary verified: no `PT_INTERP`, no `DT_NEEDED`
+- [ ] **A.3** Pure-Rust global allocator (musl malloc is slow with threads)
+- [ ] **A.4** Resolver / user lookup audited for musl (no NSS; engine DNS, `-p`,
+      `getpwnam` users)
+- [ ] **A.5** Remaining `libc::` calls moved to `rustix` where it covers them
+- [ ] **A.6** Full frozen suite + five guest legs green on the musl binary
+      (baseline: parity numbers in the "Do not delete — guest-legs parity" note)
+
+Stage 2 checklist (blocked on A.6):
+
+- [ ] **B.1** Define the host→init config handoff (pipe, versioned, no serde in init)
+- [ ] **B.2** `crates/rustrun-init` `#![no_std]` + `#![no_main]`, raw-syscall `rustix`
+- [ ] **B.3** Wire `create`/`exec` through it behind a flag; legs green both ways
+- [ ] **B.4** MicroVM launcher (KVM / Firecracker / Cloud Hypervisor) using it as `/init`
+
+---
+
 ## Global gates (apply to every milestone)
 
 - [ ] No intentional OCI / CLI / annotation / handler feature regressions on `main` — **reopened 2026-12-02**: last full frozen run (OrbStack, `seccomp,systemd`) was 453 pass / 1 fail (`cgroup-exec-frozen-subcgroup`) / 86 skip; `exec-getpgrp` and `exec-test-uid-tty` were failing in an earlier run and are unverified since. See "C-crun test parity" section below.
