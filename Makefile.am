@@ -150,7 +150,7 @@ endif
 # Distribute the whole Cargo workspace tree (sources churn faster than a
 # hand-maintained file list). Frozen C under tests/libcrun/ is listed below
 # for headers/extras not covered by libcrun_SOURCES / check programs.
-EXTRA_DIST = COPYING COPYING.libcrun README.md NEWS SECURITY.md THREAT_MODEL.md \
+EXTRA_DIST = COPYING COPYING.libcrun README.rst NEWS SECURITY.md THREAT_MODEL.md \
 	RUST_CONVERSION.md RUST_CONVERSION_TODO.md RUST_CODING.md \
 	Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml clippy.toml \
 	crates \
