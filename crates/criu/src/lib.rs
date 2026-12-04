@@ -1,9 +1,9 @@
 //! CRIU checkpoint/restore options and native dump/restore.
 //!
-//! Milestone 5.1: public option surface matches C
-//! `libcrun_checkpoint_restore_options_s`. Feature `native` enables dump via
-//! the MIT-licensed `rust-criu` RPC client (same model as go-criu). Without
-//! it, callers get the C "compiled without CRIU support" errors.
+//! The public option surface matches C `libcrun_checkpoint_restore_options_s`.
+//! Feature `native` enables dump/restore via the MIT-licensed `rust-criu` RPC
+//! client (the same model as go-criu); without it, callers get the C
+//! "compiled without CRIU support" errors.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -625,6 +625,8 @@ fn restore_native(req: &RestoreRequest) -> Result<i32> {
         ))
     })?;
 
+    // Undo the bind mount and remove the temporary directory once the
+    // restore is done; failures here do not change the restore's outcome.
     let cleanup_criu_root = |criu_root: &Path| {
         use libcrun_sys::rustix::mount::{UnmountFlags, unmount};
         let _ = unmount(criu_root, UnmountFlags::DETACH);
