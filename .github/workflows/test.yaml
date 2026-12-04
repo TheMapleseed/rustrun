@@ -54,7 +54,7 @@ jobs:
         run: |
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config
-          ./autogen.sh
+          (cd testing && ./autogen.sh)
 
       - uses: uraimo/run-on-arch-action@fa1f3e7de95534497266c7265950b5188355fbfb # v3.2.1
         name: Build
@@ -71,7 +71,7 @@ jobs:
 
           run: |
             find "$(pwd)" -name '.git' -exec bash -c 'git config --global --add safe.directory ${0%/.git}' {} \;
-            ./tests/ci.sh cross-${{ matrix.build }}
+            ./testing/tests/ci.sh cross-${{ matrix.build }}
 
   Test:
     runs-on: ubuntu-latest
@@ -111,7 +111,7 @@ jobs:
         run: |
           # If Dockerfile is present in test directory, the test is run
           # inside container, so these dependencies won't be needed.
-          test -f "tests/${{ matrix.test }}/Dockerfile" && exit 0
+          test -f "testing/tests/${{ matrix.test }}/Dockerfile" && exit 0
 
           sudo add-apt-repository -y ppa:criu/ppa
           # add-apt-repository runs apt-get update so we don't have to.
@@ -123,14 +123,14 @@ jobs:
       - name: run autogen.sh
         run: |
           # Tests run inside a container do this themselves.
-          test -f "tests/${{ matrix.test }}/Dockerfile" && exit 0
+          test -f "testing/tests/${{ matrix.test }}/Dockerfile" && exit 0
 
           git clean -fdx .
           find "$(pwd)" -name '.git' -exec bash -c 'git config --global --add safe.directory ${0%/.git}' {} \;
-          ./autogen.sh
+          (cd testing && ./autogen.sh)
 
       - name: run test
-        run: ./tests/ci.sh "${{ matrix.test }}"
+        run: ./testing/tests/ci.sh "${{ matrix.test }}"
 
   keyring:
     runs-on: ubuntu-latest
@@ -139,7 +139,7 @@ jobs:
         with:
           persist-credentials: false
       - name: validate crun.keyring
-        run: build-aux/keyring_validate.sh
+        run: testing/build-aux/keyring_validate.sh
 
   runc-integration:
     runs-on: ubuntu-24.04
@@ -159,7 +159,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: opencontainers/runc
-          # Update along with tests/runc-integration-skip.txt.
+          # Update along with testing/tests/runc-integration-skip.txt.
           ref: 642809e5e24b8ddad48ed64085cf33b226befd8f # v1.6.0-rc.1-99-g642809e5
           path: runc
           persist-credentials: false
@@ -187,10 +187,10 @@ jobs:
           file-install: false
 
       - name: run autogen.sh
-        run: ./autogen.sh
+        run: (cd testing && ./autogen.sh)
 
       - name: run test
-        run: ./tests/ci.sh runc-integration${{ matrix.rootless }}
+        run: ./testing/tests/ci.sh runc-integration${{ matrix.rootless }}
 
   shellcheck:
     runs-on: ubuntu-latest
@@ -223,10 +223,10 @@ jobs:
           sudo rm -f /usr/bin/shellcheck
       - uses: lumaxis/shellcheck-problem-matchers@bf6e0860fd06e4910738c6160dcd2889146ce824 # v2.3.1
       - name: shellcheck
-        run: build-aux/sh-files.sh shellcheck
+        run: testing/build-aux/sh-files.sh shellcheck
       - name: shfmt
         run: |
-          build-aux/sh-files.sh shfmt -w
+          testing/build-aux/sh-files.sh shfmt -w
           git diff --ignore-submodules --exit-code
 
   # These need neither a build nor the build dependencies.
@@ -243,7 +243,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: run test
-        run: ./tests/ci.sh "${{ matrix.test }}"
+        run: ./testing/tests/ci.sh "${{ matrix.test }}"
 
   zizmor:
     runs-on: ubuntu-latest

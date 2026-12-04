@@ -43,8 +43,8 @@ jobs:
           - cmd: build-capi
             run: |
               cargo build -p libcrun-capi --features seccomp
-              chmod +x tests/abi/check-libcrun-capi-symbols.sh
-              tests/abi/check-libcrun-capi-symbols.sh target/debug/libcrun.a
+              chmod +x testing/tests/abi/check-libcrun-capi-symbols.sh
+              testing/tests/abi/check-libcrun-capi-symbols.sh target/debug/libcrun.a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
