@@ -1,0 +1,28 @@
+[package]
+name = "libcrun-capi"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "C ABI (cdylib/staticlib) for libcrun.h, for the frozen Python/Lua bindings and C tests only; never linked into rustrun"
+
+[lints]
+workspace = true
+
+[lib]
+name = "crun"
+crate-type = ["cdylib", "staticlib", "rlib"]
+path = "src/lib.rs"
+
+[features]
+default = ["seccomp"]
+seccomp = ["libcrun/seccomp"]
+systemd = ["libcrun/systemd"]
+criu = ["libcrun/criu"]
+
+[dependencies]
+libcrun = { path = "../libcrun" }
+crun-utils = { path = "../utils" }
+libc = "0.2"

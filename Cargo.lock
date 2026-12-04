@@ -1097,6 +1097,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libcrun-capi"
+version = "0.0.0"
+dependencies = [
+ "crun-utils",
+ "libc",
+ "libcrun",
+]
+
+[[package]]
 name = "libcrun-sys"
 version = "0.0.0"
 dependencies = [

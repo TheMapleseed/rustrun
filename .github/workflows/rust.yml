@@ -32,14 +32,19 @@ jobs:
             run: cargo test --workspace
           - cmd: forbid-unsafe
             run: |
-              # libcrun-sys is the only crate allowed to use `unsafe` (syscall facade).
+              # libcrun-sys: syscall facade. libcrun-capi: sole C ABI edge for bindings.
               if rg -n --glob '*.rs' -g '!**/target/**' \
-                  -g '!crates/libcrun-sys/**' \
+                  -g '!crates/libcrun-sys/**' -g '!crates/libcrun-capi/**' \
                   '\bunsafe\b' crates \
                 | rg -v 'forbid\(unsafe_code\)|No `unsafe`|no `unsafe`|without unsafe|deny\(unsafe_code\)|allow\(unsafe_code\)'; then
-                echo "Found unsafe usage in crates/ (outside libcrun-sys)" >&2
+                echo "Found unsafe usage in crates/ (outside libcrun-sys / libcrun-capi)" >&2
                 exit 1
               fi
+          - cmd: build-capi
+            run: |
+              cargo build -p libcrun-capi --features seccomp
+              chmod +x testing/tests/abi/check-libcrun-capi-symbols.sh
+              testing/tests/abi/check-libcrun-capi-symbols.sh target/debug/libcrun.a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +54,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: install system deps (capi)
+        if: matrix.cmd == 'build-capi'
+        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev binutils
 
       - name: install ripgrep
         if: matrix.cmd == 'forbid-unsafe'

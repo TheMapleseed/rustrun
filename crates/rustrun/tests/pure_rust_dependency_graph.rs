@@ -55,6 +55,8 @@ const DENIED_CRATES: &[&str] = &[
     "wasmtime",
     "wasmer",
     "blake3",
+    // C ABI for the frozen bindings and C tests only; never part of rustrun.
+    "libcrun-capi",
 ];
 
 const NATIVE_SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hpp", "s"];
