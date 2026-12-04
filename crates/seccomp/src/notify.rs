@@ -116,6 +116,7 @@ pub fn load_notify_plugins(
     }
     #[cfg(not(all(feature = "native", target_os = "linux")))]
     {
+        // Without the native loader there is nothing to configure with.
         let _ = conf;
         if !paths.is_empty() {
             return Err(SeccompError::Message(

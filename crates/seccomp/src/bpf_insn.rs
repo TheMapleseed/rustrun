@@ -3,6 +3,8 @@
 //! Adapted from the Apache-2.0 OR BSD-3-Clause `seccompiler` crate
 //! (Amazon / rust-vmm), extended for crun's multi-action OCI filters.
 
+// This is the full classic-BPF instruction set; crun emits only a subset,
+// so some constructors here are kept for completeness without a caller.
 #![allow(dead_code)]
 
 /// Classic BPF instruction (`struct sock_filter`).
