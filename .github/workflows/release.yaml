@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64, ppc64le, riscv64, s390x]
+        arch: [amd64, arm64, ppc64le, riscv64]
     env:
       ARCH: ${{ matrix.arch }}
     steps:
@@ -31,27 +31,28 @@ jobs:
         with:
           persist-credentials: false
 
-      # Do not use the cache for tags: release artifacts must not be
-      # built from a (potentially poisoned) cache. zizmor does not take
-      # the step's "if:" into account, hence the ignore.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
-        if: github.ref_type != 'tag'
-        with:
-          path: .cache
-          key: nix-v3-${{ matrix.arch }}-${{ hashFiles('flake.lock') }}
-
-      - run: |
+      # Fully static musl binaries, linked by rust-lld. No cache is used: the
+      # release artifacts are always built from a clean tree. Every target
+      # cross-compiles on this runner; no C compiler or C library is involved.
+      - name: Install Rust toolchain
+        run: |
           set -ex
-          sudo mkdir -p .cache
-          sudo mv .cache /nix
-          sudo RUNTIME=docker SKIP_CHECKS=1 SKIP_GPG=1 SKIP_DIST=1 ARCHES="$ARCH" OUTDIR=out testing/build-aux/release.sh
-          sudo mv /nix .cache
-          sudo chown -Rf "$(whoami)" .cache
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
-      - run: |
+      - name: Build static binaries
+        run: |
+          set -ex
           mkdir /tmp/artifact
-          sudo mv out/rustrun-*-linux-"$ARCH" /tmp/artifact/rustrun-linux-"$ARCH"
-          sudo mv out/rustrun-*-linux-"$ARCH"-disable-systemd /tmp/artifact/rustrun-linux-"$ARCH"-disable-systemd
+          testing/build-aux/build-static.sh "$ARCH" /tmp/artifact/rustrun-linux-"$ARCH" systemd
+          testing/build-aux/build-static.sh "$ARCH" /tmp/artifact/rustrun-linux-"$ARCH"-disable-systemd no-systemd
+
+      - name: Smoke test (amd64 runs natively)
+        if: matrix.arch == 'amd64'
+        run: |
+          set -ex
+          /tmp/artifact/rustrun-linux-amd64 --version
+          /tmp/artifact/rustrun-linux-amd64-disable-systemd --version
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -74,7 +75,7 @@ jobs:
 
       - run: sudo apt-get install -y make git gcc build-essential pkgconf libtool libsystemd-dev libcap-dev libseccomp-dev go-md2man libtool autoconf python3 automake libprotobuf-c-dev libjson-c-dev
 
-      - run: RUNTIME=docker SKIP_CHECKS=1 SKIP_GPG=1 ARCHES='' OUTDIR=out testing/build-aux/release.sh
+      - run: SKIP_CHECKS=1 SKIP_GPG=1 ARCHES='' OUTDIR=out testing/build-aux/release.sh
 
       - run: |
           mkdir /tmp/artifact
@@ -134,7 +135,7 @@ jobs:
           set -ex
           VERSION="${GITHUB_REF_NAME}"
           mkdir -p release
-          for ARCH in amd64 arm64 ppc64le riscv64 s390x; do
+          for ARCH in amd64 arm64 ppc64le riscv64; do
             mv "artifacts/rustrun-linux-${ARCH}" "release/rustrun-${VERSION}-linux-${ARCH}"
             mv "artifacts/rustrun-linux-${ARCH}-disable-systemd" "release/rustrun-${VERSION}-linux-${ARCH}-disable-systemd"
           done
@@ -198,7 +199,7 @@ jobs:
           set -ex
           mkdir image-context
           cp Containerfile image-context/Containerfile
-          for ARCH in amd64 arm64 ppc64le riscv64 s390x; do
+          for ARCH in amd64 arm64 ppc64le riscv64; do
             cp "artifacts/rustrun-linux-${ARCH}" "image-context/rustrun-linux-${ARCH}"
           done
 
@@ -225,7 +226,7 @@ jobs:
         with:
           context: image-context
           file: image-context/Containerfile
-          platforms: linux/amd64,linux/arm64,linux/ppc64le,linux/riscv64,linux/s390x
+          platforms: linux/amd64,linux/arm64,linux/ppc64le,linux/riscv64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
