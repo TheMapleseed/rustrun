@@ -112,6 +112,10 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
     use crun_linux::{ExecProcessOptions, exec_process_with_options, join_process_namespaces};
     use libcrun_sys::{ForkResult, fork};
 
+    // exec_linux phase 1/4 — pre-fork setup (runtime process): validate the
+    // container state, detect the host LSMs, block signals, load the seccomp
+    // program, and open the join socketpair. These run before the fork so the
+    // child can inherit the fds and the parent can sync over the socket.
     let status = ctx.store().read_status(id)?;
     if !is_container_running(&status)? {
         return Err(Error::Message(format!(
@@ -352,6 +356,9 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
     });
     let process_for_child = process.clone();
 
+    // exec_linux phase 2/4 — the fork: the intermediate child joins the
+    // container namespaces and forks the exec grandchild, while this parent
+    // stays outside to drive the sync handshake.
     match fork().map_err(|e| {
         Error::Message(format!(
             "fork: {}",
@@ -359,9 +366,12 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
         ))
     })? {
         ForkResult::Parent(intermediate) => {
+            // exec_linux phase 3/4 — parent (runtime process): receive the
+            // grandchild pid, apply intelrdt/cgroup placement, hand over the pty
+            // master, release the child, and wait for or detach from it.
             drop(child_sock);
             drop(seccomp_receiver_child);
-            // Phase 1: intermediate reports grandchild pid (C join_process_parent_helper).
+            // Intermediate reports grandchild pid (C join_process_parent_helper).
             let mut status = [0_u8; 1];
             match parent_sock.read(&mut status) {
                 Ok(0) => {
@@ -603,6 +613,10 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
             )
         }
         ForkResult::Child => {
+            // exec_linux phase 4/4 — intermediate child: join the container
+            // namespaces, then fork the exec grandchild that applies the process
+            // setup and execs the command. The closure below forks once more for
+            // that grandchild.
             drop(parent_sock);
             drop(own_seccomp_receiver);
             let mut process = process_for_child;

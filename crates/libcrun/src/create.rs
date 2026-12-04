@@ -734,6 +734,11 @@ fn create_linux(
     use libcrun_sys::rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
     use libcrun_sys::{ForkResult, clone3_or_fork, fork};
 
+    // create_linux phase 1/4 — pre-fork setup (runtime process): become
+    // subreaper, plan namespaces and cgroup placement, resolve the rootfs, open
+    // the sync-marker paths, and prepare the notify socket and console pty. All
+    // of this happens before the clone so the fds can be inherited by the child.
+    //
     // Match C: when we will wait (or notify), become subreaper so a pidns
     // intermediate can exit without making init un-waitable.
     if !ctx.detach || ctx.notify_socket.is_some() {
@@ -1177,6 +1182,9 @@ fn create_linux(
     )
     .map_err(|e| Error::Message(e.to_string()))?;
 
+    // create_linux phase 2/4 — the clone: split into the runtime (parent) and
+    // the container init (child). Everything after this point runs in exactly
+    // one of the two `match` arms below.
     let (fork_result, joined_cgroup) =
         // C `libcrun_run_linux_container`: clone3 / clone failures report as `clone`.
         clone3_or_fork(cgroup_fd).map_err(|e| {
@@ -1189,6 +1197,11 @@ fn create_linux(
 
     match fork_result {
         ForkResult::Parent(child) => {
+            // create_linux phase 3/4 — parent (runtime process): drive the
+            // userns/cgroup sync handshake with the child over the marker files,
+            // apply cgroup resources, record state, and wait for (or detach
+            // from) the container init.
+            //
             // Keep signals blocked; `wait_container_exit*` drains via signalfd
             // (C `wait_for_process`).
             drop(state_dir_fd);
@@ -1930,6 +1943,11 @@ fn create_linux(
             }
         }
         ForkResult::Child => {
+            // create_linux phase 4/4 — child (container init): join/unshare the
+            // remaining namespaces, apply mounts, devices and masked paths,
+            // pivot into the rootfs, and finally exec the entrypoint. The inner
+            // `child_result` closure may fork once more for the pidns
+            // intermediate before exec.
             let child_console = console_pair.map(|(a, b)| {
                 drop(a);
                 b
