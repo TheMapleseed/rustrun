@@ -61,7 +61,6 @@ m4/lt~obsolete.m4
 libocispec/Makefile
 Makefile.in
 result
-rpm/crun.spec
 stamp-h
 stamp-h.in
 stamp-h1

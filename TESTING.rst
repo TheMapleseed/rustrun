@@ -326,12 +326,6 @@ container on a developer machine.
        a systemd user session.
      - ``tests/run_rootless_systemd.sh``
 
-Packaging checks (tmt)
-----------------------
-
-The ``tests/tmt/`` plans are ``sanity``, ``podman`` (the Podman system tests)
-and ``shellcheck``.
-
 
 Continuous integration
 ======================

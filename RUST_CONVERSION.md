@@ -229,7 +229,7 @@ Proposed end state (names adjustable, structure not):
 | Phase | Build system |
 |-------|----------------|
 | 0–2 | Cargo workspace + existing `Makefile.am` linking Rust staticlib |
-| 3–4 | Cargo primary; make/rpm/nix wrappers call `cargo` |
+| 3–4 | Cargo primary; make/nix wrappers call `cargo` |
 | 5 | Remove autoconf/libtool; keep distro-friendly `cargo vendor` / nix flake |
 
 Nix flake, Packit, COPR, and GitHub Actions must gain Rust toolchains early

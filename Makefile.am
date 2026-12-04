@@ -6,30 +6,6 @@ ACLOCAL_AMFLAGS = -I m4
 # CFLAGS, so the user can still override any of them.
 AM_CFLAGS = $(WARN_CFLAGS)
 
-WD := $(shell pwd)
-# outdir is needed by the make_srpm build type on Fedora copr
-# https://docs.pagure.org/copr.copr/user_documentation.html#make-srpm
-outdir ?= $(WD)
-
-RPM_OPTS ?= --define "_sourcedir $(WD)" --define "_specdir $(WD)" --define "_builddir $(WD)" --define "_srcrpmdir $(outdir)" --define "_rpmdir $(outdir)" --define "_buildrootdir $(WD)/.build" rpm/crun.spec
-
-# Clean any safe.directory values added to global gitconfig because of srpm and
-# rpm target runs
-clean-global-gitconfig:
-	$(shell git config --global --unset-all safe.directory $(shell pwd)/libocispec)
-	$(shell git config --global --unset-all safe.directory $(shell pwd)/rpm)
-	$(shell git config --global --unset-all safe.directory /crun)
-
-srpm:
-	echo $(VERSION)
-	$(MAKE) -C rpm tarball-prep
-	rpmbuild -bs $(RPM_OPTS) rpm/crun.spec
-	$(MAKE) clean-global-gitconfig
-
-rpm: srpm
-	rpmbuild -ba $(RPM_OPTS) rpm/crun.spec
-	$(MAKE) clean-global-gitconfig
-
 # Installed libcrun comes from crates/libcrun-capi (see rust-libcrun /
 # install-exec-local). C sources remain only for frozen unit tests via
 # libcrun_testing.la (M5.4 transitional).
@@ -161,7 +137,7 @@ EXTRA_DIST = COPYING COPYING.libcrun README.rst TESTING.rst NEWS SECURITY.md THR
 	docs/status-layout.md docs/cargo-license-audit.md tests/abi/smoke.c \
 	tests/abi/check-libcrun-capi-symbols.sh \
 	tests/libcrun/rust_scaffold.c tests/libcrun/error_vararg.c \
-	crun.keyring rpm/crun.spec autogen.sh \
+	crun.keyring autogen.sh \
 	tests/libcrun/blake3/blake3_impl.h tests/libcrun/blake3/blake3.h \
 	tests/libcrun/seccomp_notify.h tests/libcrun/seccomp_notify_plugin.h \
 	tests/libcrun/container.h tests/libcrun/seccomp.h tests/libcrun/ebpf.h \
@@ -394,7 +370,7 @@ EXTRA_DIST += $(PYTHON_TESTS) tests/run_rootless_systemd.sh tests/tests_utils.py
 	tests/run-rust-containerd-docker.sh tests/run-rust-containerd-docker-inner.sh
 BUILT_SOURCES = .version git-version.h
 
-CLEANFILES = crun.spec .version git-version.h $(LUACRUN_ROCKSPEC)
+CLEANFILES = .version git-version.h $(LUACRUN_ROCKSPEC)
 
 man1_MANS = crun.1
 
