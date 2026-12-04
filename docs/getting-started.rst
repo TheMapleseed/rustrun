@@ -49,7 +49,7 @@ the ``libocispec`` submodule:
 
 * **Linux** to run containers. The runtime uses Linux namespaces and cgroups, so
   it does not run natively on macOS. The test suite runs on macOS through Docker
-  or OrbStack (see `TESTING.rst <../TESTING.rst>`_).
+  or OrbStack (see `TESTING.rst <../testing/TESTING.rst>`_).
 * **Root**, or a user namespace for the rootless variants, to run containers.
 * **A Rust toolchain.** ``rust-toolchain.toml`` selects the stable channel with
   ``rustfmt`` and ``clippy``. If you have rustup installed, it picks these up
@@ -117,10 +117,10 @@ works from macOS:
 
 .. code-block:: console
 
-   $ ./tests/run-rust-tests-docker.sh --smoke
+   $ ./testing/tests/run-rust-tests-docker.sh --smoke
 
 The full list of suites, and how to run each one, is in
-`TESTING.rst <../TESTING.rst>`_.
+`TESTING.rst <../testing/TESTING.rst>`_.
 
 
 7. After you update

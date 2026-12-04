@@ -4,10 +4,11 @@
 
 - The project / product name is **rustrun**. The shipped OCI runtime is the
   pure Rust binary in `crates/rustrun` (edition **2024**). Build with
-  `cargo build -p rustrun` / `make install` (`rust-rustrun` target). A
-  `crun` binary alias is also built for OCI drop-in. There is **no product
-  `src/` C tree** — historic runtime C lives only under `tests/libcrun/`
-  for the frozen suite.
+  `cargo build -p rustrun` at the repository root. The Automake test rig
+  lives in `testing/` (`make rust-rustrun` / `make install` run there); the
+  `crun` name exists only as a test-only symlink that the frozen suite uses.
+  There is **no product `src/` C tree** — historic runtime C lives only under
+  `testing/tests/libcrun/` for the frozen suite.
 - First-party business crates use `#![forbid(unsafe_code)]`. The only
   first-party `unsafe` edges are `crates/libcrun-sys` (syscalls) and
   `crates/libcrun-capi` (C ABI for Python/Lua / public `libcrun.h`).
@@ -23,13 +24,13 @@
   Podman-shaped `pull`/`build`/`run`/`ps`/`logs`/`stop`/`rm`/`volume`/
   `compose` plus OCI `create`/`start`/`run -b`. Lean OCI-only:
   `--no-default-features`. Store: `$RUSTRUN_STORE` or `/var/lib/rustrun`
-  / `$XDG_DATA_HOME/rustrun`. Smoke: `./tests/run-rust-engine-smoke-docker.sh`.
+  / `$XDG_DATA_HOME/rustrun`. Smoke: `./testing/tests/run-rust-engine-smoke-docker.sh`.
 
 ## Code Style
 
 - Rust: `cargo fmt`, `cargo clippy` (`-D warnings` in CI). Match
   surrounding indentation; do not add noise comments for the change itself.
-- Remaining C under `tests/libcrun/` (frozen unit tests / fuzzer only):
+- Remaining C under `testing/tests/libcrun/` (frozen unit tests / fuzzer only):
   preserve existing indentation and validate with `make clang-format`.
 
 ## Git Commit Rules
@@ -57,28 +58,28 @@
 
 - Prefer additive Rust unit/integration tests in the relevant crate.
 - Frozen suite (do not rewrite as part of conversion):
-  - Python: `tests/test_*.py`, register in `all_tests`, add to
-    `PYTHON_TESTS` in root `Makefile.am`
-  - C unit: `tests/tests_libcrun_*.c`, add to `UNIT_TESTS` with build rules
+  - Python: `testing/tests/test_*.py`, register in `all_tests`, add to
+    `PYTHON_TESTS` in `testing/Makefile.am`
+  - C unit: `testing/tests/tests_libcrun_*.c`, add to `UNIT_TESTS` with build rules
   - Test functions return `0` (pass), `-1` (fail), or `77` (skip)
 - Drive the Python suite at the Rust binary
-  (`./tests/run-rust-tests-docker.sh` or `OCI_RUNTIME=…`).
+  (`./testing/tests/run-rust-tests-docker.sh` or `OCI_RUNTIME=…`).
 
 ## Bindings / C ABI
 
-- Public C API header is `tests/libcrun/libcrun.h` (frozen test/library tree),
+- Public C API header is `testing/tests/libcrun/libcrun.h` (frozen test/library tree),
   implemented by `crates/libcrun-capi` (`libcrun.a` / `libcrun.so`).
 - Python/Lua Automake modules link `$(CRUN_RUST_LIBCRUN)` (`make rust-libcrun`).
-- Symbol drift gate: `tests/abi/check-libcrun-capi-symbols.sh`.
-- Historic C runtime sources live under `tests/libcrun/` for frozen C unit
+- Symbol drift gate: `testing/tests/abi/check-libcrun-capi-symbols.sh`.
+- Historic C runtime sources live under `testing/tests/libcrun/` for frozen C unit
   tests / fuzzer only — not the product binary. **Do not delete** that tree
   as “replaced C”; it is the parity / ABI bar. Product C under `src/` is
   already gone.
 
 ## Man pages
 
-- `crun.1` and `krun.1` are generated from `crun.1.md` and `krun.1.md` and
-  kept in git. After changing a `.md` file, run `make generate-man` and
+- `crun.1` and `krun.1` are generated from `testing/crun.1.md` and `testing/krun.1.md` and
+  kept in git. After changing a `.md` file, run `make generate-man` (in `testing/`) and
   commit the regenerated man page in the same commit.
 
 ## Error handling

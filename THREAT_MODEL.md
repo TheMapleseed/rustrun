@@ -8,8 +8,8 @@ authoritative.
 
 crun is a low-level OCI container runtime. The product binary is implemented in
 Rust (`crates/rustrun`, edition 2024). The public C library ABI (`libcrun.h`) is
-implemented by `crates/libcrun-capi`. Historical C under `tests/libcrun/`
-is frozen test/fuzzer support only (see `RUST_CONVERSION.md` **M5.4**).
+implemented by `crates/libcrun-capi`. Historical C under `testing/tests/libcrun/`
+is frozen test/fuzzer support only (see `testing/RUST_CONVERSION.md` **M5.4**).
 Given an OCI runtime configuration (`config.json`) and a root file
 system, it creates and configures the Linux isolation primitives (namespaces,
 cgroups, capabilities, seccomp, devices, mounts, LSM labels) and then executes
@@ -113,7 +113,7 @@ arguments, or the host. The attacker's goals are to:
 - Issues only reproducible in unsupported or end-of-life releases (see
   "Supported Versions" in SECURITY.md).
 - Findings in tests, CI configuration, documentation, fuzzing harnesses and
-  build scripts (`build-aux/`, `tests/`, `contrib/`) that do not affect the
+  build scripts (`testing/build-aux/`, `testing/tests/`, `contrib/`) that do not affect the
   shipped runtime binary. Supply-chain concerns about the release process are
   welcome but are tracked as ordinary issues.
 
@@ -134,24 +134,24 @@ rootfs and mount setup, path resolution, namespace and user namespace setup,
 the container state files that later crun invocations read back. The sealed
 copy of the crun binary also matters.
 
-Less important: the generated OCI JSON parser in `libocispec/` (it only reads
+Less important: the generated OCI JSON parser in `testing/libocispec/` (it only reads
 the trusted `config.json`), the bundled BLAKE3 code, packaging, documentation,
-the bindings and `tests/`.
+the bindings and `testing/tests/`.
 
 ## How to exercise it
 
 - Product binary: `cargo build -p rustrun --features seccomp` then
-  `./target/debug/crun` (Linux). On macOS hosts use
-  `./tests/run-rust-tests-docker.sh` / `--smoke` / `--all`.
-- Optional Automake still builds helpers (`tests/init`) and the legacy C tree:
-  `./autogen.sh && ./configure && make`.
-- Parity bar: Python `tests/test_*.py` and C unit `tests/tests_libcrun_*.c`
-  against the Rust binary (`OCI_RUNTIME=…`). See `tests/tests_utils.py` for
+  `./target/debug/rustrun` (Linux). On macOS hosts use
+  `./testing/tests/run-rust-tests-docker.sh` / `--smoke` / `--all`.
+- Optional Automake still builds helpers (`testing/tests/init`) and the legacy C tree:
+  `cd testing && ./autogen.sh && ./configure && make`.
+- Parity bar: Python `testing/tests/test_*.py` and C unit `testing/tests/tests_libcrun_*.c`
+  against the Rust binary (`OCI_RUNTIME=…`). See `testing/tests/tests_utils.py` for
   how a rootfs and `config.json` are generated.
 - To run a container by hand, create a bundle with `mkdir rootfs`, copy a
-  static binary such as `tests/init` into it, run `crun spec`, set the
-  process args in the generated `config.json`, then `crun run <id>`.
-- `tests/fuzzing/` has the honggfuzz setup. `gdb` is installed.
+  static binary such as `testing/tests/init` into it, run `rustrun spec`, set the
+  process args in the generated `config.json`, then `rustrun run <id>`.
+- `testing/tests/fuzzing/` has the honggfuzz setup. `gdb` is installed.
 - Only the rootfs content and the code running in the container are attacker
   controlled. A realistic proof of concept builds a malicious rootfs (for
   example one containing symlinks, odd mount points or device nodes), runs it

@@ -26,11 +26,11 @@ Find the right document
    * - Get the source, update it, build it and run something
      - `docs/getting-started.rst <getting-started.rst>`_
    * - Find every test suite and know how to run each one
-     - `TESTING.rst <../TESTING.rst>`_
+     - `TESTING.rst <../testing/TESTING.rst>`_
    * - Repeat the parity measurements, or understand a skipped or failed test
-     - `docs/TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_
+     - `testing/TEST-ENVIRONMENT.rst <../testing/TEST-ENVIRONMENT.rst>`_
    * - See what is finished, what is open, and what must not be removed
-     - `RUST_CONVERSION_TODO.md <../RUST_CONVERSION_TODO.md>`_
+     - `RUST_CONVERSION_TODO.md <../testing/RUST_CONVERSION_TODO.md>`_
    * - Contribute code
      - `CONTRIBUTING.md <../CONTRIBUTING.md>`_, then `AGENTS.md <../AGENTS.md>`_
    * - Report a security problem
@@ -43,10 +43,10 @@ Reading order for a newcomer
 1. `README.rst <../README.rst>`_: what the project is, in plain terms, and where
    it stands against crun.
 2. `docs/getting-started.rst <getting-started.rst>`_: get the source and run it.
-3. `TESTING.rst <../TESTING.rst>`_: what is tested, and how.
-4. `RUST_CONVERSION_TODO.md <../RUST_CONVERSION_TODO.md>`_: what is still open. It
+3. `TESTING.rst <../testing/TESTING.rst>`_: what is tested, and how.
+4. `RUST_CONVERSION_TODO.md <../testing/RUST_CONVERSION_TODO.md>`_: what is still open. It
    is long. Read the section headings first.
-5. `docs/TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_, only if you need to repeat
+5. `testing/TEST-ENVIRONMENT.rst <../testing/TEST-ENVIRONMENT.rst>`_, only if you need to repeat
    the parity runs or want the detail behind a result.
 
 
@@ -71,9 +71,9 @@ Start here
        release is current.
    * - `docs/getting-started.rst <getting-started.rst>`_
      - How to clone, update, build and run rustrun.
-   * - `TESTING.rst <../TESTING.rst>`_
+   * - `TESTING.rst <../testing/TESTING.rst>`_
      - Every test suite in the repository, what it covers, and how to run it.
-   * - `docs/TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_
+   * - `testing/TEST-ENVIRONMENT.rst <../testing/TEST-ENVIRONMENT.rst>`_
      - How the parity runs were set up in the virtual machines, the reproduction
        steps, and every environment problem that was fixed on the way.
 
@@ -93,9 +93,9 @@ For contributors
        Written for automated agents, but the same rules apply to people.
    * - `RUST_CODING.md <../RUST_CODING.md>`_
      - The readability and safety rules for the Rust code.
-   * - `RUST_CONVERSION.md <../RUST_CONVERSION.md>`_
+   * - `RUST_CONVERSION.md <../testing/RUST_CONVERSION.md>`_
      - The plan for converting crun from C to Rust, and the rules that come with it.
-   * - `RUST_CONVERSION_TODO.md <../RUST_CONVERSION_TODO.md>`_
+   * - `RUST_CONVERSION_TODO.md <../testing/RUST_CONVERSION_TODO.md>`_
      - The status of each piece, the open items, and the items that must not be
        deleted. Each entry says whether it is done, open, or deliberately deferred.
    * - `design-docs/error_handling.md <../design-docs/error_handling.md>`_
@@ -134,9 +134,9 @@ Users and examples
 
    * - Document
      - What it answers
-   * - `crun.1.md <../crun.1.md>`_
+   * - `crun.1.md <../testing/crun.1.md>`_
      - The command-line manual. The generated man page is kept in git.
-   * - `krun.1.md <../krun.1.md>`_
+   * - `krun.1.md <../testing/krun.1.md>`_
      - The manual for the ``krun`` variant.
    * - `docs/wasm-wasi-example.md <wasm-wasi-example.md>`_
      - A worked example of a WebAssembly workload run through a custom handler,
@@ -156,13 +156,13 @@ Where a folder has its own notes
 
    * - Document
      - What it answers
-   * - `tests/engine/README.md <../tests/engine/README.md>`_
+   * - `testing/tests/engine/README.md <../testing/tests/engine/README.md>`_
      - The engine test scripts.
-   * - `tests/rust/adversarial/README.md <../tests/rust/adversarial/README.md>`_
+   * - `testing/tests/rust/adversarial/README.md <../testing/tests/rust/adversarial/README.md>`_
      - The tests for a hostile container root filesystem.
-   * - `tests/vm/ <../tests/vm/>`_
+   * - `testing/tests/vm/ <../testing/tests/vm/>`_
      - The scripts that boot the virtual machines for the parity runs. They are
-       described in `docs/TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_.
+       described in `testing/TEST-ENVIRONMENT.rst <../testing/TEST-ENVIRONMENT.rst>`_.
 
 
 Words used in these documents
@@ -203,11 +203,11 @@ Words used in these documents
    * - CRIU
      - A tool that checkpoints a running process to files and restores it later.
    * - Conformance suite
-     - The Python tests in ``tests/test_*.py``. They are crun's own tests, run
+     - The Python tests in ``testing/tests/test_*.py``. They are crun's own tests, run
        against whichever runtime binary is given.
    * - Frozen tests
      - The test files that are not edited, so that the results can be compared
-       with crun's. ``tests/test_*.py`` and ``tests/tests_libcrun_*.c`` are frozen.
+       with crun's. ``testing/tests/test_*.py`` and ``testing/tests/tests_libcrun_*.c`` are frozen.
    * - Oracle
      - The reference binary a run is compared against: the pinned upstream crun
        1.30.1.
@@ -215,7 +215,7 @@ Words used in these documents
      - In the measured environments, rustrun passes every test that the reference binary passes.
    * - Leg
      - One group of tests run in one environment, such as the root leg or the
-       rootless leg. See `TESTING.rst <../TESTING.rst>`_.
+       rootless leg. See `TESTING.rst <../testing/TESTING.rst>`_.
    * - Guest
      - A virtual machine, started with QEMU, in which the legs run.
    * - Skip

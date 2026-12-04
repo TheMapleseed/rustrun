@@ -87,9 +87,9 @@ rustrun is written in Rust (edition 2024) and is a port of crun, not a fresh
 design: the C code was reimplemented piece by piece and checked, over and over,
 against crun's own test suite.
 
-The build also produces a binary named ``crun``, so Podman, CRI-O or
-containerd can use rustrun as a drop-in replacement without being told
-anything has changed.
+The build produces one binary, ``rustrun``. Podman, CRI-O or containerd can
+use it as their OCI runtime by pointing their runtime setting at it; it
+accepts the same OCI command line as crun.
 
 On top of the runtime, the default build includes an optional "engine": a
 Docker- or Podman-style command line (``pull``, ``build``, ``run``, ``ps``,
@@ -117,7 +117,7 @@ Which crun?
   security hardening (fixes for two published security vulnerabilities, known
   as CVEs, plus a long list of smaller fixes to how mounts, commands and
   symlinks are handled), so the comparison matters. It is tracked as an open item in
-  `RUST_CONVERSION_TODO.md <RUST_CONVERSION_TODO.md>`_.
+  `testing/RUST_CONVERSION_TODO.md <testing/RUST_CONVERSION_TODO.md>`_.
 * **rustrun's own version is 0.0.0.** There are no tagged rustrun releases
   yet.
 
@@ -183,7 +183,7 @@ What you may have to contend with
 =================================
 
 If you are thinking about using, reviewing or contributing to this project,
-start with `RUST_CONVERSION_TODO.md <RUST_CONVERSION_TODO.md>`_. It is the
+start with `testing/RUST_CONVERSION_TODO.md <testing/RUST_CONVERSION_TODO.md>`_. It is the
 working ledger of the project, and it is deliberately candid. In it you will
 find:
 
@@ -205,19 +205,19 @@ Other documents worth knowing about:
   the terms used across the documents.
 * `docs/getting-started.rst <docs/getting-started.rst>`_: cloning, updating,
   building and running rustrun.
-* `RUST_CONVERSION.md <RUST_CONVERSION.md>`_: how the C code maps onto the Rust
+* `testing/RUST_CONVERSION.md <testing/RUST_CONVERSION.md>`_: how the C code maps onto the Rust
   crates, and the rules of the conversion.
 * `RUST_CODING.md <RUST_CODING.md>`_: the readability and safety rules the code
   is held to.
-* `TESTING.rst <TESTING.rst>`_: every test suite in the repository, and how to
+* `testing/TESTING.rst <testing/TESTING.rst>`_: every test suite in the repository, and how to
   run each one.
 * `THREAT_MODEL.md <THREAT_MODEL.md>`_ and `SECURITY.md <SECURITY.md>`_.
-* `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_: how the test virtual
+* `testing/TEST-ENVIRONMENT.rst <testing/TEST-ENVIRONMENT.rst>`_: how the test virtual
   machine and the crun comparison binary are set up, and every quirk we hit.
 * `docs/FULL_STACK_FUTURE.md <docs/FULL_STACK_FUTURE.md>`_: where the engine is
   going.
 * `AGENTS.md <AGENTS.md>`_: layout and contribution rules.
-* `crun.1.md <crun.1.md>`_: the user documentation (the command-line manual).
+* `testing/crun.1.md <testing/crun.1.md>`_: the user documentation (the command-line manual).
 
 
 Building and testing
@@ -236,7 +236,6 @@ With Cargo (the primary way)
 
    $ cargo build --release -p rustrun --features seccomp,systemd,criu
    $ ./target/release/rustrun --version
-   $ ./target/release/crun --version   # the OCI drop-in alias
 
 Running crun's test suites against it
 -------------------------------------
@@ -246,14 +245,14 @@ binary:
 
 .. code-block:: console
 
-   $ ./tests/run-rust-tests-docker.sh --smoke   # Linux / Docker harness
-   $ OCI_RUNTIME=$PWD/target/debug/rustrun python3 tests/test_commands.py
+   $ ./testing/tests/run-rust-tests-docker.sh --smoke   # Linux / Docker harness
+   $ OCI_RUNTIME=$PWD/target/debug/rustrun python3 testing/tests/test_commands.py
 
-The frozen C unit-test sources live under ``tests/libcrun/``. They are test
+The frozen C unit-test sources live under ``testing/tests/libcrun/``. They are test
 fixtures, not part of the product.
 
 Every test suite in the repository, what it covers, how CI runs it and how to
-run it locally, is listed in `TESTING.rst <TESTING.rst>`_.
+run it locally, is listed in `testing/TESTING.rst <testing/TESTING.rst>`_.
 
 With the Automake wrapper
 -------------------------
@@ -264,6 +263,7 @@ is ``seccomp,systemd,criu``):
 
 .. code-block:: console
 
+   $ cd testing
    $ ./autogen.sh
    $ ./configure
    $ make
@@ -297,7 +297,7 @@ The figures below are **upstream crun's** (the C implementation), measured by
 its author, and are kept here as the bar rustrun is aiming at. **They are not
 rustrun measurements.** rustrun has not been benchmarked against them yet; a
 measured pass over the create, start and exec path is an open item in
-`RUST_CONVERSION_TODO.md <RUST_CONVERSION_TODO.md>`_, deliberately not
+`testing/RUST_CONVERSION_TODO.md <testing/RUST_CONVERSION_TODO.md>`_, deliberately not
 guessed at before there is a measurement.
 
 Elapsed time on the crun author's machine for running 100 containers
@@ -323,7 +323,7 @@ limits than runc can:
    # podman --runtime /usr/bin/runc run --rm --memory 4M fedora echo it works
    Error: container_linux.go:346: starting container process caused "process_linux.go:327: getting pipe fds for pid 13859 caused \"readlink /proc/13859/fd/0: no such file or directory\"": OCI runtime command not found error
 
-   # podman --runtime /usr/bin/crun run --rm --memory 512k fedora echo it works
+   # podman --runtime /usr/bin/rustrun run --rm --memory 512k fedora echo it works
    it works
 
 
@@ -335,12 +335,12 @@ rustrun has no tagged releases yet (its version is 0.0.0).
 Upstream crun's releases are on its
 `releases page <https://github.com/containers/crun/releases>`_, and the
 current stable one is **1.31**. Each release artifact is signed by one of the
-keys in the `crun.keyring <crun.keyring>`_ file at the root of this
+keys in the `testing/crun.keyring <testing/crun.keyring>`_ file in ``testing/``
 repository. To verify, for example, the 1.31 amd64 binary:
 
 .. code-block:: console
 
-   $ gpg --no-default-keyring --keyring ./crun.gpg --import crun.keyring
+   $ gpg --no-default-keyring --keyring ./crun.gpg --import testing/crun.keyring
    $ gpg --no-default-keyring --keyring ./crun.gpg --verify crun-1.31-linux-amd64.asc crun-1.31-linux-amd64
 
 
@@ -351,7 +351,7 @@ rustrun depends on the Linux kernel, not on a particular distribution. The
 requirements below use generic names; install the equivalent packages with
 your distribution's package manager (development headers are usually called
 ``*-dev`` or ``*-devel``). The distributions the project has actually been
-run on are listed in `TESTING.rst <TESTING.rst>`_.
+run on are listed in `testing/TESTING.rst <testing/TESTING.rst>`_.
 
 Product (Rust) build
 --------------------
@@ -376,7 +376,7 @@ Legacy Automake and C tree (optional)
 These are only needed to rebuild the frozen C test tree, to generate the
 libocispec parsers used by the C unit tests, or to build the Python and Lua
 bindings. Neither the runtime nor the Rust tests need them. See
-`TESTING.rst <TESTING.rst>`_ for what this tree is used for.
+`testing/TESTING.rst <testing/TESTING.rst>`_ for what this tree is used for.
 
 .. list-table::
    :header-rows: 1
@@ -385,9 +385,9 @@ bindings. Neither the runtime nor the Rust tests need them. See
    * - Requirement
      - Used for
    * - ``autoconf``, ``automake``, ``libtool``, ``make``, ``pkg-config``
-     - Generating and running the build system (``./autogen.sh``).
+     - Generating and running the build system (``testing/autogen.sh``).
    * - A C compiler (``gcc`` or ``clang``)
-     - The C unit tests, the fuzzer and ``tests/init``.
+     - The C unit tests, the fuzzer and ``testing/tests/init``.
    * - ``git``
      - Fetching the ``libocispec`` submodule.
    * - Python 3
@@ -396,7 +396,7 @@ bindings. Neither the runtime nor the Rust tests need them. See
        ``systemd``
      - Compiling the C library the unit tests exercise.
    * - Static C library (``glibc-static`` or the equivalent)
-     - Linking ``tests/init`` as a static binary.
+     - Linking ``testing/tests/init`` as a static binary.
    * - ``argp-standalone``
      - Only on libcs that lack ``argp``, such as musl.
 
@@ -404,6 +404,7 @@ If ``configure`` cannot find ``seccomp.h``, pass its directory in ``CFLAGS``:
 
 .. code-block:: console
 
+   $ cd testing
    $ ./autogen.sh
    $ ./configure CFLAGS='-I/usr/include/libseccomp'
    $ make
@@ -413,7 +414,7 @@ Shared libraries
 ----------------
 
 The Automake build can still produce a shared C ``libcrun`` with
-``./configure --enable-shared`` for legacy consumers. The installed ``crun``
+``./configure --enable-shared`` for legacy consumers. The installed ``rustrun``
 binary itself is the Rust crate.
 
 
@@ -435,7 +436,7 @@ To build it by installing the Nix package manager locally:
    $ curl -L https://nixos.org/nix/install | sh
    $ git clone --recursive https://github.com/TheMapleseed/rustrun.git && cd rustrun
    $ nix --extra-experimental-features "nix-command flakes" build "path:.#crun-static-amd64"
-   $ ./result/bin/crun --version
+   $ ./result/bin/rustrun --version
 
 
 Lua bindings

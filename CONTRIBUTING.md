@@ -1,4 +1,4 @@
-# Contributing to crun
+# Contributing to rustrun
 
 Thanks for your interest in contributing!
 
@@ -29,13 +29,13 @@ language.
 ## Development environment
 
 You need a Linux environment (container, VM, or bare metal). macOS hosts can
-drive the suite through Docker/OrbStack (`./tests/run-rust-tests-docker.sh`).
+drive the suite through Docker/OrbStack (`./testing/tests/run-rust-tests-docker.sh`).
 
 ### Building (Cargo — primary)
 
 ```bash
 cargo build --release -p rustrun --features seccomp,systemd,criu
-./target/release/crun --version
+./target/release/rustrun --version
 ```
 
 First-party crates use `#![forbid(unsafe_code)]` except `libcrun-sys`
@@ -45,24 +45,26 @@ First-party crates use `#![forbid(unsafe_code)]` except `libcrun-sys`
 ### Automake install wrapper
 
 ```bash
+cd testing
 ./autogen.sh
 ./configure --prefix=/usr
 make -j "$(nproc)"
 sudo make install
 ```
 
-`make` / `make install` build and install the Rust product binary. Frozen C
-unit tests still compile a test-only Automake library
-(`libcrun_testing.la`); they are not the product path.
+The Automake rig lives in `testing/`. `make install` installs the Rust product
+binary (`rustrun`) and nothing else. Frozen C unit tests still compile a
+test-only Automake library (`libcrun_testing.la`); they are not the product
+path.
 
 ## Testing
 
 Drive the frozen Python suite at the Rust binary (suite unmodified):
 
 ```bash
-./tests/run-rust-tests-docker.sh --smoke
+./testing/tests/run-rust-tests-docker.sh --smoke
 # or on Linux:
-OCI_RUNTIME=$PWD/target/release/crun python3 tests/test_commands.py
+OCI_RUNTIME=$PWD/target/release/rustrun python3 testing/tests/test_commands.py
 ```
 
 Rust unit tests:
@@ -79,11 +81,11 @@ full configure tree is present.
 ## Code linting
 
 - Rust: `cargo fmt`, `cargo clippy -D warnings`
-- Remaining C under `src/` / `tests/`: `make clang-format`
+- Remaining C under `testing/tests/`: `make clang-format`
 
 ## Man pages
 
-The man pages are generated from `crun.1.md` and `krun.1.md` and kept in
+The man pages are generated from `testing/crun.1.md` and `testing/krun.1.md` and kept in
 git. After changing either of these files, run
 
 ```bash

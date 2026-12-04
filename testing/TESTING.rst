@@ -5,8 +5,11 @@ Testing
 This document lists every test suite in the repository, what each one covers,
 and how to run it. It is the reference for contributors and for anyone deciding
 how far to trust rustrun. For what the project is and how close it is to crun,
-read `README.rst <README.rst>`_ first. The Linux distributions it has been
+read `README.rst <../README.rst>`_ first. The Linux distributions it has been
 exercised on are listed in `Distributions tested`_.
+
+Paths in this document are relative to the repository root. The Automake test
+rig and every suite live in ``testing/`` (the suites are in ``testing/tests/``).
 
 .. contents:: On this page
    :local:
@@ -27,22 +30,22 @@ Quick reference
      - ``cargo fmt --all -- --check``, ``cargo clippy --workspace --all-targets -- -D warnings``, ``cargo test --workspace``
      - Rust toolchain
    * - Run a quick OCI conformance check
-     - ``./tests/run-rust-tests-docker.sh --smoke``
+     - ``./testing/tests/run-rust-tests-docker.sh --smoke``
      - Docker or OrbStack (works from macOS)
    * - Run the whole OCI conformance suite on Linux
-     - ``./tests/run-rust-tests.sh --all``
+     - ``./testing/tests/run-rust-tests.sh --all``
      - Linux, root or user namespaces
    * - Run one conformance file
-     - ``./tests/run-rust-tests.sh test_commands.py``
+     - ``./testing/tests/run-rust-tests.sh test_commands.py``
      - Linux, root or user namespaces
    * - Run the same checks CI runs
-     - ``./tests/ci.sh <job>`` (job names are in `Continuous integration`_)
+     - ``./testing/tests/ci.sh <job>`` (job names are in `Continuous integration`_)
      - Depends on the job
 
 Continuous integration runs most of these on every change. The workflow
 definitions are in ``.github/workflows/``: ``rust.yml`` for the Rust checks and
 ``test.yaml`` for the C build and the ecosystem jobs. The body of each C job is
-in ``tests/ci.sh``, so every job can be reproduced locally.
+in ``testing/tests/ci.sh``, so every job can be reproduced locally.
 
 
 Rust tests
@@ -131,7 +134,7 @@ The ``rust.yml`` workflow runs these checks on every change:
      - Fails if ``unsafe`` appears under ``crates/`` outside ``crates/libcrun-sys``
        (system calls) and ``crates/libcrun-capi`` (the C ABI)
    * - ``cargo build-capi``
-     - Builds ``libcrun-capi`` and runs ``tests/abi/check-libcrun-capi-symbols.sh``
+     - Builds ``libcrun-capi`` and runs ``testing/tests/abi/check-libcrun-capi-symbols.sh``
        on the static library, so the C interface cannot drift silently
    * - ``build crun``
      - Builds the product binary with each feature set in its matrix
@@ -140,7 +143,7 @@ The ``rust.yml`` workflow runs these checks on every change:
 OCI conformance suite (Python)
 ==============================
 
-The main test suite is the OCI conformance suite in ``tests/test_*.py``. It is
+The main test suite is the OCI conformance suite in ``testing/tests/test_*.py``. It is
 the suite crun uses, and it is kept unmodified: rustrun is run against it, not
 the other way round. Each file is a standalone program that checks one area of
 the runtime. The files are grouped below by the area they cover.
@@ -178,7 +181,7 @@ the runtime. The files are grouped below by the area they cover.
    * - Checkpoint and restore
      - ``test_checkpoint_restore.py``
 
-All 42 files are listed in ``PYTHON_TESTS`` in ``Makefile.am``, so ``make check``
+All 42 files are listed in ``PYTHON_TESTS`` in ``testing/Makefile.am``, so ``make check``
 runs every one of them.
 
 Running it
@@ -186,10 +189,10 @@ Running it
 
 .. code-block:: console
 
-   $ ./tests/run-rust-tests.sh test_commands.py    # one file
-   $ ./tests/run-rust-tests.sh --all                # every file
-   $ ./tests/run-rust-tests-docker.sh --smoke       # quick check, in a container
-   $ ./tests/run-rust-tests-docker.sh --all         # full run, in a container
+   $ ./testing/tests/run-rust-tests.sh test_commands.py    # one file
+   $ ./testing/tests/run-rust-tests.sh --all                # every file
+   $ ./testing/tests/run-rust-tests-docker.sh --smoke       # quick check, in a container
+   $ ./testing/tests/run-rust-tests-docker.sh --all         # full run, in a container
 
 ``run-rust-tests.sh`` builds rustrun, sets ``OCI_RUNTIME`` to the binary and runs
 the files. ``--smoke`` in the Docker wrapper runs three core files
@@ -200,7 +203,7 @@ You can also point any file at a binary yourself:
 
 .. code-block:: console
 
-   $ OCI_RUNTIME=$PWD/target/debug/rustrun python3 tests/test_commands.py
+   $ OCI_RUNTIME=$PWD/target/debug/rustrun python3 testing/tests/test_commands.py
 
 Some files need a specific environment, such as a systemd host or CRIU. The CI
 jobs below show how each group is run.
@@ -215,10 +218,10 @@ binary at ``.oracle/crun-1.30.1-linux-amd64`` (override with
 
 .. code-block:: console
 
-   $ CRUN_ORACLE=1 ./tests/run-rust-tests-docker.sh --smoke
+   $ CRUN_ORACLE=1 ./testing/tests/run-rust-tests-docker.sh --smoke
 
 The reference binary is not committed. How to download and check it is in
-`docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_, step 1 of the
+`TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_, step 1 of the
 reproduction section.
 
 Running it in a container
@@ -229,7 +232,7 @@ runs the suite in a privileged Linux container:
 
 .. code-block:: console
 
-   $ ./tests/run-rust-tests-docker.sh --smoke
+   $ ./testing/tests/run-rust-tests-docker.sh --smoke
 
 The container image defaults to ``fedora:41`` (override with
 ``CRUN_DOCKER_IMAGE``). The cargo features default to ``seccomp,systemd,criu``
@@ -261,20 +264,20 @@ How the pieces fit together:
    * - Build wrapper
      - A thin Automake layer. Its ``rust-rustrun``, ``rust-crun`` and
        ``rust-libcrun`` targets call ``cargo``, ``make install`` installs the
-       result, and the same layer builds ``tests/init`` and the Python and Lua
+       result, and the same layer builds ``testing/tests/init`` and the Python and Lua
        bindings.
-     - ``configure.ac``, ``Makefile.am``
+     - ``testing/configure.ac``, ``testing/Makefile.am``
    * - Frozen C tree
      - The historic C library, the ``libocispec`` submodule that generates
        the OCI parsers, the 13 C unit tests and the fuzzer. Nothing in the
        product links it.
-     - ``tests/libcrun/``, ``libocispec/``, ``tests/tests_libcrun_*.c``
+     - ``testing/tests/libcrun/``, ``testing/libocispec/``, ``testing/tests/tests_libcrun_*.c``
 
 The links between them:
 
 .. code-block:: text
 
-   tests/libcrun/libcrun.h     the public C API (the compatibility bar)
+   testing/tests/libcrun/libcrun.h     the public C API (the compatibility bar)
         ^                          ^
         | implemented by           | compiled into, for tests only
    crates/libcrun-capi        libcrun_testing.la  (built by `make check`)
@@ -287,21 +290,21 @@ Three jobs follow from this layout.
 Testing rig: C unit tests
 -------------------------
 
-``tests/tests_libcrun_*.c`` (13 programs) test the **historic C library**, not
+``testing/tests/tests_libcrun_*.c`` (13 programs) test the **historic C library**, not
 the rustrun binary. They link ``libcrun_testing.la``, a library that
-``make check`` builds from ``tests/libcrun/`` and that is never installed.
+``make check`` builds from ``testing/tests/libcrun/`` and that is never installed.
 ``make check`` builds and runs them, and the ``check`` CI job runs
 ``make check``. Each test returns ``0`` on pass, ``-1`` on fail and ``77`` on
 skip.
 
-``tests/no_openat2.c`` is also built for the ``check-no-openat2`` CI job, which
+``testing/tests/no_openat2.c`` is also built for the ``check-no-openat2`` CI job, which
 runs the suite with ``openat2(2)`` blocked to exercise the fallback path.
 
 Compatibility bar: the C ABI
 ----------------------------
 
-``tests/libcrun/libcrun.h`` is the public C API. ``crates/libcrun-capi``
-implements it, and ``tests/abi/check-libcrun-capi-symbols.sh`` fails if the
+``testing/tests/libcrun/libcrun.h`` is the public C API. ``crates/libcrun-capi``
+implements it, and ``testing/tests/abi/check-libcrun-capi-symbols.sh`` fails if the
 exported symbols drift from that header. The Python and Lua bindings link the
 Rust ``libcrun``. See `ABI and bindings`_.
 
@@ -314,7 +317,7 @@ rustrun is judged against real crun. Two mechanisms do this:
   pinned crun 1.30.1 binary in the same virtual machine. This is the
   comparison that produces the numbers in `Known results`_. See
   `Guest legs (the parity runs)`_.
-* The **parity compare** runner (``tests/run-rust-parity-compare-docker.sh``)
+* The **parity compare** runner (``testing/tests/run-rust-parity-compare-docker.sh``)
   creates one OCI bundle with two runtimes and diffs namespaces, mounts,
   capabilities, cgroup layout, root filesystem and identity. See
   `Ecosystem integration`_ for its current limit.
@@ -334,24 +337,24 @@ replace it.
 
    * - Script
      - What it checks
-   * - ``tests/engine/01-pull-run.sh``
+   * - ``testing/tests/engine/01-pull-run.sh``
      - ``pull``, then ``run --rm``
-   * - ``tests/engine/02-lifecycle.sh``
+   * - ``testing/tests/engine/02-lifecycle.sh``
      - Detached run, then ``ps``, ``logs``, ``stop``, rename and ``rm``
-   * - ``tests/engine/03-compose-yaml.sh``
+   * - ``testing/tests/engine/03-compose-yaml.sh``
      - Converts a YAML compose file to KDL, then ``compose up`` and ``down``
-   * - ``tests/engine/bench-cold-run.sh``
+   * - ``testing/tests/engine/bench-cold-run.sh``
      - Measures the wall-clock time of a cold run of a cached image (a
        benchmark, not a pass/fail gate)
 
-``tests/run-rust-engine-smoke-docker.sh`` runs the smoke set (pull, build and
-run) in a privileged Linux container. ``tests/engine/run-corpus-docker.sh`` runs
+``testing/tests/run-rust-engine-smoke-docker.sh`` runs the smoke set (pull, build and
+run) in a privileged Linux container. ``testing/tests/engine/run-corpus-docker.sh`` runs
 the corpus in the same way.
 
 Untrusted rootfs tests
 ----------------------
 
-``tests/rust/adversarial/`` covers a hostile **container rootfs**: symlink races,
+``testing/tests/rust/adversarial/`` covers a hostile **container rootfs**: symlink races,
 mount flips, ``..`` traversal and dangling links. The OCI config and the bundle
 are trusted in this model. The unit-level cases run with ``cargo test``. The
 Linux cases run with the conformance suite, in ``test_paths.py`` and
@@ -375,15 +378,15 @@ container on a developer machine.
    * - Podman
      - Podman's end-to-end tests with rustrun as the runtime. ``--smoke`` runs a
        few core cases; ``--run-suite`` runs the ``run`` group.
-     - ``tests/run-rust-podman-docker.sh``; CI job ``podman``
+     - ``testing/tests/run-rust-podman-docker.sh``; CI job ``podman``
    * - containerd
      - containerd's integration tests with rustrun as the runtime. ``--smoke``
        runs a few core tests.
-     - ``tests/run-rust-containerd-docker.sh``; CI job ``containerd``
+     - ``testing/tests/run-rust-containerd-docker.sh``; CI job ``containerd``
    * - OCI runtime-tools
      - The validation suite from ``opencontainers/runtime-tools``. The Docker
        runner's inner script was repaired and has not been re-run since.
-     - ``tests/run-rust-oci-validation-docker.sh``; CI job ``oci-validation``
+     - ``testing/tests/run-rust-oci-validation-docker.sh``; CI job ``oci-validation``
    * - Parity compare
      - One bundle created by two runtimes, with namespaces, mounts, capabilities,
        cgroup layout, root filesystem and identity diffed. **Limit:** the script
@@ -392,7 +395,7 @@ container on a developer machine.
        reference is a real C crun. It passes ``bash -n`` but has not been run end
        to end since it was repaired. The meaningful comparison today is the
        guest legs.
-     - ``tests/run-rust-parity-compare-docker.sh``
+     - ``testing/tests/run-rust-parity-compare-docker.sh``
    * - runc integration
      - runc's integration suite run against crun, with a rootful and a rootless
        variant.
@@ -400,14 +403,14 @@ container on a developer machine.
    * - Rootless systemd
      - The conformance suite with the systemd cgroup manager, run rootless inside
        a systemd user session.
-     - ``tests/run_rootless_systemd.sh``
+     - ``testing/tests/run_rootless_systemd.sh``
 
 
 Continuous integration
 ======================
 
 The ``test.yaml`` workflow runs one job per entry below. Each one calls
-``tests/ci.sh <job>`` (the ``build`` jobs call the ``cross-*`` cases).
+``testing/tests/ci.sh <job>`` (the ``build`` jobs call the ``cross-*`` cases).
 
 .. list-table::
    :header-rows: 1
@@ -453,7 +456,7 @@ The ``test.yaml`` workflow runs one job per entry below. Each one calls
    * - ``lint``
      - ``codespell`` and ``ruff``
    * - ``keyring``
-     - Validates ``crun.keyring`` with ``build-aux/keyring_validate.sh``
+     - Validates ``testing/crun.keyring`` with ``testing/build-aux/keyring_validate.sh``
    * - ``zizmor``, ``codeql``
      - Workflow security analysis and CodeQL code scanning
 
@@ -463,7 +466,7 @@ The ``rust.yml`` workflow runs the Rust jobs listed in `Rust tests`_.
 Fuzzing
 =======
 
-``tests/fuzzing/run-tests.sh`` runs honggfuzz on ``tests_libcrun_fuzzer``, the
+``testing/tests/fuzzing/run-tests.sh`` runs honggfuzz on ``tests_libcrun_fuzzer``, the
 fuzz driver for the historic C library. The run time is split across the test
 cases. The default is 600 seconds; the ``fuzzing`` CI job uses 300. Crashing
 inputs are saved to a crash directory. The fuzzer targets the C library, so it
@@ -473,10 +476,10 @@ does not fuzz rustrun directly.
 ABI and bindings
 ================
 
-* **Symbol gate.** ``tests/abi/check-libcrun-capi-symbols.sh`` checks the
+* **Symbol gate.** ``testing/tests/abi/check-libcrun-capi-symbols.sh`` checks the
   exported symbols of ``libcrun-capi`` against the expected list. It runs in CI
   as ``build-capi``.
-* **Smoke program.** ``tests/abi/smoke.c`` calls the library from C.
+* **Smoke program.** ``testing/tests/abi/smoke.c`` calls the library from C.
 * **Bindings.** The Python and Lua bindings each have a test script (see the
   ``bindings`` job).
 
@@ -511,17 +514,17 @@ legs are not part of CI: they need a host that can run QEMU under emulation.
      - The three AppArmor tests, in an Ubuntu 24.04 guest (the Fedora kernel has no
        AppArmor).
 
-The scripts are in ``tests/vm/``:
+The scripts are in ``testing/tests/vm/``:
 
-* ``tests/vm/start-vm.sh`` and ``tests/vm/start-vm-ubuntu.sh`` boot the guests.
-* ``tests/vm/guest-run.sh`` runs the root, pty, systemd, selinux, rootless and v1
+* ``testing/tests/vm/start-vm.sh`` and ``testing/tests/vm/start-vm-ubuntu.sh`` boot the guests.
+* ``testing/tests/vm/guest-run.sh`` runs the root, pty, systemd, selinux, rootless and v1
   legs, for rustrun and the reference binary.
-* ``tests/vm/rootless-leg.sh`` and ``tests/vm/apparmor-leg.sh`` are the per-leg
+* ``testing/tests/vm/rootless-leg.sh`` and ``testing/tests/vm/apparmor-leg.sh`` are the per-leg
   helpers.
-* ``tests/vm/crun-test-bpf.te`` is the SELinux policy module the Fedora guest needs.
+* ``testing/tests/vm/crun-test-bpf.te`` is the SELinux policy module the Fedora guest needs.
 
 The step-by-step procedure, the reasons behind each environment fix, and the
-recorded results are in `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_.
+recorded results are in `TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_.
 
 Distributions tested
 ====================
@@ -544,16 +547,16 @@ Run by us, with recorded results
      - What ran
      - Recorded in
    * - Fedora 41, x86-64
-     - QEMU virtual machine under emulation (``tests/vm/start-vm.sh``)
+     - QEMU virtual machine under emulation (``testing/tests/vm/start-vm.sh``)
      - The ``root``, ``pty``, ``systemd``, ``selinux`` and ``rootless`` legs, with
        crun 1.30.1 in the same guest
-     - `Known results`_; `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_
+     - `Known results`_; `TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_
    * - Ubuntu 24.04, x86-64
-     - QEMU virtual machine under emulation (``tests/vm/start-vm-ubuntu.sh``)
+     - QEMU virtual machine under emulation (``testing/tests/vm/start-vm-ubuntu.sh``)
      - The ``apparmor`` leg (the three AppArmor tests)
-     - `docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_, item 30
+     - `TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_, item 30
    * - Fedora 41 userland, aarch64
-     - Docker container on OrbStack (``tests/run-rust-tests-docker.sh``)
+     - Docker container on OrbStack (``testing/tests/run-rust-tests-docker.sh``)
      - The conformance suite; last full run 453 passed, 1 failed, 86 skipped
      - ``RUST_CONVERSION_TODO.md``
 
@@ -607,10 +610,10 @@ Guest-legs parity with crun 1.30.1
 
 The guest legs are five groups run inside a virtual machine, against crun
 1.30.1 in the same environment: the default (root) group, rootless, SELinux,
-systemd cgroups and the terminal (PTY) group. The harness scripts are committed in ``tests/vm/``. The VM images, the SSH keys
+systemd cgroups and the terminal (PTY) group. The harness scripts are committed in ``testing/tests/vm/``. The VM images, the SSH keys
 and the reference binary stay in the gitignored ``.oracle/`` directory. The
 procedure is in
-`docs/TEST-ENVIRONMENT.rst <docs/TEST-ENVIRONMENT.rst>`_.
+`TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_.
 
 * No test that crun 1.30.1 passes fails on rustrun, in any group.
 * Four terminal tests fail on rustrun, and crun fails the same four in the same
@@ -659,7 +662,7 @@ Coverage needs a build configured with ``--enable-coverage``, plus ``lcov``
    * - ``make coverage-xml``
      - Writes ``coverage.xml``.
    * - ``make coverage-multi-env``
-     - Runs ``tests/run_coverage_multi_env.py``, which runs the suite in several
+     - Runs ``testing/tests/run_coverage_multi_env.py``, which runs the suite in several
        environments. Requires root.
    * - ``make coverage-clean``
      - Removes the coverage data and reports.
@@ -675,31 +678,31 @@ These files support the tests but are not tests themselves.
 
    * - File
      - Purpose
-   * - ``tests/tests_utils.py``
+   * - ``testing/tests/tests_utils.py``
      - Helper module imported by the Python suite.
-   * - ``tests/tap.h``
+   * - ``testing/tests/tap.h``
      - TAP output helper for the C unit tests.
-   * - ``tests/runc-integration-skip.txt``
-     - The runc integration tests that ``tests/ci.sh runc-integration`` skips. One
+   * - ``testing/tests/runc-integration-skip.txt``
+     - The runc integration tests that ``testing/tests/ci.sh runc-integration`` skips. One
        entry per line, as ``<file>.bats: <test name>``, with the reason in the
        file's header.
-   * - ``tests/probe-c-clone.sh``
+   * - ``testing/tests/probe-c-clone.sh``
      - A diagnostic probe that compares the C and Rust create path for the cgroup
        join. It is not run by CI. It copies the source from ``/src`` to ``/work``
        and installs Fedora packages, so it runs only in a container.
-   * - ``tests/fuzzing/Dockerfile``
+   * - ``testing/tests/fuzzing/Dockerfile``
      - The image used by the fuzzing job.
-   * - ``tests/engine/README.md``
+   * - ``testing/tests/engine/README.md``
      - Notes on the engine scripts.
-   * - ``tests/rust/adversarial/README.md``
+   * - ``testing/tests/rust/adversarial/README.md``
      - Notes on the untrusted-rootfs tests.
 
 Adding tests
 ============
 
 * Put new Rust tests next to the code they test, in the relevant crate.
-* Do not modify the frozen suites (``tests/test_*.py``, ``tests/tests_libcrun_*.c``).
-  To add a Python test, register it in ``PYTHON_TESTS`` in ``Makefile.am``.
+* Do not modify the frozen suites (``testing/tests/test_*.py``, ``testing/tests/tests_libcrun_*.c``).
+  To add a Python test, register it in ``PYTHON_TESTS`` in ``testing/Makefile.am``.
 * If a test needs an environment the default runners do not provide, document
   the requirement in the test and in the CI job that runs it.
 * Run ``cargo fmt`` and ``cargo clippy -- -D warnings`` before you push. CI fails
