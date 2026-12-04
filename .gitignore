@@ -34,8 +34,8 @@ git-version.h
 .memdump
 .sc-start-sc_*
 .ycm_extra_conf.py
-/aclocal.m4
-/autom4te.cache
+/testing/aclocal.m4
+/testing/autom4te.cache
 build-aux/compile
 build-aux/config.guess
 build-aux/config.sub
@@ -44,33 +44,46 @@ build-aux/install-sh
 build-aux/ltmain.sh
 build-aux/missing
 build-aux/tap-driver.sh
-# Built C binary at repo root only — do not ignore crates/crun/.
-/crun
-/config.h
-/config.h.in
-/config.log
-/config.status
-/configure
+# Test-only drop-in links the rig creates in testing/ (the product ships rustrun).
+/testing/crun
+/testing/rustrun
+/testing/config.h
+/testing/config.h.in
+/testing/config.log
+/testing/config.status
+/testing/configure
 libtool
 m4/libtool.m4
 m4/ltoptions.m4
 m4/ltsugar.m4
 m4/ltversion.m4
 m4/lt~obsolete.m4
-/Makefile
-libocispec/Makefile
+/testing/Makefile
+testing/libocispec/Makefile
 Makefile.in
 result
 stamp-h
 stamp-h.in
 stamp-h1
-tests/init
-tests/tests_*
-tests/*.log
-tests/*.trs
+testing/tests/init
+testing/tests/tests_libcrun_cgroup
+testing/tests/tests_libcrun_chroot_realpath
+testing/tests/tests_libcrun_custom_handler
+testing/tests/tests_libcrun_errors
+testing/tests/tests_libcrun_fuzzer
+testing/tests/tests_libcrun_intelrdt
+testing/tests/tests_libcrun_linux
+testing/tests/tests_libcrun_mount_flags
+testing/tests/tests_libcrun_ring_buffer
+testing/tests/tests_libcrun_seccomp_notify
+testing/tests/tests_libcrun_signals
+testing/tests/tests_libcrun_terminal
+testing/tests/tests_libcrun_utils
+testing/tests/*.log
+testing/tests/*.trs
 test-suite.log
 .testsuite-run-*/
-tests/.testsuite-run-*/
+testing/tests/.testsuite-run-*/
 
 # Cached files
 .cache/
@@ -93,8 +106,8 @@ compile_commands.json
 /target-linux/debug/crun.new
 
 # Autotools editor backups
-/configure~
-/config.h.in~
+/testing/configure~
+/testing/config.h.in~
 
 # LuaRocks development files
 /luarocks

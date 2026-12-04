@@ -6,7 +6,7 @@ AC_CONFIG_AUX_DIR([build-aux])
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_MACRO_DIR([m4])
 AC_REQUIRE_AUX_FILE([tap-driver.sh])
-AC_CONFIG_SRCDIR([crates/rustrun/src/main.rs])
+AC_CONFIG_SRCDIR([../crates/rustrun/src/main.rs])
 
 AC_PROG_LN_S
 
@@ -74,11 +74,11 @@ case "${lt_cv_prog_compiler_static_works}" in
 esac
 AM_CONDITIONAL([BUILD_STATIC_TESTS], [test "x${build_static_tests}" = xtrue])
 
-dnl Product `crun` is always the Rust binary (`crates/crun`). Legacy C `crun`
+dnl Product `crun` is always the Rust binary (`crates/rustrun`). Legacy C `crun`
 dnl remains a noinst target for unit/debug builds. --enable-crun is accepted
 dnl for compatibility but does not change the install path.
 AC_ARG_ENABLE(crun,
-AS_HELP_STRING([--enable-crun], [Obsolete (product binary is always Rust crates/crun)]),
+AS_HELP_STRING([--enable-crun], [Obsolete (product binary is always Rust crates/rustrun)]),
 [
 case "${enableval}" in
 	yes) enable_crun=true ;;
