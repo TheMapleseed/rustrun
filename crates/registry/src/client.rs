@@ -9,7 +9,7 @@ use rustrun_image_store::{ContentDigest, Descriptor, ImageStore};
 
 use crate::auth::{
     AuthConfig, SafeOutboundResolver, basic_header, fetch_bearer_token, parse_www_authenticate,
-    resolve_redirect_location, url_hostname, validate_outbound_url,
+    resolve_redirect_location, same_credential_origin, validate_outbound_url,
 };
 use crate::config::RegistriesConfig;
 use crate::error::RegistryError;
@@ -308,9 +308,10 @@ impl RegistryClient {
                 })?;
                 let next = resolve_redirect_location(&current, location)?;
                 validate_outbound_url(&next, url)?;
-                // Do not forward credentials to a different host (CDN hops are
-                // typically unauthenticated; token/basic stay on the registry).
-                if url_hostname(&next) != url_hostname(&current) {
+                // Do not forward credentials across host or port (CDN hops are
+                // typically unauthenticated; token/basic stay on the registry
+                // origin — hostname alone is not enough).
+                if !same_credential_origin(&next, &current) {
                     authorization = None;
                 }
                 current = next;

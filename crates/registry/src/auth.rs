@@ -76,12 +76,10 @@ pub(crate) fn fetch_bearer_token(
 
     // Do not follow redirects: a 30x Location would skip validate_outbound_url.
     let mut req = agent.get(&url).config().max_redirects(0).build();
-    if let Some((user, pass)) = basic {
-        let realm_host = uri_host_owned(realm).unwrap_or_default();
-        let registry_host = uri_host_owned(registry_url).unwrap_or_default();
-        if may_send_basic_auth(&realm_host, &registry_host) {
-            req = req.header("Authorization", basic_header(user, pass));
-        }
+    if let Some((user, pass)) = basic
+        && may_send_basic_auth(realm, registry_url)
+    {
+        req = req.header("Authorization", basic_header(user, pass));
     }
     let resp = req.call().map_err(RegistryError::from_ureq)?;
     let body: TokenResponse = RegistryError::check_status(resp)?
@@ -226,24 +224,31 @@ pub(crate) fn resolve_redirect_location(
     Ok(format!("{scheme}://{authority}{base}/{location}"))
 }
 
-/// Whether basic auth may be attached to a token request for `realm_host`
-/// given the registry host the user contacted.
+/// Whether basic auth may be attached to a token request for `realm_url`
+/// given the registry URL the user contacted.
 ///
-/// Fail-closed cross-host policy (no curated PSL / eTLD+1 sibling heuristic):
-/// - same host (including loopback identity)
-/// - realm is a DNS subdomain of the registry host
+/// Fail-closed policy (no curated PSL / eTLD+1 sibling heuristic):
+/// - same effective port (default 443/80 when omitted); cross-port never
+/// - same host (including loopback identity), or
+/// - realm host is a DNS subdomain of the registry host, or
 /// - both hosts share a two-label apex in [`ORG_SIBLING_BASIC_AUTH_APEXES`]
 ///   (Docker Hub: `auth.docker.io` ↔ `registry-1.docker.io`)
 ///
 /// Nested auth on any TLD still works via the subdomain rule
 /// (`auth.registry.example.co.uk` under `registry.example.co.uk`). Arbitrary
 /// siblings under a shared suffix do not receive credentials.
-pub(crate) fn may_send_basic_auth(realm_host: &str, registry_host: &str) -> bool {
-    if same_hostname(realm_host, registry_host) {
+pub(crate) fn may_send_basic_auth(realm_url: &str, registry_url: &str) -> bool {
+    // Credentials follow a host+port origin, not hostname alone.
+    if !same_effective_port(realm_url, registry_url) {
+        return false;
+    }
+    let realm_host = uri_host_owned(realm_url).unwrap_or_default();
+    let registry_host = uri_host_owned(registry_url).unwrap_or_default();
+    if same_hostname(&realm_host, &registry_host) {
         return true;
     }
-    let realm = strip_brackets(realm_host).to_ascii_lowercase();
-    let registry = strip_brackets(registry_host).to_ascii_lowercase();
+    let realm = strip_brackets(&realm_host).to_ascii_lowercase();
+    let registry = strip_brackets(&registry_host).to_ascii_lowercase();
     if realm.is_empty() || registry.is_empty() {
         return false;
     }
@@ -412,10 +417,15 @@ fn blocked_address_reason(ip: IpAddr) -> Option<&'static str> {
             if v4.is_loopback() {
                 return Some("loopback");
             }
-            if v4.is_link_local() || v4.is_unspecified() {
+            let octets = v4.octets();
+            // Whole 0.0.0.0/8 (not only 0.0.0.0): oras-go blocks the prefix
+            // because these addresses can alias localhost on Linux/macOS.
+            if octets[0] == 0 {
+                return Some("unspecified");
+            }
+            if v4.is_link_local() {
                 return Some("link-local or unspecified");
             }
-            let octets = v4.octets();
             if octets[0] == 224 && octets[1] == 0 && octets[2] == 0 {
                 return Some("link-local multicast");
             }
@@ -491,9 +501,41 @@ pub(crate) fn basic_header(user: &str, pass: &str) -> String {
     format!("Basic {}", B64.encode(format!("{user}:{pass}")))
 }
 
-/// Hostname of `url` for comparison helpers.
-pub(crate) fn url_hostname(url: &str) -> Option<String> {
-    uri_host_owned(url)
+/// Whether two URLs share the same credential origin: equivalent host
+/// (including loopback identity) and the same effective TCP port. Scheme is
+/// not compared here; TLS downgrade is enforced separately by
+/// [`validate_outbound_url`].
+pub(crate) fn same_credential_origin(a: &str, b: &str) -> bool {
+    let a_host = match uri_host_owned(a) {
+        Some(h) => h,
+        None => return false,
+    };
+    let b_host = match uri_host_owned(b) {
+        Some(h) => h,
+        None => return false,
+    };
+    same_hostname(&a_host, &b_host) && same_effective_port(a, b)
+}
+
+/// Effective port for credential-origin checks (`https` → 443, `http` → 80
+/// when the URI omits an explicit port).
+fn effective_port(url: &str) -> Option<u16> {
+    let uri: ureq::http::Uri = url.parse().ok()?;
+    if let Some(port) = uri.port_u16() {
+        return Some(port);
+    }
+    match uri.scheme_str()? {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    }
+}
+
+fn same_effective_port(a: &str, b: &str) -> bool {
+    match (effective_port(a), effective_port(b)) {
+        (Some(pa), Some(pb)) => pa == pb,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +556,29 @@ mod tests {
             blocked_address_reason(IpAddr::V6(Ipv6Addr::LOCALHOST)),
             Some("loopback")
         );
+    }
+
+    #[test]
+    fn blocked_address_reason_covers_ipv4_unspecified_slash_8() {
+        assert_eq!(
+            blocked_address_reason(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))),
+            Some("unspecified")
+        );
+        assert_eq!(
+            blocked_address_reason(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 1))),
+            Some("unspecified")
+        );
+        assert_eq!(
+            blocked_address_reason(IpAddr::V4(Ipv4Addr::new(0, 255, 255, 255))),
+            Some("unspecified")
+        );
+        // Mapped form of 0.0.0.1 must unwrap into the same /8 check.
+        let err = validate_outbound_url(
+            "https://[::ffff:0.0.0.1]/token",
+            "https://registry.example/v2/",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unspecified"), "{err}");
     }
 
     #[test]
@@ -554,6 +619,8 @@ mod tests {
             "https://127.0.0.1/token",
             "https://[::1]/token",
             "https://168.63.129.16/metadata",
+            "https://0.0.0.1/token",
+            "https://0.1.2.3/token",
         ] {
             match validate_outbound_url(dest, "https://registry.example/v2/") {
                 Err(err) => assert!(err.to_string().contains("outbound"), "dest {dest} -> {err}"),
@@ -589,12 +656,17 @@ mod tests {
     #[test]
     fn basic_auth_allowed_for_docker_hub_auth_host() {
         assert!(may_send_basic_auth(
-            "auth.docker.io",
-            "registry-1.docker.io"
+            "https://auth.docker.io/token",
+            "https://registry-1.docker.io/v2/"
+        ));
+        // Explicit :443 matches the https default.
+        assert!(may_send_basic_auth(
+            "https://auth.docker.io:443/token",
+            "https://registry-1.docker.io/v2/"
         ));
         assert!(may_send_basic_auth(
-            "registry-1.docker.io",
-            "registry-1.docker.io"
+            "https://registry-1.docker.io/token",
+            "https://registry-1.docker.io/v2/"
         ));
     }
 
@@ -603,16 +675,16 @@ mod tests {
         // Nested auth under the user-chosen registry works on any TLD,
         // including multi-part ccTLDs — without open eTLD+1 sibling sharing.
         assert!(may_send_basic_auth(
-            "auth.registry.example.co.uk",
-            "registry.example.co.uk"
+            "https://auth.registry.example.co.uk/token",
+            "https://registry.example.co.uk/v2/"
         ));
         assert!(may_send_basic_auth(
-            "auth.registry.company.example",
-            "registry.company.example"
+            "https://auth.registry.company.example/token",
+            "https://registry.company.example/v2/"
         ));
         assert!(may_send_basic_auth(
-            "auth.registry.example.com",
-            "registry.example.com"
+            "https://auth.registry.example.com/token",
+            "https://registry.example.com/v2/"
         ));
     }
 
@@ -620,20 +692,20 @@ mod tests {
     fn basic_auth_refused_for_etld1_siblings_without_allowlist() {
         // No open eTLD+1 sibling sharing (would also match cloud tenants).
         assert!(!may_send_basic_auth(
-            "auth.example.co.uk",
-            "registry.example.co.uk"
+            "https://auth.example.co.uk/token",
+            "https://registry.example.co.uk/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "example.co.uk",
-            "registry.example.co.uk"
+            "https://example.co.uk/token",
+            "https://registry.example.co.uk/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "attacker.co.uk",
-            "registry.example.co.uk"
+            "https://attacker.co.uk/token",
+            "https://registry.example.co.uk/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "auth.other.co.uk",
-            "registry.example.co.uk"
+            "https://auth.other.co.uk/token",
+            "https://registry.example.co.uk/v2/"
         ));
     }
 
@@ -641,47 +713,62 @@ mod tests {
     fn basic_auth_refused_for_parent_public_suffix_realm() {
         // Reverse subdomain (registry under realm) must not authorize a bare
         // public-suffix / multi-tenant parent as the token host.
-        assert!(!may_send_basic_auth("co.uk", "registry.example.co.uk"));
-        assert!(!may_send_basic_auth("uk", "registry.example.co.uk"));
-        assert!(!may_send_basic_auth("io", "registry-1.docker.io"));
-        assert!(!may_send_basic_auth("github.io", "myapp.github.io"));
-        assert!(!may_send_basic_auth("com", "registry.example.com"));
+        assert!(!may_send_basic_auth(
+            "https://co.uk/token",
+            "https://registry.example.co.uk/v2/"
+        ));
+        assert!(!may_send_basic_auth(
+            "https://uk/token",
+            "https://registry.example.co.uk/v2/"
+        ));
+        assert!(!may_send_basic_auth(
+            "https://io/token",
+            "https://registry-1.docker.io/v2/"
+        ));
+        assert!(!may_send_basic_auth(
+            "https://github.io/token",
+            "https://myapp.github.io/v2/"
+        ));
+        assert!(!may_send_basic_auth(
+            "https://com/token",
+            "https://registry.example.com/v2/"
+        ));
     }
 
     #[test]
     fn basic_auth_refused_for_multi_tenant_apex_siblings() {
         assert!(!may_send_basic_auth(
-            "attacker.github.io",
-            "myapp.github.io"
+            "https://attacker.github.io/token",
+            "https://myapp.github.io/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "evil.herokuapp.com",
-            "myapp.herokuapp.com"
+            "https://evil.herokuapp.com/token",
+            "https://myapp.herokuapp.com/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "auth.example.com",
-            "registry.example.com"
+            "https://auth.example.com/token",
+            "https://registry.example.com/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "evil.s3.amazonaws.com",
-            "bucket.s3.amazonaws.com"
+            "https://evil.s3.amazonaws.com/token",
+            "https://bucket.s3.amazonaws.com/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "evil.cloudapp.azure.com",
-            "myapp.cloudapp.azure.com"
+            "https://evil.cloudapp.azure.com/token",
+            "https://myapp.cloudapp.azure.com/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "evil.blogspot.co.uk",
-            "myblog.blogspot.co.uk"
+            "https://evil.blogspot.co.uk/token",
+            "https://myblog.blogspot.co.uk/v2/"
         ));
         // Multi-part ccTLD cloud tenants (former curated-list gap).
         assert!(!may_send_basic_auth(
-            "evil.amazonaws.com.cn",
-            "bucket.amazonaws.com.cn"
+            "https://evil.amazonaws.com.cn/token",
+            "https://bucket.amazonaws.com.cn/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "evil.s3.cn-north-1.amazonaws.com.cn",
-            "bucket.s3.cn-north-1.amazonaws.com.cn"
+            "https://evil.s3.cn-north-1.amazonaws.com.cn/token",
+            "https://bucket.s3.cn-north-1.amazonaws.com.cn/v2/"
         ));
     }
 
@@ -696,20 +783,50 @@ mod tests {
     fn basic_auth_docker_io_apex_realm_still_allowed_via_allowlist() {
         // Parent of registry-1.docker.io, but only via the org apex allowlist
         // (two-label shared suffix), not a reverse subdomain bypass.
-        assert!(may_send_basic_auth("docker.io", "registry-1.docker.io"));
+        assert!(may_send_basic_auth(
+            "https://docker.io/token",
+            "https://registry-1.docker.io/v2/"
+        ));
+    }
+
+    #[test]
+    fn basic_auth_refused_across_ports() {
+        assert!(!may_send_basic_auth(
+            "https://registry.example.com:8443/token",
+            "https://registry.example.com/v2/"
+        ));
+        assert!(!may_send_basic_auth(
+            "https://auth.registry.example.com:8443/token",
+            "https://registry.example.com/v2/"
+        ));
+        assert!(!same_credential_origin(
+            "https://registry.example.com:5000/v2/foo",
+            "https://registry.example.com/v2/foo"
+        ));
+        assert!(same_credential_origin(
+            "https://registry.example.com:443/v2/foo",
+            "https://registry.example.com/v2/bar"
+        ));
+        assert!(same_credential_origin(
+            "http://127.0.0.1:5000/v2/a",
+            "http://localhost:5000/v2/b"
+        ));
     }
 
     #[test]
     fn basic_auth_refused_for_unrelated_public_host() {
         assert!(!may_send_basic_auth(
-            "attacker.example",
-            "registry-1.docker.io"
+            "https://attacker.example/token",
+            "https://registry-1.docker.io/v2/"
         ));
         assert!(!may_send_basic_auth(
-            "docker.io.attacker.example",
-            "registry-1.docker.io"
+            "https://docker.io.attacker.example/token",
+            "https://registry-1.docker.io/v2/"
         ));
-        assert!(!may_send_basic_auth("notdocker.io", "registry-1.docker.io"));
+        assert!(!may_send_basic_auth(
+            "https://notdocker.io/token",
+            "https://registry-1.docker.io/v2/"
+        ));
     }
 
     #[test]
