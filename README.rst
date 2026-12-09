@@ -178,9 +178,12 @@ How to read that table honestly:
   features it did not have yet. rustrun is held to the tests, not to the
   older binary. Against 1.31 the gap should narrow.
 * **This is a slice, not the whole suite.** The five groups are what we re-run
-  after every change. The full crun test suite was last recorded at 453 pass,
-  1 fail and 86 skipped (2 December 2026), and that run is not repeated on
-  every change.
+  after every change. The full frozen suite on the x86-64 guest reference was
+  last recorded at **540 pass / 0 fail / 38 skip** (2 December 2026; see
+  ``testing/RUST_CONVERSION_TODO.md`` CP.6). An earlier nested OrbStack run
+  (453/1/86) was superseded by that guest close-out. Engine harnesses
+  (OCI localvalidation, podman ``--smoke``) were re-verified green on
+  9 December 2026.
 * **Only x86-64 Linux has been tested.**
 * **Speed and memory have not been benchmarked** for rustrun. See
   `Performance`_.

@@ -557,7 +557,8 @@ Run by us, with recorded results
      - `TEST-ENVIRONMENT.rst <TEST-ENVIRONMENT.rst>`_, item 30
    * - Fedora 41 userland, aarch64
      - Docker container on OrbStack (``testing/tests/run-rust-tests-docker.sh``)
-     - The conformance suite; last full run 453 passed, 1 failed, 86 skipped
+     - Conformance / engine harnesses; OCI localvalidation + podman ``--smoke``
+       re-verified green 2026-12-09 (see ``RUST_CONVERSION_TODO.md`` M3.10)
      - ``RUST_CONVERSION_TODO.md``
 
 Configured in CI, results not recorded here
@@ -624,9 +625,13 @@ procedure is in
 Full conformance suite
 ----------------------
 
-The last full run recorded in ``RUST_CONVERSION_TODO.md`` was 453 passed,
-1 failed and 86 skipped. The failure was ``cgroup-exec-frozen-subcgroup``, which
-is tracked as item CP.1. The full run is not repeated on every change.
+The guest binary-target close-out (``RUST_CONVERSION_TODO.md`` CP.6,
+2026-12-02) is **540 passed / 0 failed / 38 skipped** on x86-64 QEMU Fedora 41.
+An earlier nested OrbStack dip (453/1/86, ``cgroup-exec-frozen-subcgroup``) was
+superseded by that guest run. Engine harnesses re-verified 2026-12-09: OCI
+localvalidation **PASSED** (including ``mounts.t``); podman ``--smoke``
+**5/5**. The full frozen suite is not repeated on every change; guest legs and
+smoke/OCI are the day-to-day bar.
 
 Comparison with crun 1.31
 -------------------------

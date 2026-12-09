@@ -15,7 +15,7 @@ by default — while remaining an OCI runtime drop-in for Podman/CRI-O/container
 
 | # | Milestone | Scope | Status |
 |---|-----------|--------|--------|
-| 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise) | **Done** — smoke green (last verified before 2026-12-02 edits) |
+| 1 | **M7** | Image **pull / store / build** (+ thin CLI to exercise) | **Done** — engine path; OCI/podman smoke re-verified 2026-12-09 |
 | 2 | **M8** | **Networking** / `-p` / **DNS** | **Done** — bridge/`-P`/pasta-rootless (pasta path unverified) |
 | 3 | **M9** | **Volumes UX** / **compose** (KDL) | **Done** — `--mount` + YAML→KDL |
 | 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | **Done** — corpus scripts in `tests/engine/` not yet executed |

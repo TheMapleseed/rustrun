@@ -466,6 +466,10 @@ mount setup, avoid `libstd` bloat via feature trim, LTO, and selective
 | 2026-11-07 | **Pure Rust product binary; no crun-C FFI / no new C shims** | User direction: complete replacement of C for the container binary |
 | 2026-11-07 | **`#![forbid(unsafe_code)]` in all first-party crates** | Safe layered design; no hand-written unsafe/FFI in crun Rust |
 | 2026-11-11 | Default install = Rust `crun` | Product flip: `crates/rustrun` binary named `crun`; Automake installs Rust; C is noinst; benches deferred |
+| 2026-12-02 | Guest frozen suite close-out (CP.6) | x86-64 QEMU Fedora 41: **540 ok / 0 not ok / 38 skip**; supersedes nested OrbStack 453/1 |
+| 2026-12-09 | Premount in config order (`premount_setup_mount_fds`) | C `setup_mount_namespace` parity; batching binds before tmpfs broke OCI `mounts.t` “found in order”; no isolation change |
+| 2026-12-09 | No non-userns SHARED early `open_tree` in parent prepare | Match C `prepare_and_send_mount_mounts`; peer-group `prop=0` stays at premount/apply |
+| 2026-12-09 | Seccomp `newfstatat`↔`fstatat` alias + pre-seccomp resolved exec | Same NR on aarch64; restores intended allow without widening filter; C-aligned exec path |
 
 ---
 
@@ -474,8 +478,10 @@ mount setup, avoid `libstd` bloat via feature trim, LTO, and selective
 Conversion milestones are complete. Follow-ups (hygiene, not open transliteration):
 
 1. Re-run CRIU suite on a capable (non-nested) host / CI job.
-2. Optional: full `make distcheck` in packaging CI.
-3. Keep rustfmt/clippy/`forbid-unsafe` + frozen suite green on every PR.
+2. Optional: full `make distcheck` in packaging CI; optional containerd /
+   full podman `--run-suite` on push.
+3. Keep rustfmt/clippy/`forbid-unsafe` + guest legs / OCI smoke green on every PR.
+4. Owner research **R.1** (four PTY cases that also fail on crun 1.30.1).
 
 ---
 
