@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use rustrun_image_store::{ContentDigest, Descriptor, ImageStore};
 
-use crate::auth::{AuthConfig, basic_header, fetch_bearer_token, parse_www_authenticate};
+use crate::auth::{
+    AuthConfig, basic_header, fetch_bearer_token, parse_www_authenticate,
+    resolve_redirect_location, url_hostname, validate_outbound_url,
+};
 use crate::config::RegistriesConfig;
 use crate::error::RegistryError;
 use crate::reference::Reference;
@@ -24,6 +27,9 @@ const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json,applicati
 /// Largest manifest accepted. The OCI distribution spec expects manifests up
 /// to 4 MiB to work; anything bigger is refused rather than read into memory.
 const MAX_MANIFEST_BYTES: u64 = 4 << 20;
+/// Redirect hops for manifest/blob GETs (CDN-friendly). Each `Location` is
+/// checked with [`validate_outbound_url`] before it is followed.
+const MAX_GET_REDIRECTS: u32 = 10;
 
 /// Result of a successful pull into the local store.
 #[derive(Clone, Debug)]
@@ -259,31 +265,74 @@ impl RegistryClient {
     }
 
     /// GET `url`, answering one bearer-token challenge if the registry
-    /// replies 401. An error status becomes [`RegistryError::Status`]; the
-    /// body is left for the caller to read.
+    /// replies 401. Redirects are followed manually so each `Location` can
+    /// be checked like a bearer realm (SSRF / TLS downgrade). An error
+    /// status becomes [`RegistryError::Status`]; the body is left for the
+    /// caller to read.
     fn get(
         &self,
         url: &str,
         accept: &str,
     ) -> Result<ureq::http::Response<ureq::Body>, RegistryError> {
-        let mut request = self.agent.get(url).header("Accept", accept);
-        if let Some((user, password)) = &self.auth.basic {
-            request = request.header("Authorization", basic_header(user, password));
-        }
-        let mut resp = request.call().map_err(RegistryError::from_ureq)?;
-        if resp.status() == ureq::http::StatusCode::UNAUTHORIZED {
-            let challenge =
-                parse_www_authenticate(header_str(&resp, "www-authenticate").unwrap_or(""));
-            let token = fetch_bearer_token(&self.agent, url, &challenge, self.auth.basic.as_ref())?;
-            resp = self
+        let mut authorization = self
+            .auth
+            .basic
+            .as_ref()
+            .map(|(user, password)| basic_header(user, password));
+        let mut current = url.to_string();
+        let mut redirects = 0u32;
+        let mut tried_bearer = false;
+
+        loop {
+            let mut request = self
                 .agent
-                .get(url)
-                .header("Accept", accept)
-                .header("Authorization", format!("Bearer {token}"))
-                .call()
-                .map_err(RegistryError::from_ureq)?;
+                .get(&current)
+                .config()
+                .max_redirects(0)
+                .build()
+                .header("Accept", accept);
+            if let Some(value) = &authorization {
+                request = request.header("Authorization", value);
+            }
+            let resp = request.call().map_err(RegistryError::from_ureq)?;
+            let status = resp.status();
+
+            if status.is_redirection() {
+                if redirects >= MAX_GET_REDIRECTS {
+                    return Err(RegistryError::Msg(format!(
+                        "too many redirects fetching `{url}`"
+                    )));
+                }
+                let location = header_str(&resp, "location").ok_or_else(|| {
+                    RegistryError::Msg(format!("redirect from `{current}` without Location"))
+                })?;
+                let next = resolve_redirect_location(&current, location)?;
+                validate_outbound_url(&next, url)?;
+                // Do not forward credentials to a different host (CDN hops are
+                // typically unauthenticated; token/basic stay on the registry).
+                if url_hostname(&next) != url_hostname(&current) {
+                    authorization = None;
+                }
+                current = next;
+                redirects += 1;
+                continue;
+            }
+
+            if status == ureq::http::StatusCode::UNAUTHORIZED && !tried_bearer {
+                tried_bearer = true;
+                let challenge =
+                    parse_www_authenticate(header_str(&resp, "www-authenticate").unwrap_or(""));
+                let token =
+                    fetch_bearer_token(&self.agent, url, &challenge, self.auth.basic.as_ref())?;
+                authorization = Some(format!("Bearer {token}"));
+                // Retry the original registry URL with the bearer token.
+                current = url.to_string();
+                redirects = 0;
+                continue;
+            }
+
+            return RegistryError::check_status(resp);
         }
-        RegistryError::check_status(resp)
     }
 }
 
