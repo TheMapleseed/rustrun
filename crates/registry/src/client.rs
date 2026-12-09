@@ -274,7 +274,7 @@ impl RegistryClient {
         if resp.status() == ureq::http::StatusCode::UNAUTHORIZED {
             let challenge =
                 parse_www_authenticate(header_str(&resp, "www-authenticate").unwrap_or(""));
-            let token = fetch_bearer_token(&self.agent, &challenge, self.auth.basic.as_ref())?;
+            let token = fetch_bearer_token(&self.agent, url, &challenge, self.auth.basic.as_ref())?;
             resp = self
                 .agent
                 .get(url)
