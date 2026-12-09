@@ -51,18 +51,17 @@ fn message(context: &str, err: impl std::fmt::Display) -> HandlerError {
 ///
 /// The handler replaces the container process after `pivot_root`, matching the
 /// C `wasmtime` handler: the module sees the container environment and the
-/// container rootfs as `.`. Linear-memory growth is capped to the process
-/// cgroup memory limit when one is set (see [`wasm_linear_memory_cap`]); CPU
-/// stays under the container's cpu cgroup, the same as a native process and
-/// the C handler — a finite wasmi fuel budget would kill legitimate
-/// long-running or CPU-bound modules.
+/// container rootfs as `.`. When the process has a finite cgroup memory
+/// limit, wasmi refuses linear-memory growth past that same limit (any size
+/// the OCI policy allows, including above 4 GiB). With no cgroup limit,
+/// linear memory is not capped here — same as C wasmtime; the kernel cgroup
+/// / OOM killer remain the bound. CPU stays under the container cpu cgroup;
+/// a finite wasmi fuel budget would kill legitimate long-running modules.
 struct WasmHost {
     wasi: wasmi_wasi::WasiCtx,
     limits: wasmi::StoreLimits,
 }
 
-/// Absolute Wasm32 linear-memory ceiling (65536 pages × 64 KiB).
-const WASM_MEMORY_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// Max table elements a single table may grow to.
 const WASM_TABLE_ELEMENTS: usize = 1_000_000;
 /// cgroup v1 writes this (or similar) for "unlimited".
@@ -70,8 +69,9 @@ const CGROUP_V1_UNLIMITED: u128 = 1u128 << 62;
 
 /// Parse a cgroup memory limit file (`memory.max` / `memory.limit_in_bytes`).
 ///
-/// `max` and the v1 unlimited sentinel mean "no finite limit". Values above
-/// the Wasm32 ceiling are clamped to [`WASM_MEMORY_BYTES`].
+/// `max` and the v1 unlimited sentinel mean "no finite limit". Finite values
+/// are kept as-is (including limits above 4 GiB); they are not clamped to the
+/// Wasm32 address-space maximum.
 fn parse_memory_limit(raw: &str) -> Option<usize> {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("max") {
@@ -81,10 +81,7 @@ fn parse_memory_limit(raw: &str) -> Option<usize> {
     if n == 0 || n >= CGROUP_V1_UNLIMITED {
         return None;
     }
-    if n >= WASM_MEMORY_BYTES as u128 {
-        return Some(WASM_MEMORY_BYTES);
-    }
-    Some(n as usize)
+    usize::try_from(n).ok()
 }
 
 fn read_trimmed(path: &std::path::Path) -> Option<String> {
@@ -140,22 +137,26 @@ fn process_cgroup_memory_max() -> Option<usize> {
     .and_then(|s| parse_memory_limit(&s))
 }
 
-/// Linear-memory byte cap for this invocation.
-///
-/// When the process already has a finite cgroup memory limit, that limit is
-/// the cap (clamped to the Wasm32 max). Otherwise the Wasm32 max is used —
-/// the same ceiling a native process with no memory.max would face from the
-/// Wasm address space alone. Never tighter than the OCI/cgroup policy, so
-/// modules that fit their container memory limit keep working.
-fn wasm_linear_memory_cap() -> usize {
-    match process_cgroup_memory_max() {
-        Some(limit) => limit.min(WASM_MEMORY_BYTES),
-        None => WASM_MEMORY_BYTES,
+/// StoreLimits for this invocation: instance/table caps always; linear-memory
+/// size only when the process cgroup has a finite memory.max (any size,
+/// including above 4 GiB). No cgroup limit → no wasmi memory_size, matching
+/// C wasmtime.
+fn wasm_store_limits() -> wasmi::StoreLimits {
+    use wasmi::StoreLimitsBuilder;
+    let mut builder = StoreLimitsBuilder::new()
+        .table_elements(WASM_TABLE_ELEMENTS)
+        .instances(1)
+        .memories(1)
+        .tables(4)
+        .trap_on_grow_failure(true);
+    if let Some(limit) = process_cgroup_memory_max() {
+        builder = builder.memory_size(limit);
     }
+    builder.build()
 }
 
 fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
-    use wasmi::{Engine, Linker, Module, Store, StoreLimitsBuilder};
+    use wasmi::{Engine, Linker, Module, Store};
     use wasmi_wasi::{WasiCtxBuilder, ambient_authority};
 
     let engine = Engine::default();
@@ -189,14 +190,7 @@ fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
         .preopened_dir(cwd, ".")
         .map_err(|e| message("failed to preopen `.`", e))?;
 
-    let limits = StoreLimitsBuilder::new()
-        .memory_size(wasm_linear_memory_cap())
-        .table_elements(WASM_TABLE_ELEMENTS)
-        .instances(1)
-        .memories(1)
-        .tables(4)
-        .trap_on_grow_failure(true)
-        .build();
+    let limits = wasm_store_limits();
 
     let mut linker: Linker<WasmHost> = Linker::new(&engine);
     wasmi_wasi::add_to_linker(&mut linker, |host| &mut host.wasi)
@@ -299,12 +293,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_memory_limit_accepts_finite_values() {
+    fn parse_memory_limit_accepts_finite_values_including_above_4gib() {
         assert_eq!(parse_memory_limit("1048576"), Some(1_048_576));
         assert_eq!(parse_memory_limit(" 4096\n"), Some(4096));
+        let eight_gib = 8u128 * 1024 * 1024 * 1024;
         assert_eq!(
-            parse_memory_limit(&(WASM_MEMORY_BYTES as u128 + 1).to_string()),
-            Some(WASM_MEMORY_BYTES)
+            parse_memory_limit(&eight_gib.to_string()),
+            Some(eight_gib as usize)
         );
     }
 
@@ -316,11 +311,5 @@ mod tests {
         assert_eq!(parse_memory_limit(""), None);
         assert_eq!(parse_memory_limit(&CGROUP_V1_UNLIMITED.to_string()), None);
         assert_eq!(parse_memory_limit("not-a-number"), None);
-    }
-
-    #[test]
-    fn linear_memory_cap_never_exceeds_wasm32_max() {
-        assert!(wasm_linear_memory_cap() <= WASM_MEMORY_BYTES);
-        assert!(wasm_linear_memory_cap() > 0);
     }
 }
