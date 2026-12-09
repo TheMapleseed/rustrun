@@ -110,7 +110,6 @@ typedef runtime_spec_schema_defs_hook hook;
 
 /* Features arrays + get_features*: see features.c */
 
-
 #define SYNC_SOCKET_MESSAGE_LEN(x, l) (offsetof (struct sync_socket_message_s, message) + l)
 
 static int
@@ -282,7 +281,6 @@ sync_socket_send_sync (int fd, bool flush_errors, libcrun_error_t *err)
 }
 
 /* Container load/free/accessors: container_load.c (!ENABLE_RUST) or Rust + container_oci_bridge.c. */
-
 
 static int
 block_signals (libcrun_error_t *err)
@@ -4320,7 +4318,6 @@ libcrun_container_update_from_values (libcrun_context_t *context, const char *id
 
   return ret;
 }
-
 
 /* Read the container status and fail if the container is not running.  */
 static int

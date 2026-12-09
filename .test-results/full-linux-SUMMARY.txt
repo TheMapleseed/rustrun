@@ -1,0 +1,338 @@
+[06:25:27] START oci-all
+[06:27:18] FAIL oci-all rc=1 (110s)
+  | # test failed: Command '['/work/target-linux/debug/rustrun', '--root', '/work/testing/.testsuite-run-12046/root', 'update', '--blkio-weight', '500', 'test-tmpg20dx805']' returned non-zero exit status 1.
+  | # Test 'update-blkio-weight' failed with return code -1
+  | # Test environment: uid=0 rootless=False cgroup_v2=True cgroup_manager=cgroupfs
+  | 1..15
+  | ok 1 - update-memory-limit # 0.040s
+  | ok 2 - update-cpu-shares # 0.037s
+  | ok 3 - update-cpu-quota # 0.039s
+  | ok 4 - update-pids-limit # 0.038s
+  | not ok 5 - update-blkio-weight # 0.038s
+  | ok 6 - update-from-file # 0.035s
+  | ok 7 - update-memory-swap # 0.035s
+  | ok 8 - update-cpu-period # 0.038s
+  | ok 9 - update-memory-reservation # 0.038s
+  | ok 10 - update-cpuset-cpus # 0.036s
+  | ok 11 - update-cpuset-mems # 0.037s
+  | ok 12 - update-multiple-resources # 0.037s
+  | ok 13 - update-unified-resources # 0.034s
+  | ok 14 - update-without-cgroup-memory # 0.032s
+  | ok 15 - update-without-cgroup-device-no-access # 0.035s
+  | # FAILED TAP cases in tests/test_update.py: 1
+  disk avail=11Gi
+[06:27:18] START engine-smoke
+[06:29:03] PASS engine-smoke (105s)
+  disk avail=9.4Gi
+[06:29:03] START containerd-smoke
+[06:30:27] PASS containerd-smoke (85s)
+  disk avail=16Gi
+[06:30:27] START podman-smoke
+[06:31:04] FAIL podman-smoke rc=1 (36s)
+  | Summarizing 5 Failures:
+  |   [FAIL] Podman run [It] podman run a container based on local image
+  |   /podman/test/e2e/run_test.go:34
+  |   [FAIL] Podman run [It] podman run check /run/.containerenv
+  |   /podman/test/e2e/run_test.go:70
+  |   [FAIL] Podman run [It] podman run a container with --init
+  |   /podman/test/e2e/run_test.go:369
+  |   [FAIL] Podman run [It] podman run with cidfile
+  |   /podman/test/e2e/run_test.go:808
+  |   [FAIL] Podman run [It] podman run sysctl test
+  |   /podman/test/e2e/run_test.go:824
+  | 
+  | Ran 5 of 2549 Specs in 7.127 seconds
+  | FAIL! -- 0 Passed | 5 Failed | 0 Pending | 2544 Skipped
+  | --- FAIL: TestLibpod (7.14s)
+  | FAIL
+  | 
+  | Ginkgo ran 1 suite in 20.788601117s
+  | 
+  | Test Suite Failed
+  disk avail=16Gi
+[06:31:04] START make-check
+[06:32:22] FAIL make-check rc=1 (78s)
+  | cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+  | cargo:rerun-if-env-changed=CPATH
+  | cargo:rerun-if-env-changed=C_INCLUDE_PATH
+  | cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+  | cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+  | cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+  | cargo:rerun-if-env-changed=COMPILER_PATH
+  | cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+  | cargo:rerun-if-env-changed=GCC_EXEC_PREFIX
+  | cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+  | CRATE_CC_NO_DEFAULTS = None
+  | cargo:rerun-if-env-changed=CFLAGS
+  | CFLAGS = None
+  | cargo:rerun-if-env-changed=HOST_CFLAGS
+  | HOST_CFLAGS = None
+  | cargo:rerun-if-env-changed=CFLAGS_aarch64_unknown_linux_gnu
+  | CFLAGS_aarch64_unknown_linux_gnu = None
+  | cargo:rerun-if-env-changed=CFLAGS_aarch64-unknown-linux-gnu
+  | CFLAGS_aarch64-unknown-linux-gnu = None
+  | bash: line 8: /root/.cargo/env: No such file or directory
+  disk avail=16Gi
+[06:32:22] === DONE batch ===
+[06:32:40] START make-check
+[06:34:30] FAIL make-check rc=1 (109s)
+  |   CC       tests/libcrun/libcrun_testing_la-cgroup-utils.lo
+  |   CC       tests/libcrun/libcrun_testing_la-cgroup.lo
+  |   CC       tests/libcrun/libcrun_testing_la-chroot_realpath.lo
+  |   CC       tests/libcrun/libcrun_testing_la-cloned_binary.lo
+  |   CC       tests/libcrun/libcrun_testing_la-container.lo
+  |   CC       tests/libcrun/libcrun_testing_la-features.lo
+  |   CC       tests/libcrun/libcrun_testing_la-criu.lo
+  | tests/libcrun/container.c:62:10: fatal error: git-version.h: No such file or directory
+  |    62 | #include <git-version.h>
+  |       |          ^~~~~~~~~~~~~~~
+  | compilation terminated.
+  | make[3]: *** [Makefile:1847: tests/libcrun/libcrun_testing_la-container.lo] Error 1
+  | make[3]: *** Waiting for unfinished jobs....
+  | tests/libcrun/features.c:7:10: fatal error: git-version.h: No such file or directory
+  |     7 | #include <git-version.h>
+  |       |          ^~~~~~~~~~~~~~~
+  | compilation terminated.
+  | make[3]: *** [Makefile:1854: tests/libcrun/libcrun_testing_la-features.lo] Error 1
+  | make[3]: Leaving directory '/work/testing'
+  | make[2]: *** [Makefile:2909: check-am] Error 2
+  | make[2]: Leaving directory '/work/testing'
+  | make[1]: Leaving directory '/work/testing'
+  | make[1]: *** [Makefile:2371: check-recursive] Error 1
+  | make: *** [Makefile:2912: check] Error 2
+  | tail: cannot open 'test-suite.log' for reading: No such file or directory
+  disk avail=9.8Gi
+[06:34:30] START ci-alpine-build
+[06:34:42] FAIL ci-alpine-build rc=2 (12s)
+  |   CCLD     tests/test-6
+  |   CCLD     tests/test-7
+  |   CCLD     tests/test-9
+  |   CCLD     tests/test-8
+  |   CCLD     tests/test-11
+  |   CCLD     tests/test-10
+  |   CCLD     tests/test-12
+  |   CCLD     tests/test-13
+  |   CCLD     tests/test-14
+  |   CCLD     tests/test-15
+  | /bin/sh ./libtool --mode=link  libocispec.la -o libocispec.a
+  | libtool: link: ar cr libocispec.a
+  | libtool: link: ranlib libocispec.a
+  | make[3]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Entering directory '/crun/testing'
+  | CARGO_TARGET_DIR="/crun/testing/../target"  build --release -p rustrun \
+  | 	--manifest-path "/crun/testing/../Cargo.toml" \
+  | 	--features "seccomp,systemd,criu"
+  | /bin/sh: line 0: build: not found
+  | make[2]: *** [Makefile:3293: rust-crun] Error 127
+  | make[2]: Leaving directory '/crun/testing'
+  | make[1]: *** [Makefile:2371: all-recursive] Error 1
+  | make[1]: Leaving directory '/crun/testing'
+  | make: *** [Makefile:1265: all] Error 2
+  disk avail=16Gi
+[06:34:42] START ci-centos9-build
+[06:34:55] FAIL ci-centos9-build rc=2 (13s)
+  |   CCLD     tests/test-6
+  |   CCLD     tests/test-7
+  |   CCLD     tests/test-8
+  |   CCLD     tests/test-9
+  |   CCLD     tests/test-11
+  |   CCLD     tests/test-10
+  |   CCLD     tests/test-12
+  |   CCLD     tests/test-13
+  |   CCLD     tests/test-14
+  |   CCLD     tests/test-15
+  | /bin/sh ./libtool --mode=link  libocispec.la -o libocispec.a
+  | libtool: link: ar cru libocispec.a 
+  | libtool: link: ranlib libocispec.a
+  | make[3]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Entering directory '/crun/testing'
+  | CARGO_TARGET_DIR="/crun/testing/../target"  build --release -p rustrun \
+  | 	--manifest-path "/crun/testing/../Cargo.toml" \
+  | 	--features "seccomp,systemd,criu"
+  | /bin/sh: line 1: build: command not found
+  | make[2]: Leaving directory '/crun/testing'
+  | make[2]: *** [Makefile:3258: rust-crun] Error 127
+  | make[1]: *** [Makefile:2368: all-recursive] Error 1
+  | make[1]: Leaving directory '/crun/testing'
+  | make: *** [Makefile:1251: all] Error 2
+  disk avail=16Gi
+[06:34:55] START ci-centos10-build
+[06:35:08] FAIL ci-centos10-build rc=2 (13s)
+  |   CCLD     tests/test-6
+  |   CCLD     tests/test-7
+  |   CCLD     tests/test-9
+  |   CCLD     tests/test-8
+  |   CCLD     tests/test-10
+  |   CCLD     tests/test-11
+  |   CCLD     tests/test-12
+  |   CCLD     tests/test-13
+  |   CCLD     tests/test-14
+  | /bin/sh ./libtool --mode=link  libocispec.la -o libocispec.a
+  |   CCLD     tests/test-15
+  | libtool: link: ar cr libocispec.a 
+  | libtool: link: ranlib libocispec.a
+  | make[3]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Entering directory '/crun/testing'
+  | CARGO_TARGET_DIR="/crun/testing/../target"  build --release -p rustrun \
+  | 	--manifest-path "/crun/testing/../Cargo.toml" \
+  | 	--features "seccomp,systemd,criu"
+  | /bin/sh: line 1: build: command not found
+  | make[2]: Leaving directory '/crun/testing'
+  | make[2]: *** [Makefile:3261: rust-crun] Error 127
+  | make[1]: *** [Makefile:2371: all-recursive] Error 1
+  | make[1]: Leaving directory '/crun/testing'
+  | make: *** [Makefile:1254: all] Error 2
+  disk avail=16Gi
+[06:35:08] START ci-system-blake3
+[06:35:21] FAIL ci-system-blake3 rc=2 (13s)
+  |   CCLD     tests/test-6
+  |   CCLD     tests/test-7
+  |   CCLD     tests/test-8
+  |   CCLD     tests/test-9
+  |   CCLD     tests/test-10
+  |   CCLD     tests/test-11
+  |   CCLD     tests/test-12
+  |   CCLD     tests/test-13
+  |   CCLD     tests/test-14
+  |   CCLD     tests/test-15
+  | /bin/bash ./libtool --mode=link  libocispec.la -o libocispec.a
+  | libtool: link: ar cr libocispec.a 
+  | libtool: link: ranlib libocispec.a
+  | make[3]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Entering directory '/crun/testing'
+  | CARGO_TARGET_DIR="/crun/testing/../target"  build --release -p rustrun \
+  | 	--manifest-path "/crun/testing/../Cargo.toml" \
+  | 	--features "seccomp,systemd,criu"
+  | /bin/bash: line 1: build: command not found
+  | make[2]: *** [Makefile:3293: rust-crun] Error 127
+  | make[2]: Leaving directory '/crun/testing'
+  | make[1]: *** [Makefile:2371: all-recursive] Error 1
+  | make[1]: Leaving directory '/crun/testing'
+  | make: *** [Makefile:1265: all] Error 2
+  disk avail=16Gi
+[06:35:21] START ci-clang-format
+[06:35:23] FAIL ci-clang-format rc=1 (2s)
+  | +++ b/testing/tests/libcrun/container.c
+  | @@ -110,7 +110,6 @@ typedef runtime_spec_schema_defs_hook hook;
+  |  
+  |  /* Features arrays + get_features*: see features.c */
+  |  
+  | -
+  |  #define SYNC_SOCKET_MESSAGE_LEN(x, l) (offsetof (struct sync_socket_message_s, message) + l)
+  |  
+  |  static int
+  | @@ -283,7 +282,6 @@ sync_socket_send_sync (int fd, bool flush_errors, libcrun_error_t *err)
+  |  
+  |  /* Container load/free/accessors: container_load.c (!ENABLE_RUST) or Rust + container_oci_bridge.c. */
+  |  
+  | -
+  |  static int
+  |  block_signals (libcrun_error_t *err)
+  |  {
+  | @@ -4321,7 +4319,6 @@ libcrun_container_update_from_values (libcrun_context_t *context, const char *id
+  |    return ret;
+  |  }
+  |  
+  | -
+  |  /* Read the container status and fail if the container is not running.  */
+  |  static int
+  |  read_status_require_running (libcrun_context_t *context, const char *id,
+  disk avail=16Gi
+[06:35:23] START ci-clang-check
+[06:35:36] FAIL ci-clang-check rc=2 (13s)
+  |   CC       tests/test-11.o
+  |   CCLD     tests/test-11
+  |   CC       tests/test-12.o
+  |   CCLD     tests/test-12
+  |   CC       tests/test-13.o
+  |   CCLD     tests/test-13
+  |   CC       tests/test-14.o
+  |   CCLD     tests/test-14
+  |   CC       tests/test-15.o
+  |   CCLD     tests/test-15
+  | /bin/sh ./libtool --mode=link  libocispec.la -o libocispec.a
+  | libtool: link: ar cr libocispec.a 
+  | libtool: link: ranlib libocispec.a
+  | make[3]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Entering directory '/crun/testing'
+  | CARGO_TARGET_DIR="/crun/testing/../target"  build --release -p rustrun \
+  | 	--manifest-path "/crun/testing/../Cargo.toml" \
+  | 	--features "seccomp,systemd,criu"
+  | /bin/sh: line 1: build: command not found
+  | make[2]: *** [Makefile:3293: rust-crun] Error 127
+  | make[2]: Leaving directory '/crun/testing'
+  | make[1]: *** [Makefile:2371: all-recursive] Error 1
+  | make[1]: Leaving directory '/crun/testing'
+  | make: *** [Makefile:1265: all] Error 2
+  disk avail=17Gi
+[06:35:36] START ci-cppcheck
+[06:36:46] PASS ci-cppcheck (70s)
+  disk avail=17Gi
+[06:36:46] START ci-krun-build
+[06:37:30] FAIL ci-krun-build rc=2 (44s)
+  | config.status: creating Makefile
+  | config.status: creating ocispec.pc
+  | config.status: creating config.h
+  | config.status: config.h is unchanged
+  | config.status: executing libtool commands
+  | config.status: executing depfiles commands
+  |   GEN      .version
+  | make  all-recursive
+  | make[1]: Entering directory '/crun/testing'
+  | Making all in libocispec
+  | make[2]: Entering directory '/crun/testing/libocispec'
+  | make  all-am
+  | make[3]: Entering directory '/crun/testing/libocispec'
+  | make[3]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Leaving directory '/crun/testing/libocispec'
+  | make[2]: Entering directory '/crun/testing'
+  | CARGO_TARGET_DIR="/crun/testing/../target"  build --release -p rustrun \
+  | 	--manifest-path "/crun/testing/../Cargo.toml" \
+  | 	--features "seccomp,systemd,criu"
+  | /bin/sh: line 1: build: command not found
+  | make[2]: *** [Makefile:3293: rust-crun] Error 127
+  | make[2]: Leaving directory '/crun/testing'
+  | make[1]: *** [Makefile:2371: all-recursive] Error 1
+  | make[1]: Leaving directory '/crun/testing'
+  | make: *** [Makefile:1265: all] Error 2
+  disk avail=15Gi
+[06:37:30] START oci-validation
+[06:39:46] FAIL oci-validation rc=2 (136s)
+  | |                                    |                                    |
+  | | 9822E5A0-F3CD-11F1-A8B5-A74A8364DA | validation/linux_sysctl/linux_sysc |
+  | | 9E                                 | tl.t                               |
+  | |                                    |                                    |
+  | | 9822F9FA-F3CD-11F1-A8B5-A74A8364DA | validation/root_readonly_true/root |
+  | | 9E                                 | _readonly_true.t                   |
+  | |                                    |                                    |
+  | | 9822BF44-F3CD-11F1-A8B5-A74A8364DA | validation/default/default.t       |
+  | | 9E                                 |                                    |
+  | |                                    |                                    |
+  | | 9822C7A0-F3CD-11F1-A8B5-A74A8364DA | validation/linux_devices/linux_dev |
+  | | 9E                                 | ices.t                             |
+  | +------------------------------------+------------------------------------+
+  | 
+  |                                 Yath Result Summary
+  | ------------------------------------------------------------------------------------
+  |      Fail Count: 8
+  |      File Count: 18
+  | Assertion Count: 45
+  |       Wall Time: 8.94 seconds
+  |        CPU Time: 10.23 seconds (usr: 0.33s | sys: 0.04s | cusr: 7.55s | csys: 2.31s)
+  |       CPU Usage: 114%
+  |     -->  Result: FAILED  <--
+  | [0m
+  | make: *** [Makefile:47: localvalidation] Error 1
+  disk avail=8.4Gi
+[06:39:46] START engine-corpus
+[06:42:29] PASS engine-corpus (163s)
+  disk avail=7.8Gi
+[06:42:29] START parity-compare
+[06:45:04] PASS parity-compare (155s)
+  disk avail=7.0Gi
+[06:45:04] === ALL SEQUENTIAL DONE ===
