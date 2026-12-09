@@ -327,9 +327,15 @@ struct Platform {
 
 /// HTTP agent for registry traffic. Error statuses come back as responses so
 /// a 401 challenge and error bodies can be read; `check_status` rejects them.
+///
+/// Crypto is [`ferritls_rustls`]: pure Rust (no `ring` / `aws-lc`), TLS 1.2+1.3,
+/// RSA and ECDSA verification so public registries (docker.io and friends)
+/// work. Certificate trust stays on ureq's webpki-roots path.
 fn new_agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
-        .unversioned_rustls_crypto_provider(std::sync::Arc::new(rustls_rustcrypto::provider()))
+        .unversioned_rustls_crypto_provider(
+            std::sync::Arc::new(ferritls_rustls::default_provider()),
+        )
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)

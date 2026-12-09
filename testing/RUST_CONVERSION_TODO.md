@@ -1308,8 +1308,10 @@ a valid **OCI Runtime Spec** bundle and invoke existing `libcrun` **in-process**
 
 #### M7.2 Registry pull (OCI Distribution Spec)
 
-- [x] **M7.2.1** HTTPS client (pure Rust: `ureq` + rustls — **no**
-      OpenSSL/`native-tls` in the default product path) — `crates/registry`
+- [x] **M7.2.1** HTTPS client (pure Rust: `ureq` + rustls with
+      `ferritls-rustls` — **no** OpenSSL/`native-tls`/`ring`/`aws-lc` in the
+      default product path; replaced experimental `rustls-rustcrypto`) —
+      `crates/registry`
 - [x] **M7.2.2** Parse `www-authenticate` for Bearer/Basic (401 challenge path)
 - [x] **M7.2.3** Token auth (docker.io + generic realm/service/scope)
 - [x] **M7.2.4** Pull manifest: `GET /v2/<name>/manifests/<ref>` with Accept for

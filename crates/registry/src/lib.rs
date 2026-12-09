@@ -1,4 +1,4 @@
-//! OCI Distribution Spec client for rustrun (HTTPS / rustls via ureq).
+//! OCI Distribution Spec client for rustrun (HTTPS / rustls + ferritls via ureq).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
