@@ -8,7 +8,7 @@ use serde_json::Value;
 use rustrun_image_store::{ContentDigest, Descriptor, ImageStore};
 
 use crate::auth::{
-    AuthConfig, basic_header, fetch_bearer_token, parse_www_authenticate,
+    AuthConfig, SafeOutboundResolver, basic_header, fetch_bearer_token, parse_www_authenticate,
     resolve_redirect_location, url_hostname, validate_outbound_url,
 };
 use crate::config::RegistriesConfig;
@@ -386,11 +386,17 @@ fn new_agent() -> ureq::Agent {
             std::sync::Arc::new(ferritls_rustls::default_provider()),
         )
         .build();
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
-        .build()
-        .into()
+        .build();
+    // Custom resolver re-filters blocked addresses at dial time so DNS
+    // rebinding cannot turn a validated public name into IMDS/loopback.
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        SafeOutboundResolver::default(),
+    )
 }
 
 fn header_str<'a>(resp: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {

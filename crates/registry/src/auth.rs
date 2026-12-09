@@ -42,12 +42,12 @@ pub(crate) fn parse_www_authenticate(header: &str) -> HashMap<String, String> {
 }
 
 /// Ask the challenge's `realm` for a bearer token for its `service` and
-/// `scope`. Basic credentials are sent only when the realm host is the
-/// registry host (or the same loopback identity) or under the registry's
-/// approximate registrable domain — so Docker Hub
-/// (`registry-1.docker.io` → `auth.docker.io`) keeps working, while a
-/// challenge pointing at an unrelated public host does not receive the
-/// password.
+/// `scope`. Basic credentials are sent only when [`may_send_basic_auth`]
+/// allows the realm host — same host / subdomain, a shared DNS suffix of
+/// three or more labels (e.g. `auth.example.co.uk` ↔ `registry.example.co.uk`),
+/// or an explicit org apex such as Docker Hub (`auth.docker.io` ↔
+/// `registry-1.docker.io`). Multi-tenant apexes (`github.io`, …) are not
+/// allowlisted, so sibling realms never receive the password.
 ///
 /// `registry_url` is the registry request that returned the challenge.
 pub(crate) fn fetch_bearer_token(
@@ -165,8 +165,8 @@ pub(crate) fn validate_outbound_url(
     }
 
     // Resolve twice and require a stable answer so a flapping resolver cannot
-    // pass a public A record here and dial a blocked address a moment later
-    // (narrows the DNS-rebinding window; dial-time pinning is still absent).
+    // pass a public A record here and dial a blocked address a moment later.
+    // Dial still re-filters blocked addresses via [`SafeOutboundResolver`].
     let first = resolve_host_addrs(dest_host)?;
     let second = resolve_host_addrs(dest_host)?;
     if first != second {
@@ -227,51 +227,120 @@ pub(crate) fn resolve_redirect_location(
 
 /// Whether basic auth may be attached to a token request for `realm_host`
 /// given the registry host the user contacted.
+///
+/// Fail-closed for two-label apex sharing: only
+/// [`ORG_SIBLING_BASIC_AUTH_APEXES`] (Docker Hub) may share credentials
+/// across sibling hosts under a two-label suffix. That avoids curated-PSL
+/// gaps for multi-tenant suffixes (`github.io`, `herokuapp.com`, …) without
+/// breaking Hub or deeper eTLD+1-style hosts (`*.example.co.uk`).
 pub(crate) fn may_send_basic_auth(realm_host: &str, registry_host: &str) -> bool {
     if same_hostname(realm_host, registry_host) {
         return true;
     }
-    let Some(domain) = approximate_registrable_domain(registry_host) else {
+    let realm = strip_brackets(realm_host).to_ascii_lowercase();
+    let registry = strip_brackets(registry_host).to_ascii_lowercase();
+    if realm.is_empty() || registry.is_empty() {
+        return false;
+    }
+    // Realm under the registry host (or the reverse) is same-tenant by
+    // construction — narrower than sibling-under-apex sharing.
+    if host_is_or_under(&realm, &registry) || host_is_or_under(&registry, &realm) {
+        return true;
+    }
+    let Some(common) = longest_common_dns_suffix(&realm, &registry) else {
         return false;
     };
-    host_is_or_under(realm_host, &domain)
+    let label_count = common.split('.').filter(|l| !l.is_empty()).count();
+    if label_count >= 3 {
+        // Shared suffix deep enough that it cannot be a bare public /
+        // multi-tenant apex (`co.uk`, `github.io`, …).
+        return true;
+    }
+    label_count == 2
+        && ORG_SIBLING_BASIC_AUTH_APEXES
+            .binary_search(&common.as_str())
+            .is_ok()
+}
+
+/// Two-label org apexes where sibling registry/auth hosts are the same
+/// credential tenant. Keep sorted for `binary_search`.
+const ORG_SIBLING_BASIC_AUTH_APEXES: &[&str] = &["docker.io"];
+
+/// Longest label-aligned DNS suffix shared by two hostnames.
+fn longest_common_dns_suffix(a: &str, b: &str) -> Option<String> {
+    let a_labels: Vec<&str> = a.split('.').filter(|l| !l.is_empty()).collect();
+    let b_labels: Vec<&str> = b.split('.').filter(|l| !l.is_empty()).collect();
+    let mut shared = 0usize;
+    let max = a_labels.len().min(b_labels.len());
+    while shared < max
+        && a_labels[a_labels.len() - 1 - shared]
+            .eq_ignore_ascii_case(b_labels[b_labels.len() - 1 - shared])
+    {
+        shared += 1;
+    }
+    if shared == 0 {
+        return None;
+    }
+    Some(
+        a_labels[a_labels.len() - shared..]
+            .join(".")
+            .to_ascii_lowercase(),
+    )
 }
 
 fn resolve_host_addrs(host: &str) -> Result<Vec<IpAddr>, RegistryError> {
     let host = strip_brackets(host);
-    // Lookup failure is allowed for validate's DNS step only when we treat it
-    // as "no addresses to check"; callers that need a hard fail use other paths.
-    // Here an empty result means "nothing blocked" (oras: allow on lookup fail).
-    let Ok(iter) = (host, 0u16).to_socket_addrs() else {
-        return Ok(Vec::new());
-    };
+    // Fail closed: a lookup error or empty answer must not skip blocked-address
+    // checks (validate-time miss + dial-time hit would otherwise SSRF).
+    let iter = (host, 0u16).to_socket_addrs().map_err(|e| {
+        RegistryError::Msg(format!("outbound host `{host}` could not be resolved: {e}"))
+    })?;
     let mut addrs: Vec<IpAddr> = iter.map(socket_ip).map(unwrap_mapped).collect();
     addrs.sort_unstable();
     addrs.dedup();
+    if addrs.is_empty() {
+        return Err(RegistryError::Msg(format!(
+            "outbound host `{host}` resolved to no addresses"
+        )));
+    }
     Ok(addrs)
 }
 
-/// Last two DNS labels of a hostname (`registry-1.docker.io` → `docker.io`).
-/// IPs and single-label names have no domain for credential sharing.
-fn approximate_registrable_domain(host: &str) -> Option<String> {
-    let host = strip_brackets(host);
-    if host.parse::<IpAddr>().is_ok() || is_localhost_name(host) {
-        return None;
-    }
-    let mut labels = host.split('.').filter(|l| !l.is_empty());
-    let mut last = None;
-    let mut second = None;
-    for label in labels.by_ref() {
-        second = last;
-        last = Some(label);
-    }
-    match (second, last) {
-        (Some(a), Some(b)) => Some(format!(
-            "{}.{}",
-            a.to_ascii_lowercase(),
-            b.to_ascii_lowercase()
-        )),
-        _ => None,
+/// ureq resolver that drops loopback / link-local / cloud-metadata answers for
+/// DNS hostnames at dial time, closing the validate→dial rebinding window for
+/// those addresses. IP literals and `localhost` / `*.localhost` pass through so
+/// intentional local registries keep working; CDN hosts may still rotate among
+/// public addresses.
+#[derive(Debug, Default)]
+pub(crate) struct SafeOutboundResolver {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+}
+
+impl ureq::unversioned::resolver::Resolver for SafeOutboundResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.inner.resolve(uri, config, timeout)?;
+        let host = uri.host().unwrap_or("");
+        let host = strip_brackets(host);
+        // User-directed local / literal destinations: do not strip answers.
+        if is_loopback_host(host) || host.parse::<IpAddr>().is_ok() {
+            return Ok(addrs);
+        }
+
+        let mut filtered = self.empty();
+        for addr in addrs.iter().copied() {
+            if blocked_address_reason(socket_ip(addr)).is_none() {
+                let _ = filtered.try_push(addr);
+            }
+        }
+        if filtered.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(filtered)
     }
 }
 
@@ -529,6 +598,60 @@ mod tests {
     }
 
     #[test]
+    fn basic_auth_allowed_under_deep_shared_suffix() {
+        // Three-or-more-label shared suffix (covers multi-part TLDs without a PSL).
+        assert!(may_send_basic_auth(
+            "auth.example.co.uk",
+            "registry.example.co.uk"
+        ));
+        assert!(may_send_basic_auth(
+            "example.co.uk",
+            "registry.example.co.uk"
+        ));
+        assert!(may_send_basic_auth(
+            "auth.registry.company.example",
+            "registry.company.example"
+        ));
+    }
+
+    #[test]
+    fn basic_auth_refused_for_sibling_under_multipart_public_suffix() {
+        assert!(!may_send_basic_auth(
+            "attacker.co.uk",
+            "registry.example.co.uk"
+        ));
+        assert!(!may_send_basic_auth(
+            "auth.other.co.uk",
+            "registry.example.co.uk"
+        ));
+    }
+
+    #[test]
+    fn basic_auth_refused_for_multi_tenant_apex_siblings() {
+        // Fail-closed: two-label common suffix is not enough unless allowlisted.
+        assert!(!may_send_basic_auth(
+            "attacker.github.io",
+            "myapp.github.io"
+        ));
+        assert!(!may_send_basic_auth(
+            "evil.herokuapp.com",
+            "myapp.herokuapp.com"
+        ));
+        assert!(!may_send_basic_auth(
+            "auth.example.com",
+            "registry.example.com"
+        ));
+    }
+
+    #[test]
+    fn basic_auth_allowed_for_subdomain_of_registry() {
+        assert!(may_send_basic_auth(
+            "auth.registry.example.com",
+            "registry.example.com"
+        ));
+    }
+
+    #[test]
     fn basic_auth_refused_for_unrelated_public_host() {
         assert!(!may_send_basic_auth(
             "attacker.example",
@@ -539,6 +662,24 @@ mod tests {
             "registry-1.docker.io"
         ));
         assert!(!may_send_basic_auth("notdocker.io", "registry-1.docker.io"));
+    }
+
+    #[test]
+    fn resolve_host_addrs_fails_closed_on_nxdomain() {
+        // `.invalid` is reserved (RFC 2606) and must not resolve.
+        let err = resolve_host_addrs("no-such-host.invalid").unwrap_err();
+        assert!(
+            err.to_string().contains("could not be resolved")
+                || err.to_string().contains("no addresses"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn org_sibling_apexes_are_sorted_for_binary_search() {
+        let mut sorted = ORG_SIBLING_BASIC_AUTH_APEXES.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(ORG_SIBLING_BASIC_AUTH_APEXES, sorted.as_slice());
     }
 
     #[test]
