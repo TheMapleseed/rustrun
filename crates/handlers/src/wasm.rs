@@ -47,9 +47,25 @@ fn message(context: &str, err: impl std::fmt::Display) -> HandlerError {
     HandlerError::Message(format!("{context}: {err}"))
 }
 
+/// Host state for the Wasm store: WASI plus engine resource caps.
+///
+/// The handler replaces the container process after `pivot_root`, matching the
+/// C `wasmtime` handler: the module sees the container environment and the
+/// container rootfs as `.`. Caps below are defense-in-depth inside the
+/// interpreter; OCI cgroups still bound CPU and host memory.
+struct WasmHost {
+    wasi: wasmi_wasi::WasiCtx,
+    limits: wasmi::StoreLimits,
+}
+
+/// Max linear-memory bytes a module may grow to (Wasm page limit × 64 KiB).
+const WASM_MEMORY_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Max table elements a single table may grow to.
+const WASM_TABLE_ELEMENTS: usize = 1_000_000;
+
 fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
-    use wasmi::{Engine, Linker, Module, Store};
-    use wasmi_wasi::{WasiCtx, WasiCtxBuilder, ambient_authority};
+    use wasmi::{Engine, Linker, Module, Store, StoreLimitsBuilder};
+    use wasmi_wasi::{WasiCtxBuilder, ambient_authority};
 
     let engine = Engine::default();
     let wasm = std::fs::read(pathname)
@@ -59,6 +75,8 @@ fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
 
     let mut builder = WasiCtxBuilder::new();
     builder.inherit_stdio();
+    // Same as C `wasi_config_inherit_env`: the process env is already the
+    // container env by the time the handler runs.
     builder
         .inherit_env()
         .map_err(|e| message("failed to pass the environment", e))?;
@@ -72,17 +90,36 @@ fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
             .args(args)
             .map_err(|e| message("invalid argument", e))?;
     }
+    // Same as C `wasi_config_preopen_dir(".", ".")` after pivot: the module's
+    // filesystem is the container rootfs, not the host.
     let cwd = wasmi_wasi::Dir::open_ambient_dir(".", ambient_authority())
         .map_err(|e| message("failed to open `.`", e))?;
     builder
         .preopened_dir(cwd, ".")
         .map_err(|e| message("failed to preopen `.`", e))?;
 
-    let mut linker: Linker<WasiCtx> = Linker::new(&engine);
-    wasmi_wasi::add_to_linker(&mut linker, |ctx| ctx)
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(WASM_MEMORY_BYTES)
+        .table_elements(WASM_TABLE_ELEMENTS)
+        .instances(1)
+        .memories(1)
+        .tables(4)
+        .trap_on_grow_failure(true)
+        .build();
+
+    let mut linker: Linker<WasmHost> = Linker::new(&engine);
+    wasmi_wasi::add_to_linker(&mut linker, |host| &mut host.wasi)
         .map_err(|e| message("failed to link wasi", e))?;
 
-    let mut store = Store::new(&engine, builder.build());
+    let mut store = Store::new(
+        &engine,
+        WasmHost {
+            wasi: builder.build(),
+            limits,
+        },
+    );
+    store.limiter(|host| &mut host.limits);
+
     let instance = linker
         .instantiate_and_start(&mut store, &module)
         .map_err(|e| message("failed to instantiate module", e))?;
