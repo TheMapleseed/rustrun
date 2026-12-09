@@ -19,10 +19,11 @@ by default — while remaining an OCI runtime drop-in for Podman/CRI-O/container
 | 2 | **M8** | **Networking** / `-p` / **DNS** | **Done** — bridge/`-P`/pasta-rootless (pasta path unverified) |
 | 3 | **M9** | **Volumes UX** / **compose** (KDL) | **Done** — `--mount` + YAML→KDL |
 | 4 | **M10** | **Daemonless engine CLI** (Docker-script surface) | **Done** — corpus scripts in `tests/engine/` not yet executed |
-| 5 | **M11** | Perf gates vs Docker | Harness written; frozen-suite re-verify **open** (453 pass / 1 fail / 86 skip on last run) |
+| 5 | **M11** | Perf gates vs Docker | Harness written; frozen guest **closed** 2026-12-02 (540/0/38); OCI + podman smoke **re-verified 2026-12-09** |
 
-**Status note (2026-12-02):** the engine milestones are not a claim of full C-crun
-parity. Parity is tracked in `RUST_CONVERSION_TODO.md` → "C-crun test parity".
+**Status note (2026-12-09):** engine milestones are not a claim of full Docker
+feature parity. C-crun binary parity is tracked in `RUST_CONVERSION_TODO.md` →
+"C-crun test parity" (guest DONE; OCI/podman smoke re-green).
 
 **Why this order:** without a local image store and pull/build, networking and
 compose have nothing durable to attach to. A thin `pull`/`build`/`run` CLI is

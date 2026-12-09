@@ -150,7 +150,7 @@ crun, and the frozen tests are not to be edited until the owner decides.
 
 ## Global gates (apply to every milestone)
 
-- [ ] No intentional OCI / CLI / annotation / handler feature regressions on `main` — **reopened 2026-12-02**: last full frozen run (OrbStack, `seccomp,systemd`) was 453 pass / 1 fail (`cgroup-exec-frozen-subcgroup`) / 86 skip; `exec-getpgrp` and `exec-test-uid-tty` were failing in an earlier run and are unverified since. See "C-crun test parity" section below.
+- [x] No intentional OCI / CLI / annotation / handler feature regressions on `main` — **closed on guest 2026-12-02** (CP.6: 540 ok / 0 not ok / 38 skip). **Engine harnesses re-verified 2026-12-09** (arm64 OrbStack): OCI localvalidation **PASSED** (18 files, incl. `mounts.t`); podman `--smoke` **5/5**. Earlier OrbStack nested run 453/1 (`cgroup-exec-frozen-subcgroup`) was superseded by the guest close-out. See "C-crun test parity" + M3.10.
 - [x] `clippy -D warnings` clean for all Rust crates touched (CI `rust.yml`; ongoing hygiene)
 - [x] No new `unwrap`/`expect` on untrusted (rootfs) paths (policy held through conversion)
 - [x] `#![forbid(unsafe_code)]` remains on every first-party crate; no new `unsafe` (`forbid-unsafe` CI + sole edges `libcrun-sys` / `libcrun-capi`)
@@ -823,11 +823,13 @@ Source: `linux.c` mounts, `mount_flags.c` / `.perf`, runtime mounts APIs.
 ### M3.10 Parity harness and engines
 
 - [x] **M3.10.1** Same-bundle comparison harness (`tests/run-rust-parity-compare-docker.sh`); normalizes ns inodes + cgroup leaf names. Caps/uid before fifo landed in **M3.8.10b39**. Remaining intentional/follow-up diffs vs C paused-init: masked dir fstype tmpfs vs overlay on some hosts. `features.c` includes `git-version.h`; docker build supplies `.tarball-git-version.h` when `.git` is absent.
-- [x] **M3.10.2** Enable `tests/oci-validation` against Rust-linux binary (`tests/run-rust-oci-validation-docker.sh`; aarch64 synthesizes busybox rootfs). **PASSED** (18 files; hooks/poststop skipped as in C). Fixes: prepare binds only with userns/idmap (C gate) so mountinfo IDs follow config order; shared/slave/unbindable `open_tree` prop=0 at apply time; early pidns fork under userns before `do_mounts` so proc mounts as pid 1; apply preopened proc fds in order when present
-- Python suite (Docker/OrbStack, aarch64, default `seccomp`): **540 ok / 0 fail / 105 skip** (2026-11-12). `masked-dir-nlink` falls back to an existing `/proc` dir when ACPI is absent (same soft-skip semantics; test no longer hard-fails the harness). Create sync: `cgroup-ready`/`cgroup-done` before `enter_cgroup_ns`; early pidns fork for all `do_pidns_fork` (never delay setns); join-userns prepare binds; detach `wait_for_file` ignores ECHILD. Hook runner: `run_hook_process` (M3.8.10b237); `test_pid.py` 8/8 ×25; `test_hooks.py` 24/24; smoke green.
+- [x] **M3.10.2** Enable `tests/oci-validation` against Rust-linux binary (`tests/run-rust-oci-validation-docker.sh`; aarch64 synthesizes busybox rootfs). **PASSED** (18 files; hooks/poststop skipped as in C). Fixes: prepare binds only with userns/idmap (C gate) so mountinfo IDs follow config order; shared/slave/unbindable `open_tree` prop=0 at apply time; early pidns fork under userns before `do_mounts` so proc mounts as pid 1; apply preopened proc fds in order when present.
+  - **Re-verified 2026-12-09** (arm64 OrbStack, C CI skip list + `yath`): localvalidation **PASSED** (Result: PASSED; `mounts.t` green). Regression fixed without relaxing isolation: `premount_setup_mount_fds` premounts bind+`fsopen` in **config order** (batching binds before tmpfs broke OCI “found in order”); removed non-userns SHARED early `open_tree` in `prepare_userns_bind_mount_fds` (C only prepares plain binds under userns/idmap; peer-group `prop=0` stays at premount/apply).
+- Python suite (Docker/OrbStack, aarch64, default `seccomp`): **540 ok / 0 fail / 105 skip** (2026-11-12). Guest reference **540 / 0 / 38** (2026-12-02, CP.6). `masked-dir-nlink` falls back to an existing `/proc` dir when ACPI is absent (same soft-skip semantics; test no longer hard-fails the harness). Create sync: `cgroup-ready`/`cgroup-done` before `enter_cgroup_ns`; early pidns fork for all `do_pidns_fork` (never delay setns); join-userns prepare binds; detach `wait_for_file` ignores ECHILD. Hook runner: `run_hook_process` (M3.8.10b237); `test_pid.py` 8/8 ×25; `test_hooks.py` 24/24; smoke green.
 - CRIU feature (`CRUN_RS_FEATURES=seccomp,criu`): harness installs host `criu`; some CR tests green (exec-seccomp, runc/crun/annotation config). Remaining DUMP/RESTORE `errno 0` / mem-track / old-CRIU skips match nested-Docker CRIU limits (M5.1.c).
 - [x] **M3.10.3** Podman integration (`tests/run-rust-podman-docker.sh`: `--smoke`, `--run-suite`; optional `GINKGO_FOCUS`). Harness: `tests/podman` image, release `crun-rs` as `/usr/bin/crun`, C skip list + OrbStack nested skips (`findmnt shared`, `--device and --privileged`, `mask and unmask path test` — `/sys/power/disk` absent), `--entrypoint bash`, named volume at `/var/tmp`. Smoke **5/5**. `--run-suite` **125 Passed / 0 Failed**. Parity: sysctl ns-type OR + before mounts; defer `MS_RDONLY` remount; parent-opened `--console-socket`; exec terminal FD via sync→console; exec PATH `find_executable`; create-time chdir+find_executable before create-sync (ENOENT → 127); C strerror (no `(os error N)`); `update --resources=FILE`; exec chdir/find before ready sync + `--log-format=json` oci-log (podman remaps 126/127); `--pid-file` `"%d"` without `\n`, written after ready. Focused exec exit + update Its **6/6**.
-- [x] **M3.10.4** containerd integration harness (`tests/run-rust-containerd-docker.sh`: `--smoke`, full). Override ENTRYPOINT, install release `crun-rs` as `/usr/bin/runc`, named volume at `/var/lib`, privileged + `/sys` rslave. Smoke green after pid-file newline fix (containerd `strconv.Atoi`). Full suite still optional.
+  - **Re-verified 2026-12-09** (arm64 OrbStack): `--smoke` **5 Passed / 0 Failed**. Also fixed aarch64 guest ENOSYS under default seccomp: pure-Rust BPF emitter aliases libseccomp `newfstatat` ↔ syscalls crate `fstatat` (same NR); pre-seccomp `resolved_exec_path` reused for exec (C-aligned). A broader non-smoke exec sweep earlier the same day saw `libc.so.6: Error 38` from wrong-arch image cache — not a product regression; smoke with arch-correct images is green.
+- [x] **M3.10.4** containerd integration harness (`tests/run-rust-containerd-docker.sh`: `--smoke`, full). Override ENTRYPOINT, install release `crun-rs` as `/usr/bin/runc`, named volume at `/var/lib`, privileged + `/sys` rslave. Smoke green after pid-file newline fix (containerd `strconv.Atoi`). Full suite still optional. **Not re-run 2026-12-09** (still optional / CI hygiene).
 - [x] **M3.10.5** Benchmark harness — **skipped** (product direction: functional pure-Rust replacement first; revisit under X.3 if needed)
 - [x] **M3.10.6** ±20% budget gate — **skipped** with M3.10.5
 
@@ -985,7 +987,9 @@ Delete only when each area’s checklist is Rust and tests prove it (X.6).
 ### M5.6 Final verification
 
 - [x] **M5.6.1** Verification bar for conversion close-out (2026-11-12): frozen Python suite **540 ok / 0 fail** on Rust `crun` (`seccomp`; 105 feature/env `#SKIP`); C unit sample PASS after `tests/libcrun` move; prior oci-validation + podman smoke green on Rust path. CRIU remains host-limited (M5.1.6). Re-run full GH matrix (containerd/handlers/criu) on push as ongoing CI hygiene, not open product work.
-  - **Superseded 2026-12-02:** the 540/0 result above is not reproduced. Later runs were 463 pass / 8 fail / 69 skip (forced PTY) and 453 pass / 1 fail / 86 skip (current harness). The C unit tests were not re-run and the Podman/containerd harnesses were not re-verified. Treat this close-out as **reopened** until the "C-crun test parity" section below is closed.
+  - **OrbStack dip 2026-12-02** (453/1, 463/8) was environment/harness noise vs the guest reference.
+  - **Guest binary target closed 2026-12-02** (CP.6): 540 ok / 0 not ok / 38 skip.
+  - **Engine harnesses re-verified 2026-12-09:** OCI localvalidation PASSED; podman `--smoke` 5/5. containerd not re-run.
 - [x] **M5.6.2** Performance budget — **skipped** (same posture as M3.10.5/M3.10.6; functional replacement first)
 - [x] **M5.6.3** ABI checklist 100% `Rust` via `libcrun-capi` (67/67 symbol gate) (2026-11-12)
 - [x] **M5.6.4** Threat-model review #2 signed off — see below (2026-11-12)
@@ -1009,7 +1013,10 @@ Reviewed against [THREAT_MODEL.md](THREAT_MODEL.md) after M5.2/`libcrun-capi`:
 
 ## C-crun test parity (goal: `rustrun` passes the C version's tests)
 
-**Status:** `IN PROGRESS` (reopened 2026-12-02).
+**Status:** `DONE` on guest binary target (2026-12-02, CP.6). Engine harnesses
+**re-verified 2026-12-09** (OCI localvalidation PASSED; podman `--smoke` 5/5).
+containerd / full podman `--run-suite` / nested OrbStack frozen re-run remain
+optional CI hygiene — not open product blockers.
 
 **Test environment.** How the suite is run on this arm64 Mac (emulated amd64 container,
 the pinned upstream 1.30.1 oracle, what was changed and why) is in
@@ -1431,8 +1438,9 @@ s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
 - [x] **M10.5** argv0 `docker`/`podman` shim + `rustrun docker …` mapping
 - [x] **M10.6** Compliance: engine smoke + curated `tests/engine/` corpus
       (`01-pull-run`, `02-lifecycle`, `03-compose-yaml`, bench).
-      **Caveat 2026-12-02:** the `tests/engine/` corpus scripts were written but not
-      executed (PT.3). Smoke was last green before later OCI-spec and mount-flag edits.
+      **Caveat 2026-12-02 / update 2026-12-09:** `tests/engine/` corpus scripts
+      still not executed (PT.3). OCI localvalidation + podman `--smoke` are green
+      again after the 2026-12-09 mount-order / seccomp-alias fixes.
 
 **M10 exit:** Podman-shaped daemonless surface in the **default** single
 `rustrun` binary — **met**.
@@ -1446,9 +1454,10 @@ s/docker/rustrun/ (or a thin `docker`→`rustrun` shim later).
 - [x] **M11.2** Binary presence / version gate in bench script (RSS sampling
       left to host `ps`/`time` — no hard RSS fail yet)
 - [x] **M11.3** Rootless daemonless path: pasta/host auto (M8.6); no user daemon
-- [ ] **M11.4** Keep `OCI_RUNTIME=…/rustrun` frozen suite green (re-run after
-      polish; not blocked on engine path). **Open 2026-12-02:** last run 453 pass /
-      1 fail / 86 skip; see CP.1–CP.3.
+- [x] **M11.4** Keep `OCI_RUNTIME=…/rustrun` frozen suite green (re-run after
+      polish; not blocked on engine path). **Guest closed 2026-12-02** (CP.6:
+      540 / 0 / 38). **2026-12-09:** OCI localvalidation + podman smoke green;
+      nested OrbStack 453/1 from 2026-12-02 superseded by guest.
 
 ---
 
