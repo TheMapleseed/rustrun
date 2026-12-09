@@ -51,17 +51,108 @@ fn message(context: &str, err: impl std::fmt::Display) -> HandlerError {
 ///
 /// The handler replaces the container process after `pivot_root`, matching the
 /// C `wasmtime` handler: the module sees the container environment and the
-/// container rootfs as `.`. Caps below are defense-in-depth inside the
-/// interpreter; OCI cgroups still bound CPU and host memory.
+/// container rootfs as `.`. Linear-memory growth is capped to the process
+/// cgroup memory limit when one is set (see [`wasm_linear_memory_cap`]); CPU
+/// stays under the container's cpu cgroup, the same as a native process and
+/// the C handler — a finite wasmi fuel budget would kill legitimate
+/// long-running or CPU-bound modules.
 struct WasmHost {
     wasi: wasmi_wasi::WasiCtx,
     limits: wasmi::StoreLimits,
 }
 
-/// Max linear-memory bytes a module may grow to (Wasm page limit × 64 KiB).
+/// Absolute Wasm32 linear-memory ceiling (65536 pages × 64 KiB).
 const WASM_MEMORY_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// Max table elements a single table may grow to.
 const WASM_TABLE_ELEMENTS: usize = 1_000_000;
+/// cgroup v1 writes this (or similar) for "unlimited".
+const CGROUP_V1_UNLIMITED: u128 = 1u128 << 62;
+
+/// Parse a cgroup memory limit file (`memory.max` / `memory.limit_in_bytes`).
+///
+/// `max` and the v1 unlimited sentinel mean "no finite limit". Values above
+/// the Wasm32 ceiling are clamped to [`WASM_MEMORY_BYTES`].
+fn parse_memory_limit(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let n: u128 = s.parse().ok()?;
+    if n == 0 || n >= CGROUP_V1_UNLIMITED {
+        return None;
+    }
+    if n >= WASM_MEMORY_BYTES as u128 {
+        return Some(WASM_MEMORY_BYTES);
+    }
+    Some(n as usize)
+}
+
+fn read_trimmed(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Finite memory.max / memory.limit_in_bytes for this process, if any.
+///
+/// Tried in order: cgroupns unified root, `/proc/self/cgroup` (v2 then v1),
+/// then the common v1 memory controller mount.
+fn process_cgroup_memory_max() -> Option<usize> {
+    let unified_root = std::path::Path::new("/sys/fs/cgroup/memory.max");
+    if let Some(limit) = read_trimmed(unified_root).and_then(|s| parse_memory_limit(&s)) {
+        return Some(limit);
+    }
+
+    let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") else {
+        return read_trimmed(std::path::Path::new(
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+        ))
+        .and_then(|s| parse_memory_limit(&s));
+    };
+
+    for line in cgroup.lines() {
+        if let Some(rel) = line.strip_prefix("0::") {
+            let dir = std::path::Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+            if let Some(limit) =
+                read_trimmed(&dir.join("memory.max")).and_then(|s| parse_memory_limit(&s))
+            {
+                return Some(limit);
+            }
+        }
+        // v1: `…:memory:/path`
+        let mut parts = line.splitn(3, ':');
+        let (ctrl, path) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(_), Some(ctrl), Some(path)) => (ctrl, path),
+            _ => continue,
+        };
+        if ctrl.split(',').any(|c| c == "memory") {
+            let dir =
+                std::path::Path::new("/sys/fs/cgroup/memory").join(path.trim_start_matches('/'));
+            if let Some(limit) = read_trimmed(&dir.join("memory.limit_in_bytes"))
+                .and_then(|s| parse_memory_limit(&s))
+            {
+                return Some(limit);
+            }
+        }
+    }
+
+    read_trimmed(std::path::Path::new(
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ))
+    .and_then(|s| parse_memory_limit(&s))
+}
+
+/// Linear-memory byte cap for this invocation.
+///
+/// When the process already has a finite cgroup memory limit, that limit is
+/// the cap (clamped to the Wasm32 max). Otherwise the Wasm32 max is used —
+/// the same ceiling a native process with no memory.max would face from the
+/// Wasm address space alone. Never tighter than the OCI/cgroup policy, so
+/// modules that fit their container memory limit keep working.
+fn wasm_linear_memory_cap() -> usize {
+    match process_cgroup_memory_max() {
+        Some(limit) => limit.min(WASM_MEMORY_BYTES),
+        None => WASM_MEMORY_BYTES,
+    }
+}
 
 fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
     use wasmi::{Engine, Linker, Module, Store, StoreLimitsBuilder};
@@ -99,7 +190,7 @@ fn run_wasm(pathname: &str, args: &[String]) -> Result<()> {
         .map_err(|e| message("failed to preopen `.`", e))?;
 
     let limits = StoreLimitsBuilder::new()
-        .memory_size(WASM_MEMORY_BYTES)
+        .memory_size(wasm_linear_memory_cap())
         .table_elements(WASM_TABLE_ELEMENTS)
         .instances(1)
         .memories(1)
@@ -205,5 +296,31 @@ mod tests {
         let err = run_wasm(path.to_str().unwrap(), &[]).unwrap_err();
         std::fs::remove_file(&path).ok();
         assert!(err.to_string().contains("failed to compile module"));
+    }
+
+    #[test]
+    fn parse_memory_limit_accepts_finite_values() {
+        assert_eq!(parse_memory_limit("1048576"), Some(1_048_576));
+        assert_eq!(parse_memory_limit(" 4096\n"), Some(4096));
+        assert_eq!(
+            parse_memory_limit(&(WASM_MEMORY_BYTES as u128 + 1).to_string()),
+            Some(WASM_MEMORY_BYTES)
+        );
+    }
+
+    #[test]
+    fn parse_memory_limit_treats_unlimited_as_none() {
+        assert_eq!(parse_memory_limit("max"), None);
+        assert_eq!(parse_memory_limit("MAX"), None);
+        assert_eq!(parse_memory_limit("0"), None);
+        assert_eq!(parse_memory_limit(""), None);
+        assert_eq!(parse_memory_limit(&CGROUP_V1_UNLIMITED.to_string()), None);
+        assert_eq!(parse_memory_limit("not-a-number"), None);
+    }
+
+    #[test]
+    fn linear_memory_cap_never_exceeds_wasm32_max() {
+        assert!(wasm_linear_memory_cap() <= WASM_MEMORY_BYTES);
+        assert!(wasm_linear_memory_cap() > 0);
     }
 }
