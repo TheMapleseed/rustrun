@@ -43,11 +43,12 @@ pub(crate) fn parse_www_authenticate(header: &str) -> HashMap<String, String> {
 
 /// Ask the challenge's `realm` for a bearer token for its `service` and
 /// `scope`. Basic credentials are sent only when [`may_send_basic_auth`]
-/// allows the realm host — same host / subdomain, a shared DNS suffix of
-/// three or more labels (e.g. `auth.example.co.uk` ↔ `registry.example.co.uk`),
-/// or an explicit org apex such as Docker Hub (`auth.docker.io` ↔
-/// `registry-1.docker.io`). Multi-tenant apexes (`github.io`, …) are not
-/// allowlisted, so sibling realms never receive the password.
+/// allows the realm host — same host, realm under the registry host, or
+/// Docker Hub siblings / apex under the explicit `docker.io` allowlist.
+/// There is no open eTLD+1 / public-suffix sibling sharing: curated PSL
+/// heuristics cannot safely distinguish `example.co.uk` from
+/// `amazonaws.com.cn`, so only the user-chosen registry tree and Hub are
+/// trusted with the password.
 ///
 /// `registry_url` is the registry request that returned the challenge.
 pub(crate) fn fetch_bearer_token(
@@ -228,11 +229,15 @@ pub(crate) fn resolve_redirect_location(
 /// Whether basic auth may be attached to a token request for `realm_host`
 /// given the registry host the user contacted.
 ///
-/// Fail-closed for two-label apex sharing: only
-/// [`ORG_SIBLING_BASIC_AUTH_APEXES`] (Docker Hub) may share credentials
-/// across sibling hosts under a two-label suffix. That avoids curated-PSL
-/// gaps for multi-tenant suffixes (`github.io`, `herokuapp.com`, …) without
-/// breaking Hub or deeper eTLD+1-style hosts (`*.example.co.uk`).
+/// Fail-closed cross-host policy (no curated PSL / eTLD+1 sibling heuristic):
+/// - same host (including loopback identity)
+/// - realm is a DNS subdomain of the registry host
+/// - both hosts share a two-label apex in [`ORG_SIBLING_BASIC_AUTH_APEXES`]
+///   (Docker Hub: `auth.docker.io` ↔ `registry-1.docker.io`)
+///
+/// Nested auth on any TLD still works via the subdomain rule
+/// (`auth.registry.example.co.uk` under `registry.example.co.uk`). Arbitrary
+/// siblings under a shared suffix do not receive credentials.
 pub(crate) fn may_send_basic_auth(realm_host: &str, registry_host: &str) -> bool {
     if same_hostname(realm_host, registry_host) {
         return true;
@@ -242,20 +247,15 @@ pub(crate) fn may_send_basic_auth(realm_host: &str, registry_host: &str) -> bool
     if realm.is_empty() || registry.is_empty() {
         return false;
     }
-    // Realm under the registry host (or the reverse) is same-tenant by
-    // construction — narrower than sibling-under-apex sharing.
-    if host_is_or_under(&realm, &registry) || host_is_or_under(&registry, &realm) {
+    // Realm under the registry host only. Do not invert: a parent realm
+    // (`co.uk`, `io`, `github.io`) would steal credentials.
+    if host_is_or_under(&realm, &registry) {
         return true;
     }
     let Some(common) = longest_common_dns_suffix(&realm, &registry) else {
         return false;
     };
     let label_count = common.split('.').filter(|l| !l.is_empty()).count();
-    if label_count >= 3 {
-        // Shared suffix deep enough that it cannot be a bare public /
-        // multi-tenant apex (`co.uk`, `github.io`, …).
-        return true;
-    }
     label_count == 2
         && ORG_SIBLING_BASIC_AUTH_APEXES
             .binary_search(&common.as_str())
@@ -263,7 +263,8 @@ pub(crate) fn may_send_basic_auth(realm_host: &str, registry_host: &str) -> bool
 }
 
 /// Two-label org apexes where sibling registry/auth hosts are the same
-/// credential tenant. Keep sorted for `binary_search`.
+/// credential tenant (Docker Hub). Keep sorted for `binary_search`.
+/// Deliberately tiny and explicit — not a public-suffix list.
 const ORG_SIBLING_BASIC_AUTH_APEXES: &[&str] = &["docker.io"];
 
 /// Longest label-aligned DNS suffix shared by two hostnames.
@@ -598,24 +599,34 @@ mod tests {
     }
 
     #[test]
-    fn basic_auth_allowed_under_deep_shared_suffix() {
-        // Three-or-more-label shared suffix (covers multi-part TLDs without a PSL).
+    fn basic_auth_allowed_for_nested_realm_under_registry() {
+        // Nested auth under the user-chosen registry works on any TLD,
+        // including multi-part ccTLDs — without open eTLD+1 sibling sharing.
         assert!(may_send_basic_auth(
-            "auth.example.co.uk",
-            "registry.example.co.uk"
-        ));
-        assert!(may_send_basic_auth(
-            "example.co.uk",
+            "auth.registry.example.co.uk",
             "registry.example.co.uk"
         ));
         assert!(may_send_basic_auth(
             "auth.registry.company.example",
             "registry.company.example"
         ));
+        assert!(may_send_basic_auth(
+            "auth.registry.example.com",
+            "registry.example.com"
+        ));
     }
 
     #[test]
-    fn basic_auth_refused_for_sibling_under_multipart_public_suffix() {
+    fn basic_auth_refused_for_etld1_siblings_without_allowlist() {
+        // No open eTLD+1 sibling sharing (would also match cloud tenants).
+        assert!(!may_send_basic_auth(
+            "auth.example.co.uk",
+            "registry.example.co.uk"
+        ));
+        assert!(!may_send_basic_auth(
+            "example.co.uk",
+            "registry.example.co.uk"
+        ));
         assert!(!may_send_basic_auth(
             "attacker.co.uk",
             "registry.example.co.uk"
@@ -627,8 +638,18 @@ mod tests {
     }
 
     #[test]
+    fn basic_auth_refused_for_parent_public_suffix_realm() {
+        // Reverse subdomain (registry under realm) must not authorize a bare
+        // public-suffix / multi-tenant parent as the token host.
+        assert!(!may_send_basic_auth("co.uk", "registry.example.co.uk"));
+        assert!(!may_send_basic_auth("uk", "registry.example.co.uk"));
+        assert!(!may_send_basic_auth("io", "registry-1.docker.io"));
+        assert!(!may_send_basic_auth("github.io", "myapp.github.io"));
+        assert!(!may_send_basic_auth("com", "registry.example.com"));
+    }
+
+    #[test]
     fn basic_auth_refused_for_multi_tenant_apex_siblings() {
-        // Fail-closed: two-label common suffix is not enough unless allowlisted.
         assert!(!may_send_basic_auth(
             "attacker.github.io",
             "myapp.github.io"
@@ -641,14 +662,41 @@ mod tests {
             "auth.example.com",
             "registry.example.com"
         ));
+        assert!(!may_send_basic_auth(
+            "evil.s3.amazonaws.com",
+            "bucket.s3.amazonaws.com"
+        ));
+        assert!(!may_send_basic_auth(
+            "evil.cloudapp.azure.com",
+            "myapp.cloudapp.azure.com"
+        ));
+        assert!(!may_send_basic_auth(
+            "evil.blogspot.co.uk",
+            "myblog.blogspot.co.uk"
+        ));
+        // Multi-part ccTLD cloud tenants (former curated-list gap).
+        assert!(!may_send_basic_auth(
+            "evil.amazonaws.com.cn",
+            "bucket.amazonaws.com.cn"
+        ));
+        assert!(!may_send_basic_auth(
+            "evil.s3.cn-north-1.amazonaws.com.cn",
+            "bucket.s3.cn-north-1.amazonaws.com.cn"
+        ));
     }
 
     #[test]
-    fn basic_auth_allowed_for_subdomain_of_registry() {
-        assert!(may_send_basic_auth(
-            "auth.registry.example.com",
-            "registry.example.com"
-        ));
+    fn org_sibling_apexes_are_sorted_for_binary_search() {
+        let mut sorted = ORG_SIBLING_BASIC_AUTH_APEXES.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(ORG_SIBLING_BASIC_AUTH_APEXES, sorted.as_slice());
+    }
+
+    #[test]
+    fn basic_auth_docker_io_apex_realm_still_allowed_via_allowlist() {
+        // Parent of registry-1.docker.io, but only via the org apex allowlist
+        // (two-label shared suffix), not a reverse subdomain bypass.
+        assert!(may_send_basic_auth("docker.io", "registry-1.docker.io"));
     }
 
     #[test]
@@ -673,13 +721,6 @@ mod tests {
                 || err.to_string().contains("no addresses"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn org_sibling_apexes_are_sorted_for_binary_search() {
-        let mut sorted = ORG_SIBLING_BASIC_AUTH_APEXES.to_vec();
-        sorted.sort_unstable();
-        assert_eq!(ORG_SIBLING_BASIC_AUTH_APEXES, sorted.as_slice());
     }
 
     #[test]
