@@ -414,8 +414,12 @@ def run_and_get_output(config, detach=False, preserve_fds=None, pid_file=None,
     args = [crun] + debug_arg + ["--cgroup-manager", cgroup_manager, "--root", root, command] + bundle_arg + config_arg + console_socket_arg + preserve_fds_arg + detach_arg + keep_arg + pid_file_arg + [id_container]
 
     stderr = subprocess.STDOUT
+    # Capture stderr separately when "hiding" it so skip heuristics that inspect
+    # CalledProcessError.output still see runtime error text (io/hugetlb/cgroup).
+    fold_stderr = False
     if hide_stderr:
-        stderr = None
+        stderr = subprocess.PIPE
+        fold_stderr = True
     stdin = None
     stdout = None
     # For the initial limited checkpoint/restore support everything
@@ -424,6 +428,7 @@ def run_and_get_output(config, detach=False, preserve_fds=None, pid_file=None,
         stdin = subprocess.DEVNULL
         stdout = subprocess.DEVNULL
         stderr = subprocess.DEVNULL
+        fold_stderr = False
     elif stdin_dev_null:
         stdin = subprocess.DEVNULL
 
@@ -439,6 +444,10 @@ def run_and_get_output(config, detach=False, preserve_fds=None, pid_file=None,
         try:
             return subprocess.check_output(args, cwd=run_cwd, stdin=stdin, stderr=stderr, env=env, close_fds=False, umask=default_umask).decode(), id_container
         except subprocess.CalledProcessError as e:
+            if fold_stderr and e.stderr:
+                # Fold captured stderr into .output for callers' skip checks.
+                combined = (e.output or b'') + e.stderr
+                e.output = combined
             logger.error("Command failed: %s", ' '.join(args))
             logger.error("Working directory: %s", run_cwd)
             logger.error("Container ID: %s", id_container)
@@ -455,7 +464,8 @@ def run_crun_command(args):
     crun = get_crun_path()
     cmd_args = [crun, "--root", root] + args
     try:
-        return subprocess.check_output(cmd_args, close_fds=False).decode()
+        # Merge stderr so skip heuristics (cgroup/io/…) see error text.
+        return subprocess.check_output(cmd_args, close_fds=False, stderr=subprocess.STDOUT).decode()
     except subprocess.CalledProcessError as e:
         logger.error("crun command failed: %s", ' '.join(cmd_args))
         logger.error("Return code: %d", e.returncode)

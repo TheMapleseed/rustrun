@@ -1,7 +1,8 @@
 FROM alpine
 
 RUN apk add gcc automake autoconf libtool gettext pkgconf git make musl-dev \
-    python3 libcap-dev libseccomp-dev argp-standalone gperf json-c-dev
+    python3 libcap-dev libseccomp-dev argp-standalone gperf json-c-dev curl \
+    ca-certificates bash
 
 COPY run-tests.sh /usr/local/bin
 

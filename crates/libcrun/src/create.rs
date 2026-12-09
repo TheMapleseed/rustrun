@@ -2540,17 +2540,12 @@ fn create_linux(
                                 preopened_mounts[i] = Some(fd);
                             }
                         }
-                        // Detached bind open_tree on the host (safe before setns).
-                        crun_linux::premount_bind_fds(
-                            &rootfs_path,
-                            mounts_slice,
-                            &mut preopened_mounts,
-                        );
-                        crun_linux::premount_proc_fds(mounts_slice, &mut preopened_mounts);
-                        // C `open_mount_of_type` + tmpfs mode inherit (pre-gate).
+                        // C `setup_mount_namespace` premount: bind + open_mount_of_type
+                        // in config order so detached mount IDs stay ordered
+                        // (OCI mounts.t). Do not batch binds before tmpfs.
                         let ann = prepared.container.spec.annotations.as_ref();
                         let linux = prepared.container.spec.linux.as_ref();
-                        crun_linux::premount_fs_fds(
+                        crun_linux::premount_setup_mount_fds(
                             &rootfs_path,
                             mounts_slice,
                             &mut preopened_mounts,
@@ -3174,7 +3169,10 @@ fn create_linux(
                 // C `container_init_setup`: soft chdir before setuid (retry hard
                 // after); find_executable before create-ready so missing argv0
                 // fails create with ENOENT (podman → 127), not post-create exit 1.
-                let mut exec_path_ok = false;
+                // Keep the resolved path (C `exec_path`) so we do not re-lookup
+                // under seccomp — podman's default filter returns ENOSYS for
+                // some access/stat paths after the filter is loaded.
+                let mut resolved_exec_path: Option<String> = None;
                 // C: soft chdir only when `process.cwd` is set (omit → leave cwd).
                 let chdir_done = {
                     let process = prepared
@@ -3204,7 +3202,7 @@ fn create_linux(
                         // a handler; other errors soft-fail and retry after setuid
                         // (e.g. NFS without CAP_DAC_OVERRIDE).
                         match crun_utils::find_executable(&args[0], cwd_opt, path_env) {
-                            Ok(_) => exec_path_ok = true,
+                            Ok(p) => resolved_exec_path = Some(p),
                             Err(e)
                                 if e.raw_os_error()
                                     == Some(
@@ -3217,7 +3215,7 @@ fn create_linux(
                         }
                     } else {
                         // Handlers may run argv0 without +x (e.g. wasm).
-                        exec_path_ok = true;
+                        resolved_exec_path = Some(args[0].clone());
                     }
                     chdir_done
                 };
@@ -3354,7 +3352,10 @@ fn create_linux(
 
                 // C post-setuid `find_executable` when early lookup soft-failed
                 // (e.g. NFS without CAP_DAC_OVERRIDE). Fail before the fifo wait.
-                if !exec_path_ok {
+                // Must complete before seccomp when `noNewPrivileges` (applied
+                // after the fifo); when seccomp was already applied above,
+                // prefer not to re-enter find under the filter.
+                if resolved_exec_path.is_none() {
                     let cwd_opt = process.cwd.as_deref().filter(|c| !c.is_empty());
                     let args = process
                         .args
@@ -3365,8 +3366,10 @@ fn create_linux(
                         .env
                         .as_ref()
                         .and_then(|env| env.iter().find_map(|kv| kv.strip_prefix("PATH=")));
-                    crun_utils::find_executable(&args[0], cwd_opt, path_env)
-                        .map_err(|e| Error::Message(e.to_string()))?;
+                    resolved_exec_path = Some(
+                        crun_utils::find_executable(&args[0], cwd_opt, path_env)
+                            .map_err(|e| Error::Message(e.to_string()))?,
+                    );
                 }
 
                 // C: `putenv(NOTIFY_SOCKET=…/notify)` after setuid/chdir, before
@@ -3522,6 +3525,7 @@ fn create_linux(
                         ExecProcessOptions {
                             security_already_applied: true,
                             create_exec_error: true,
+                            resolved_exec_path,
                         },
                     )
                     .map_err(|e| Error::Message(e.to_string()))

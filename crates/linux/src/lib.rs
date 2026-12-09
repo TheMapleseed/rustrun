@@ -113,7 +113,7 @@ pub use rootfs::{
     apply_mounts, apply_mounts_with_opts, close_old_root_fd, is_cgroup_mount, is_proc_mount,
     mount_inherits_mountpoint_mode, open_proc_mounts_in_pidns, partition_deferred_mounts,
     partition_proc_mounts, premount_bind_fds, premount_fill_fds, premount_fs_fds,
-    premount_join_ns_fds, premount_proc_fds,
+    premount_join_ns_fds, premount_proc_fds, premount_setup_mount_fds,
 };
 pub use runtime_mounts::{
     RuntimeMountError, RuntimeMountSpec, RuntimeUsernsInfo, destroy_runtime_mounts,

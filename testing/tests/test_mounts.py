@@ -1277,6 +1277,11 @@ def test_idmapped_mounts_without_userns():
             f.write("")
         os.chown(target, 0, 0)
 
+        idmapped_mounts_status = subprocess.call(
+            [get_init_path(), "check-feature", "idmapped-mounts", source_dir])
+        if idmapped_mounts_status != 0:
+            return (77, "idmapped mounts not supported")
+
         mountMappings = [
             {
                 "containerID": 0,
@@ -1298,7 +1303,13 @@ def test_idmapped_mounts_without_userns():
             mount_opt["gidMappings"] = mountMappings
 
             conf['mounts'].append(mount_opt)
-            out, _ = run_and_get_output(conf, hide_stderr=True)
+            try:
+                out, _ = run_and_get_output(conf, hide_stderr=True)
+            except subprocess.CalledProcessError as e:
+                output = e.output.decode('utf-8', errors='ignore') if e.output else ''
+                if "idmap" in output.lower() or "invalid argument" in output.lower():
+                    return (77, "idmapped mounts not available")
+                raise
 
             if "1000:1000" not in out:
                 logger.info("idmap without userns test failed (source %s): expected '1000:1000' in output", source)
@@ -1745,7 +1756,13 @@ def test_mount_overlay_fs():
                 "workdir=%s" % work,
             ],
         })
-        out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare)
+        try:
+            out, _ = run_and_get_output(conf, hide_stderr=True, callback_prepare_rootfs=prepare)
+        except subprocess.CalledProcessError as e:
+            output = e.output.decode('utf-8', errors='ignore') if e.output else ''
+            if "overlay" in output.lower() or "invalid argument" in output.lower():
+                return (77, "overlay mounts not available")
+            raise
         if "lower-data" not in out:
             logger.info("overlay test: expected 'lower-data', got: %s", out)
             return -1

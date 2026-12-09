@@ -497,9 +497,19 @@ fn mknod_and_set_attrs(
     }
 
     // fchmod(2) does not work on O_PATH fds, so go through /proc.
-    let fd_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    chmod(fd_path.as_str(), Mode::from_bits_truncate(spec.mode))
-        .map_err(|e| DeviceError::Message(format!("fchmod `{path}`: {}", errno_text(e))))?;
+    // Prefer a private proc mount (C `get_procfd` / `fsopen("proc")`) so this
+    // still works when the container OCI config omits a `/proc` mount.
+    let mode = Mode::from_bits_truncate(spec.mode);
+    if let Ok(proc) = libcrun_sys::open_proc() {
+        use libcrun_sys::rustix::fs::{AtFlags, chmodat};
+        let rel = format!("self/fd/{}", fd.as_raw_fd());
+        chmodat(&proc, rel.as_str(), mode, AtFlags::empty())
+            .map_err(|e| DeviceError::Message(format!("fchmod `{path}`: {}", errno_text(e))))?;
+    } else {
+        let fd_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        chmod(fd_path.as_str(), mode)
+            .map_err(|e| DeviceError::Message(format!("fchmod `{path}`: {}", errno_text(e))))?;
+    }
     chownat(
         &fd,
         "",

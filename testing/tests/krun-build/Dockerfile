@@ -5,7 +5,7 @@ FROM quay.io/fedora/fedora:latest
 # this one it is never compiled in CI.
 RUN dnf install -y --setopt=install_weak_deps=False awk make python git-core gcc automake autoconf libcap-devel \
 		systemd-devel json-c-devel libseccomp-devel pkg-config diffutils \
-		glibc-static python3-libmount libtool which libkrun-devel
+		glibc-static python3-libmount libtool which libkrun-devel curl
 
 COPY run-tests.sh /usr/local/bin
 

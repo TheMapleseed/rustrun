@@ -596,10 +596,25 @@ fn write_block_io(
             let bfq = dir.join("io.bfq.weight");
             match open_for_write(&bfq) {
                 Ok(mut f) => write_line(&mut f, "io.bfq.weight", &w.to_string())?,
-                Err(e) if e.raw_os_error() == Some(ENOENT) => write_file(
-                    &dir.join("io.weight"),
-                    &blkio_weight_to_io_weight(w).to_string(),
-                )?,
+                Err(e) if e.raw_os_error() == Some(ENOENT) => {
+                    let path = dir.join("io.weight");
+                    match write_file(&path, &blkio_weight_to_io_weight(w).to_string()) {
+                        Ok(()) => {}
+                        Err(CgroupError::Message(m))
+                            if crun_utils::errno_message_matches(&m, ENOENT) =>
+                        {
+                            // C `write_file_and_check_controllers_at`: when the
+                            // control file is missing, report a disabled
+                            // controller instead of a bare ENOENT path.
+                            return Err(controller_error(
+                                dir,
+                                "io.weight",
+                                &std::io::Error::from_raw_os_error(ENOENT),
+                            ));
+                        }
+                        Err(other) => return Err(other),
+                    }
+                }
                 Err(e) => {
                     return Err(CgroupError::Message(format!(
                         "open `{}` for writing: {}",
@@ -697,7 +712,21 @@ fn write_hugetlb(
             )));
         }
         let value = limit.to_string();
-        write_file(&dir.join(format!("hugetlb.{page_size}.{suffix}")), &value)?;
+        let main_name = format!("hugetlb.{page_size}.{suffix}");
+        let main = dir.join(&main_name);
+        match write_file(&main, &value) {
+            Ok(()) => {}
+            Err(CgroupError::Message(m))
+                if cgroup2 && crun_utils::errno_message_matches(&m, ENOENT) =>
+            {
+                return Err(controller_error(
+                    dir,
+                    &main_name,
+                    &std::io::Error::from_raw_os_error(ENOENT),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
         if skip_rsvd {
             continue;
         }

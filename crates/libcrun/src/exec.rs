@@ -814,9 +814,9 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                 .env
                                 .as_ref()
                                 .and_then(|env| env.iter().find_map(|kv| kv.strip_prefix("PATH=")));
-                            let mut exec_path_ok = false;
+                            let mut resolved_exec_path: Option<String> = None;
                             match crun_utils::find_executable(&args[0], cwd.as_deref(), path_env) {
-                                Ok(_) => exec_path_ok = true,
+                                Ok(p) => resolved_exec_path = Some(p),
                                 Err(e)
                                     if e.raw_os_error()
                                         == Some(
@@ -887,15 +887,18 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                 .map_err(|e| Error::Message(e.to_string()))?;
                             // C post-setuid find_executable when early lookup
                             // soft-failed; handlers may pass argv0 without +x.
-                            if !exec_path_ok {
+                            // Keep the resolved path so execve does not re-lookup
+                            // under seccomp (same as create).
+                            if resolved_exec_path.is_none() {
                                 match crun_utils::find_executable(
                                     &args[0],
                                     cwd.as_deref(),
                                     path_env,
                                 ) {
-                                    Ok(_) => {}
+                                    Ok(p) => resolved_exec_path = Some(p),
                                     Err(e) if custom_handler.is_some() && !args[0].is_empty() => {
                                         let _ = e;
+                                        resolved_exec_path = Some(args[0].clone());
                                     }
                                     Err(e) => {
                                         return Err(Error::Message(e.to_string()));
@@ -982,6 +985,7 @@ fn exec_linux(ctx: &RuntimeContext, id: &str, opts: &ExecOptions) -> Result<i32>
                                     ExecProcessOptions {
                                         security_already_applied: true,
                                         create_exec_error: false,
+                                        resolved_exec_path,
                                     },
                                 )
                                 .map_err(|e| Error::Message(e.to_string()))

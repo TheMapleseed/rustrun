@@ -537,10 +537,10 @@ pub fn path_under_rootfs(rootfs: &std::path::Path, path: &str) -> bool {
 ///
 /// Plain (non-idmap) host binds are prepared only when the container creates a
 /// user namespace or the runtime is already in one — same gate as C. Otherwise
-/// `open_tree` runs later in `do_mounts` so mountinfo IDs follow config order
-/// (OCI `mounts.t`). Prepare always stamps `rootfs_propagation` / `MS_PRIVATE`;
-/// the shared/slave/unbindable `propagation=0` peer-group rule (C #2122) applies
-/// at apply time, not here.
+/// `open_tree` runs later in `setup_mount_namespace` / `do_mounts` so mountinfo
+/// IDs follow config order (OCI `mounts.t`). Prepare always stamps
+/// `rootfs_propagation` / `MS_PRIVATE`; the shared/slave/unbindable
+/// `propagation=0` peer-group rule (C #2122) applies at premount/apply time.
 #[cfg(target_os = "linux")]
 pub fn prepare_userns_bind_mount_fds(
     rootfs: &std::path::Path,
@@ -634,19 +634,17 @@ pub fn prepare_userns_bind_mount_fds(
             continue;
         }
 
+        // C `prepare_and_send_mount_mounts`: without userns/idmap, leave the
+        // hole empty so `setup_mount_namespace` open_tree runs in config order
+        // (OCI mounts.t). Peer-group preservation for shared/slave/unbindable
+        // (prop=0) is applied there / at apply time — not here.
         let fd =
             if bind && !copy_symlink && !source.is_empty() && !path_under_rootfs(rootfs, source) {
                 let recursive = recursive || opts.flags & ms::REC != 0;
                 if has_userns {
                     // C prepare path: always PRIVATE / rootfs_propagation.
                     get_bind_mount(None, source, recursive, false, nofollow, prop).ok()
-                } else if opts.propagation & ms::SHARED != 0 {
-                    // An explicit `shared` / `rshared` bind mount must stay in
-                    // the host's peer group (crun issue 2392): clone it in the
-                    // host mount namespace and leave its propagation as is.
-                    get_bind_mount(None, source, recursive, false, nofollow, 0).ok()
                 } else {
-                    // No userns: open later in apply_mount (config-order mount IDs).
                     None
                 }
             } else {

@@ -255,7 +255,20 @@ impl Arch {
     }
 
     /// Syscall number of `name` on this architecture.
+    ///
+    /// Names follow libseccomp / OCI profiles. When the `syscalls` crate uses a
+    /// different UAPI spelling for the same kernel slot (notably aarch64
+    /// `fstatat` vs libseccomp `newfstatat`), [`syscall_name_aliases`] bridges
+    /// them so the rule is not dropped and left to the default ERRNO.
     pub fn syscall_nr(self, name: &str) -> Option<u32> {
+        self.syscall_nr_raw(name).or_else(|| {
+            syscall_name_aliases(name)
+                .iter()
+                .find_map(|alt| self.syscall_nr_raw(alt))
+        })
+    }
+
+    fn syscall_nr_raw(self, name: &str) -> Option<u32> {
         fn id<T: FromStr>(name: &str, f: impl Fn(T) -> i32) -> Option<u32> {
             T::from_str(name)
                 .ok()
@@ -275,6 +288,20 @@ impl Arch {
             Self::Mips64 | Self::Mipsel64 => id(name, |s: syscalls::mips64::Sysno| s.id()),
             Self::S390 | Self::Mips64n32 | Self::Mipsel64n32 => None,
         }
+    }
+}
+
+/// Alternate spellings for the same kernel syscall slot.
+///
+/// OCI / libseccomp use a single canonical name across architectures; the
+/// `syscalls` crate follows each arch's UAPI table names. Without this bridge,
+/// an allow rule for `newfstatat` is skipped on aarch64 (crate name `fstatat`)
+/// and guest `stat`/`ls` hit the profile default `ENOSYS`.
+fn syscall_name_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "newfstatat" => &["fstatat"],
+        "fstatat" => &["newfstatat"],
+        _ => &[],
     }
 }
 
@@ -831,5 +858,30 @@ mod tests {
         assert!(syscall_name_known("mount"));
         assert!(syscall_name_known("arm_fadvise64_64") || syscall_name_known("breakpoint"));
         assert!(!syscall_name_known("not_a_syscall"));
+    }
+
+    #[test]
+    fn newfstatat_resolves_on_aarch64_like_libseccomp() {
+        // libseccomp: seccomp_syscall_resolve_name_arch(AARCH64, "newfstatat") == 79
+        assert_eq!(Arch::Aarch64.syscall_nr("newfstatat"), Some(79));
+        assert_eq!(Arch::Aarch64.syscall_nr("fstatat"), Some(79));
+        // riscv64 / x86_64 already use the libseccomp spelling in `syscalls`.
+        assert_eq!(Arch::Riscv64.syscall_nr("newfstatat"), Some(79));
+        assert_eq!(Arch::X86_64.syscall_nr("newfstatat"), Some(262));
+    }
+
+    #[test]
+    fn aarch64_allow_newfstatat_is_not_default_errno() {
+        let rules = vec![Rule {
+            syscall: SyscallRef::Name("newfstatat".into()),
+            conditions: vec![],
+            action: FilterAction::Allow,
+        }];
+        let bpf =
+            compile_filter(&rules, FilterAction::Errno(38), &[Arch::Aarch64, Arch::Arm]).unwrap();
+        let audit = Arch::Aarch64.audit();
+        assert_eq!(run(&bpf, audit, 79, [0; 6]), ALLOW);
+        // Unrelated syscall still hits the profile default.
+        assert_eq!(run(&bpf, audit, 9999, [0; 6]), 0x0005_0000 | 38);
     }
 }

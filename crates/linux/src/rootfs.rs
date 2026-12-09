@@ -630,18 +630,44 @@ fn ensure_dest_in_root(
 /// Host path of an fd opened inside `rootfs`, re-rooted on `rootfs` so later
 /// path-based mount calls hit the same in-root object (C `real_target` =
 /// `/proc/self/fd/N`). Fails when the object is not below the rootfs.
+///
+/// When `/proc` is absent (OCI configs that omit a proc mount), fall back to
+/// the in-root relative path that was already opened with `RESOLVE_IN_ROOT` —
+/// that open is the security boundary; readlink is only for symlink re-rooting.
 fn in_root_target(rootfs: &Path, fd: &OwnedFd, dest: &str) -> Result<PathBuf, RootfsError> {
     let outside = || {
         RootfsError::Message(format!(
             "mount destination `/{dest}` resolves outside the rootfs"
         ))
     };
-    let real = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|e| {
-        RootfsError::Message(format!(
-            "readlink mount destination `/{dest}`: {}",
-            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
-        ))
-    })?;
+    let proc_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let real = match fs::read_link(&proc_path) {
+        Ok(p) => p,
+        Err(e)
+            if e.raw_os_error() == Some(libcrun_sys::rustix::io::Errno::NOENT.raw_os_error())
+                || e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            // No `/proc` (or the fd link vanished). `dest` is the relative path
+            // opened under `rootfs` via safe create/open — join it back.
+            let rel = dest.trim_start_matches('/');
+            if rel.is_empty() {
+                return Ok(rootfs.to_path_buf());
+            }
+            if Path::new(rel)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(outside());
+            }
+            return Ok(rootfs.join(rel));
+        }
+        Err(e) => {
+            return Err(RootfsError::Message(format!(
+                "readlink mount destination `/{dest}`: {}",
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            )));
+        }
+    };
     let canonical_root = fs::canonicalize(rootfs).map_err(|e| {
         RootfsError::Message(format!(
             "realpath `{}`: {}",
@@ -994,34 +1020,138 @@ fn try_fsopen_move(
     Ok(false)
 }
 
-/// C `setup_mount_namespace` bind hole-fill: detached `get_bind_mount` while the
-/// host tree is reachable (safe before OPEN_TREE `setns`). Soft-fail per mount.
+/// Soft-fail `open_tree` of one host bind (C `setup_mount_namespace` bind arm).
 #[cfg(target_os = "linux")]
-pub fn premount_bind_fds(rootfs: &Path, mounts: &[Mount], preopened: &mut [Option<OwnedFd>]) {
+fn try_premount_bind_fd(rootfs: &Path, m: &Mount) -> Option<OwnedFd> {
     use crate::mount_flags::is_bind_mount;
 
+    let (is_bind, recursive_bind, nofollow) = is_bind_mount(m.options.as_deref());
+    let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+    let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
+    if !bind {
+        return None;
+    }
+    if opts.extra.contains(ExtraMountFlags::COPY_SYMLINK) {
+        return None;
+    }
+    let source = m.source.as_deref().unwrap_or("");
+    if source.is_empty() || crate::mount::path_under_rootfs(rootfs, source) {
+        return None;
+    }
+    let recursive = recursive_bind || opts.flags & ms::REC != 0;
+    let wants_peer = opts.propagation & (ms::SHARED | ms::SLAVE | ms::UNBINDABLE) != 0;
+    let prop = if wants_peer { 0 } else { ms::PRIVATE };
+    crate::mount::get_bind_mount(None, source, recursive, false, nofollow, prop).ok()
+}
+
+/// Soft-fail `fsopen` of one non-bind mount (C `open_mount_of_type`).
+///
+/// Skips cgroup (deferred until `enter_cgroup_ns`) and overlay (must stage
+/// after `unshare(NEWNS)`). When `allow_overlay` is set (post-unshare fill),
+/// overlay is attempted.
+#[cfg(target_os = "linux")]
+fn try_premount_fs_fd(
+    rootfs: &Path,
+    m: &Mount,
+    mount_label: Option<&str>,
+    context_type: Option<&str>,
+    allow_overlay: bool,
+) -> Option<OwnedFd> {
+    use crate::lsm::{MountLabelHow, get_mount_label_how, is_selinux_enabled};
+    use crate::mount_flags::is_bind_mount;
+
+    let (is_bind, _, _) = is_bind_mount(m.options.as_deref());
+    let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
+    let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
+    if bind {
+        return None;
+    }
+    if is_cgroup_mount(m) {
+        return None;
+    }
+    let mut fstype = m.r#type.as_deref().unwrap_or("").to_string();
+    if fstype.is_empty() {
+        return None;
+    }
+    if fstype == "overlay" && !allow_overlay {
+        return None;
+    }
+    if fstype == "cgroup" && Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        fstype = "cgroup2".into();
+    }
+    let source = m.source.as_deref().unwrap_or("");
+    let src = if source.is_empty() {
+        None
+    } else {
+        Some(source)
+    };
+    let label = mount_label.filter(|s| !s.is_empty());
+    let (ctx_key, ctx_val) = if label.is_some()
+        && is_selinux_enabled()
+        && get_mount_label_how(&fstype) == MountLabelHow::Mount
+    {
+        (Some(context_type.unwrap_or("context")), label)
+    } else {
+        (None, None)
+    };
+    let fd = match libcrun_sys::fsopen_mount_with_data(&fstype, src, ctx_key, ctx_val, &opts.data) {
+        Ok(fd) => fd,
+        Err(_) if ctx_key.is_some() => {
+            libcrun_sys::fsopen_mount_with_data(&fstype, src, None, None, &opts.data).ok()?
+        }
+        Err(_) => return None,
+    };
+    if mount_inherits_mountpoint_mode(m) {
+        inherit_tmpfs_mountpoint_mode(rootfs, m, &fd);
+    }
+    Some(fd)
+}
+
+/// C `setup_mount_namespace` premount loop: bind/`open_mount_of_type` in **config
+/// order** so detached mount IDs stay ordered (OCI `mounts.t` "found in order").
+///
+/// Batching binds before tmpfs assigns bind IDs first and breaks that order.
+#[cfg(target_os = "linux")]
+pub fn premount_setup_mount_fds(
+    rootfs: &Path,
+    mounts: &[Mount],
+    preopened: &mut [Option<OwnedFd>],
+    mount_label: Option<&str>,
+    context_type: Option<&str>,
+) {
     for (i, m) in mounts.iter().enumerate() {
         if i >= preopened.len() || preopened[i].is_some() {
             continue;
         }
-        let (is_bind, recursive_bind, nofollow) = is_bind_mount(m.options.as_deref());
-        let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
-        let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
-        if !bind {
+        if let Some(fd) = try_premount_bind_fd(rootfs, m) {
+            preopened[i] = Some(fd);
             continue;
         }
-        if opts.extra.contains(ExtraMountFlags::COPY_SYMLINK) {
+        if let Some(fd) = try_premount_fs_fd(rootfs, m, mount_label, context_type, false) {
+            preopened[i] = Some(fd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn premount_setup_mount_fds(
+    _rootfs: &Path,
+    _mounts: &[Mount],
+    _preopened: &mut [Option<OwnedFd>],
+    _mount_label: Option<&str>,
+    _context_type: Option<&str>,
+) {
+}
+
+/// C `setup_mount_namespace` bind hole-fill: detached `get_bind_mount` while the
+/// host tree is reachable (safe before OPEN_TREE `setns`). Soft-fail per mount.
+#[cfg(target_os = "linux")]
+pub fn premount_bind_fds(rootfs: &Path, mounts: &[Mount], preopened: &mut [Option<OwnedFd>]) {
+    for (i, m) in mounts.iter().enumerate() {
+        if i >= preopened.len() || preopened[i].is_some() {
             continue;
         }
-        let source = m.source.as_deref().unwrap_or("");
-        if source.is_empty() || crate::mount::path_under_rootfs(rootfs, source) {
-            continue;
-        }
-        let recursive = recursive_bind || opts.flags & ms::REC != 0;
-        let wants_peer = opts.propagation & (ms::SHARED | ms::SLAVE | ms::UNBINDABLE) != 0;
-        let prop = if wants_peer { 0 } else { ms::PRIVATE };
-        if let Ok(fd) = crate::mount::get_bind_mount(None, source, recursive, false, nofollow, prop)
-        {
+        if let Some(fd) = try_premount_bind_fd(rootfs, m) {
             preopened[i] = Some(fd);
         }
     }
@@ -1030,33 +1160,24 @@ pub fn premount_bind_fds(rootfs: &Path, mounts: &[Mount], preopened: &mut [Optio
 #[cfg(not(target_os = "linux"))]
 pub fn premount_bind_fds(_rootfs: &Path, _mounts: &[Mount], _preopened: &mut [Option<OwnedFd>]) {}
 
-/// C premount loop: fill remaining holes for overlay (`fsopen`) and binds.
+/// C premount loop (post-unshare): fill remaining holes for binds and overlay
+/// in config order.
 #[cfg(target_os = "linux")]
 pub fn premount_fill_fds(rootfs: &Path, mounts: &[Mount], preopened: &mut [Option<OwnedFd>]) {
-    premount_bind_fds(rootfs, mounts, preopened);
     for (i, m) in mounts.iter().enumerate() {
         if i >= preopened.len() || preopened[i].is_some() {
             continue;
         }
-        let (is_bind, _, _) = is_bind_mount(m.options.as_deref());
-        let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
-        let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
-        if bind {
+        if let Some(fd) = try_premount_bind_fd(rootfs, m) {
+            preopened[i] = Some(fd);
             continue;
         }
+        // Overlay only here — other fs types were attempted pre-unshare.
         let fstype = m.r#type.as_deref().unwrap_or("");
-        // Only premount types that embed host paths in fs options (overlay).
-        // tmpfs/devpts need destination-mode inheritance at apply time.
         if fstype != "overlay" {
             continue;
         }
-        let source = m.source.as_deref().unwrap_or("");
-        let src = if source.is_empty() {
-            None
-        } else {
-            Some(source)
-        };
-        if let Ok(fd) = libcrun_sys::fsopen_mount_with_data(fstype, src, None, None, &opts.data) {
+        if let Some(fd) = try_premount_fs_fd(rootfs, m, None, None, true) {
             preopened[i] = Some(fd);
         }
     }
@@ -1092,7 +1213,6 @@ pub fn premount_proc_fds(mounts: &[Mount], preopened: &mut [Option<OwnedFd>]) {
 
 #[cfg(not(target_os = "linux"))]
 pub fn premount_proc_fds(_mounts: &[Mount], _preopened: &mut [Option<OwnedFd>]) {}
-
 /// C `mount_inherits_mountpoint_mode` — tmpfs without an explicit `mode=`.
 pub fn mount_inherits_mountpoint_mode(m: &Mount) -> bool {
     if m.r#type.as_deref() != Some("tmpfs") {
@@ -1152,6 +1272,9 @@ fn inherit_tmpfs_mountpoint_mode(_rootfs: &Path, _m: &Mount, _mnt_fd: &OwnedFd) 
 /// C `setup_mount_namespace` non-bind hole-fill: `open_mount_of_type` + optional
 /// tmpfs mode inheritance. Soft-fail per mount (safe before OPEN_TREE `setns`).
 /// Skip overlay staging here — that must stay after `unshare(NEWNS)`.
+///
+/// Prefer [`premount_setup_mount_fds`] when filling binds and fs together so
+/// mount IDs follow config order.
 #[cfg(target_os = "linux")]
 pub fn premount_fs_fds(
     rootfs: &Path,
@@ -1160,66 +1283,13 @@ pub fn premount_fs_fds(
     mount_label: Option<&str>,
     context_type: Option<&str>,
 ) {
-    use crate::lsm::{MountLabelHow, get_mount_label_how, is_selinux_enabled};
-    use crate::mount_flags::is_bind_mount;
-
     for (i, m) in mounts.iter().enumerate() {
         if i >= preopened.len() || preopened[i].is_some() {
             continue;
         }
-        let (is_bind, _, _) = is_bind_mount(m.options.as_deref());
-        let opts = parse_mount_options(m.options.as_deref().unwrap_or(&[]));
-        let bind = is_bind || opts.flags & ms::BIND != 0 || m.r#type.as_deref() == Some("bind");
-        if bind {
-            continue;
+        if let Some(fd) = try_premount_fs_fd(rootfs, m, mount_label, context_type, false) {
+            preopened[i] = Some(fd);
         }
-        // Keep cgroup holes empty so `defer_cgroup` still waits for
-        // `enter_cgroup_ns` (a preopened fd would force early apply).
-        if is_cgroup_mount(m) {
-            continue;
-        }
-        let mut fstype = m.r#type.as_deref().unwrap_or("").to_string();
-        if fstype.is_empty() {
-            continue;
-        }
-        // Overlay lower/upper paths need post-unshare staging — soft-skip.
-        if fstype == "overlay" {
-            continue;
-        }
-        if fstype == "cgroup" && Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
-            fstype = "cgroup2".into();
-        }
-        let source = m.source.as_deref().unwrap_or("");
-        let src = if source.is_empty() {
-            None
-        } else {
-            Some(source)
-        };
-        let label = mount_label.filter(|s| !s.is_empty());
-        let (ctx_key, ctx_val) = if label.is_some()
-            && is_selinux_enabled()
-            && get_mount_label_how(&fstype) == MountLabelHow::Mount
-        {
-            (Some(context_type.unwrap_or("context")), label)
-        } else {
-            (None, None)
-        };
-        let fd =
-            match libcrun_sys::fsopen_mount_with_data(&fstype, src, ctx_key, ctx_val, &opts.data) {
-                Ok(fd) => fd,
-                Err(_) if ctx_key.is_some() => {
-                    match libcrun_sys::fsopen_mount_with_data(&fstype, src, None, None, &opts.data)
-                    {
-                        Ok(fd) => fd,
-                        Err(_) => continue,
-                    }
-                }
-                Err(_) => continue,
-            };
-        if mount_inherits_mountpoint_mode(m) {
-            inherit_tmpfs_mountpoint_mode(rootfs, m, &fd);
-        }
-        preopened[i] = Some(fd);
     }
 }
 

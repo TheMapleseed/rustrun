@@ -152,7 +152,7 @@ pub fn setup_environment(
 }
 
 /// Options for [`exec_process_with_options`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ExecProcessOptions {
     /// Groups/uid/caps/`noNewPrivileges` already applied (C create path does
     /// this before the exec fifo wait so a paused init shows the final caps).
@@ -160,6 +160,10 @@ pub struct ExecProcessOptions {
     /// Use C `container_init` execve error text (`exec container process…`)
     /// instead of the exec-entrypoint `exec \`path\`` form.
     pub create_exec_error: bool,
+    /// Absolute path resolved before seccomp (C `exec_path`). When set, skip
+    /// re-running [`crun_utils::find_executable`] under the filter — podman's
+    /// default seccomp returns `ENOSYS` for some lookup syscalls after load.
+    pub resolved_exec_path: Option<String>,
 }
 
 /// `execve` the OCI process. Only returns if exec fails.
@@ -216,8 +220,9 @@ pub fn exec_process_with_options(
     };
 
     // C `setup_executable_path`: early lookup; soft-fail non-ENOENT for post-setuid retry.
-    let mut exec_path_early: Option<String> = None;
-    if !opts.security_already_applied {
+    // Prefer a path already resolved before seccomp (create/exec entry points).
+    let mut exec_path_early: Option<String> = opts.resolved_exec_path.clone();
+    if exec_path_early.is_none() && !opts.security_already_applied {
         let path_env = process
             .env
             .as_ref()
