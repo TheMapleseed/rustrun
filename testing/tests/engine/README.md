@@ -7,8 +7,8 @@ Curated Podman/Docker-shaped shell scripts that exercise the **default**
 Run via:
 
 ```bash
-./tests/run-rust-engine-smoke-docker.sh
-./tests/engine/run-corpus-docker.sh
+./testing/tests/run-rust-engine-smoke-docker.sh
+./testing/tests/engine/run-corpus-docker.sh
 ```
 
 Scripts assume Linux + root (or pasta for rootless bridge) and network access

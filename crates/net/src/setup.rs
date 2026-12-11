@@ -270,12 +270,25 @@ impl NetworkEngine {
     pub fn teardown(&self, container_id: &str) -> Result<(), NetError> {
         check_container_id(container_id)?;
         unpublish_ports(container_id);
+        // Free `-P` host-port reservations so the next publish-all can reuse them.
+        // Finish the rest of teardown even if release fails, then surface it —
+        // a silent miss permanently DoS's that host port in the alloc table.
+        let release_err =
+            crate::portalloc::release_ports_for_container(&self.store_root, container_id);
         ip_ignore_failure(&format!("link delete {}", host_veth_name(container_id)));
         let name = netns_name(container_id);
         ip_ignore_failure(&format!("netns delete {name}"));
         // Only a record; see create_netns.
         let _ = fs::remove_file(self.netns_dir().join(&name));
-        self.ipam()?.release(container_id)
+        let ipam_err = self.ipam()?.release(container_id);
+        match (release_err, ipam_err) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(e), Ok(())) => Err(e),
+            (Ok(()), Err(e)) => Err(e),
+            (Err(e), Err(ipam)) => Err(NetError::Msg(format!(
+                "{e}; also failed to release IPAM lease: {ipam}"
+            ))),
+        }
     }
 }
 

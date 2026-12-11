@@ -128,9 +128,8 @@ fn strip_comment(line: &str) -> &str {
 
 fn parse_quoted_or_ident(s: &str) -> Option<String> {
     let s = s.trim();
-    if let Some(rest) = s.strip_prefix('"') {
-        let end = rest.find('"')?;
-        return Some(rest[..end].to_string());
+    if s.starts_with('"') {
+        return parse_kdl_quoted(s).map(|(v, _)| v);
     }
     let ident: String = s
         .chars()
@@ -148,30 +147,78 @@ fn split_kw(line: &str) -> (&str, &str) {
 
 fn unquote(s: &str) -> String {
     let s = s.trim().trim_end_matches('{').trim();
-    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        inner.to_string()
+    if s.starts_with('"') {
+        parse_kdl_quoted(s)
+            .map(|(v, _)| v)
+            .unwrap_or_else(|| s.to_string())
     } else {
         s.to_string()
     }
 }
 
-fn split_args(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_q = false;
-    for c in s.chars() {
-        match c {
-            '"' => in_q = !in_q,
-            ch if ch.is_whitespace() && !in_q => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
+/// Parse a leading KDL `"…"` string with backslash escapes; returns the
+/// decoded value and the number of bytes consumed (including quotes).
+fn parse_kdl_quoted(s: &str) -> Option<(String, usize)> {
+    let mut chars = s.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    while let Some((i, c)) = chars.next() {
+        if escaped {
+            match c {
+                '\\' | '"' => out.push(c),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    // `\u{hhhh}` — consume until `}`.
+                    if chars.next()?.1 != '{' {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    loop {
+                        let (_, hc) = chars.next()?;
+                        if hc == '}' {
+                            break;
+                        }
+                        hex.push(hc);
+                    }
+                    let cp = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(cp)?);
                 }
+                _ => out.push(c),
             }
-            ch => cur.push(ch),
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '"' => return Some((out, i + c.len_utf8())),
+            other => out.push(other),
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    None
+}
+
+fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        if rest.starts_with('"') {
+            let Some((v, n)) = parse_kdl_quoted(rest) else {
+                break;
+            };
+            out.push(v);
+            rest = rest[n..].trim_start();
+            continue;
+        }
+        let end = rest
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push(rest[..end].to_string());
+        rest = rest[end..].trim_start();
     }
     out
 }
@@ -222,7 +269,7 @@ pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
         if name.is_empty() {
             return;
         }
-        out.push_str(&format!("service \"{name}\" {{\n"));
+        out.push_str(&format!("service \"{}\" {{\n", kdl_escape(name)));
         for line in body {
             out.push_str(line);
             out.push('\n');
@@ -270,7 +317,10 @@ pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
 
         if indent >= 4 {
             if let Some(rest) = t.strip_prefix("image:") {
-                body.push(format!("  image \"{}\"", unquote_yaml(rest.trim())));
+                body.push(format!(
+                    "  image \"{}\"",
+                    kdl_escape(&unquote_yaml(rest.trim()))
+                ));
             } else if let Some(rest) = t.strip_prefix("command:") {
                 let cmd = unquote_yaml(rest.trim());
                 if cmd.starts_with('[') {
@@ -278,14 +328,17 @@ pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
                     let inner = cmd.trim_matches(|c| c == '[' || c == ']');
                     let args: Vec<String> = inner
                         .split(',')
-                        .map(|s| format!("\"{}\"", unquote_yaml(s.trim())))
+                        .map(|s| format!("\"{}\"", kdl_escape(&unquote_yaml(s.trim()))))
                         .collect();
                     body.push(format!("  command {}", args.join(" ")));
                 } else {
-                    body.push(format!("  command \"{cmd}\""));
+                    body.push(format!("  command \"{}\"", kdl_escape(&cmd)));
                 }
             } else if let Some(rest) = t.strip_prefix("network_mode:") {
-                body.push(format!("  network \"{}\"", unquote_yaml(rest.trim())));
+                body.push(format!(
+                    "  network \"{}\"",
+                    kdl_escape(&unquote_yaml(rest.trim()))
+                ));
             } else if t.starts_with("- ") && body.last().is_some_and(|l| l.contains("port ")) {
                 // continuation handled below via ports: list
             } else if t == "ports:" || t == "volumes:" || t == "environment:" || t == "depends_on:"
@@ -299,35 +352,38 @@ pub fn yaml_to_kdl(yaml: &str) -> Result<String, EngineError> {
                         if last.contains("# ports:") {
                             body.pop();
                         }
-                        body.push(format!("  port \"{item}\""));
+                        body.push(format!("  port \"{}\"", kdl_escape(&item)));
                     } else if last.contains("# volumes:")
                         || last.trim_start().starts_with("volume ")
                     {
                         if last.contains("# volumes:") {
                             body.pop();
                         }
-                        body.push(format!("  volume \"{item}\""));
+                        body.push(format!("  volume \"{}\"", kdl_escape(&item)));
                     } else if last.contains("# depends_on:")
                         || last.trim_start().starts_with("depends_on ")
                     {
                         if last.contains("# depends_on:") {
                             body.pop();
                         }
-                        body.push(format!("  depends_on \"{item}\""));
+                        body.push(format!("  depends_on \"{}\"", kdl_escape(&item)));
                     } else if last.contains("# environment:")
                         || last.trim_start().starts_with("env ")
                     {
                         if last.contains("# environment:") {
                             body.pop();
                         }
-                        body.push(format!("  env \"{item}\""));
+                        body.push(format!("  env \"{}\"", kdl_escape(&item)));
                     }
                 }
             } else if let Some((k, v)) = t.split_once(':')
                 && body.last().is_some_and(|l| l.contains("# environment:"))
             {
                 body.pop();
-                body.push(format!("  env \"{}={}\"", k.trim(), unquote_yaml(v.trim())));
+                body.push(format!(
+                    "  env \"{}\"",
+                    kdl_escape(&format!("{}={}", k.trim(), unquote_yaml(v.trim())))
+                ));
             }
         }
     }
@@ -349,6 +405,29 @@ fn unquote_yaml(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Escape a value for inclusion inside a KDL `"…"` string (S-A4).
+///
+/// Without this, YAML values containing `"`, `\`, or newlines can close the
+/// string early and inject extra KDL nodes into the generated compose doc.
+fn kdl_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -390,5 +469,40 @@ services:
         assert!(k.contains("port \"8080:80\""));
         let f = parse_kdl(&k).unwrap();
         assert_eq!(f.services.len(), 1);
+    }
+
+    #[test]
+    fn yaml_to_kdl_escapes_quotes_in_values() {
+        // Without escaping, `image: 'alpine" } service "evil" { image "x'`
+        // would close the KDL string and inject a second service node.
+        let y = r#"
+services:
+  web:
+    image: 'alpine" } service "evil" { image "x'
+    environment:
+      - 'FOO=bar" } env "INJECTED=1'
+"#;
+        let k = yaml_to_kdl(y).unwrap();
+        assert!(
+            k.contains("alpine\\\" } service \\\"evil\\\" { image \\\"x"),
+            "image value must be escaped: {k}"
+        );
+        assert!(
+            !k.contains("\nservice \"evil\""),
+            "must not inject a sibling service node: {k}"
+        );
+        let f = parse_kdl(&k).unwrap();
+        assert_eq!(f.services.len(), 1);
+        assert_eq!(f.services[0].name, "web");
+        assert_eq!(
+            f.services[0].image.as_deref(),
+            Some(r#"alpine" } service "evil" { image "x"#)
+        );
+    }
+
+    #[test]
+    fn kdl_escape_round_trips_controls() {
+        assert_eq!(kdl_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(kdl_escape("a\nb"), r#"a\nb"#);
     }
 }

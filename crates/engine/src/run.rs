@@ -107,7 +107,7 @@ pub fn prepare_run(
     use crate::volumes::{VolumeMount, VolumeStore, apply_volume_mounts};
     use rustrun_net::{
         NetworkEngine, NetworkMode, PortPublish, allocate_host_port, apply_network_to_config,
-        parse_expose_key,
+        parse_expose_key, release_ports_for_container,
     };
 
     if let Some(name) = &opts.name {
@@ -157,6 +157,18 @@ pub fn prepare_run(
     }
 
     let mode = NetworkMode::parse(&network)?;
+
+    // Parse volumes/mounts before `-P` allocation so a bad `-v`/`--mount`
+    // cannot leave host-port reservations behind with no teardown path.
+    let vol_store = VolumeStore::open(store.root())?;
+    let mut mounts = Vec::new();
+    for v in &opts.volumes {
+        mounts.push(VolumeMount::parse(v, &vol_store)?);
+    }
+    for m in &opts.mounts {
+        mounts.push(VolumeMount::parse_mount(m, &vol_store)?);
+    }
+
     let mut ports = Vec::new();
     let mut publish_specs = opts.publish.clone();
     for p in &opts.publish {
@@ -165,7 +177,17 @@ pub fn prepare_run(
     if opts.publish_all {
         for key in image_exposed_ports(store, image)? {
             let (cport, proto) = parse_expose_key(&key)?;
-            let mapped = allocate_host_port(store.root(), cport, proto)?;
+            let mapped = match allocate_host_port(store.root(), &id, cport, proto) {
+                Ok(mapped) => mapped,
+                Err(e) => {
+                    return Err(match release_ports_for_container(store.root(), &id) {
+                        Ok(()) => e.into(),
+                        Err(re) => EngineError::Msg(format!(
+                            "{e}; also failed to release ports: {re}"
+                        )),
+                    });
+                }
+            };
             publish_specs.push(format!(
                 "{}:{}/{}",
                 mapped.host_port,
@@ -180,18 +202,21 @@ pub fn prepare_run(
         }
     }
 
-    let vol_store = VolumeStore::open(store.root())?;
-    let mut mounts = Vec::new();
-    for v in &opts.volumes {
-        mounts.push(VolumeMount::parse(v, &vol_store)?);
-    }
-    for m in &opts.mounts {
-        mounts.push(VolumeMount::parse_mount(m, &vol_store)?);
-    }
-
     let net_engine = NetworkEngine::open(store.root())?;
     let rootfs = bundle.path.join("rootfs");
-    let net = net_engine.setup(&id, mode, &rootfs, &ports, progress)?;
+    let net = match net_engine.setup(&id, mode, &rootfs, &ports, progress) {
+        Ok(net) => net,
+        Err(e) => {
+            // setup() already teardowns on its own failure; also drop any
+            // `-P` reservations that predate netns creation.
+            return Err(match release_ports_for_container(store.root(), &id) {
+                Ok(()) => e.into(),
+                Err(re) => EngineError::Msg(format!(
+                    "{e}; also failed to release ports: {re}"
+                )),
+            });
+        }
+    };
 
     let finish = || -> Result<PathBuf, EngineError> {
         let cfg_path = bundle.path.join("config.json");
@@ -211,10 +236,11 @@ pub fn prepare_run(
     let log_path = match finish() {
         Ok(log_path) => log_path,
         Err(e) => {
-            // The error that stopped the run is the one to report.
-            let _ = net_engine.teardown(&id);
             let _ = fs::remove_dir_all(&bundle.path);
-            return Err(e);
+            return Err(match net_engine.teardown(&id) {
+                Ok(()) => e,
+                Err(re) => EngineError::Msg(format!("{e}; also failed to teardown network: {re}")),
+            });
         }
     };
 
@@ -244,9 +270,11 @@ pub fn prepare_run(
         restart_count: 0,
     };
     if let Err(e) = cstore.save(&rec) {
-        let _ = net_engine.teardown(&id);
         let _ = fs::remove_dir_all(&bundle.path);
-        return Err(e);
+        return Err(match net_engine.teardown(&id) {
+            Ok(()) => e,
+            Err(re) => EngineError::Msg(format!("{e}; also failed to teardown network: {re}")),
+        });
     }
 
     Ok(PreparedRun {

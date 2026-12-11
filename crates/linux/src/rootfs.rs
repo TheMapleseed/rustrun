@@ -1069,6 +1069,13 @@ fn try_premount_fs_fd(
     if is_cgroup_mount(m) {
         return None;
     }
+    // `tmpcopyup` must open the destination before covering it with tmpfs, then
+    // copy into the new mount (`do_mount` / `finish_tmpcopyup`). A detached
+    // fsopen premount skips that path and leaves an empty tmpfs (podman
+    // `--mount type=tmpfs,…,tmpcopyup`).
+    if opts.extra.contains(ExtraMountFlags::TMPCOPYUP) {
+        return None;
+    }
     let mut fstype = m.r#type.as_deref().unwrap_or("").to_string();
     if fstype.is_empty() {
         return None;

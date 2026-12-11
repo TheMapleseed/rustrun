@@ -194,10 +194,15 @@ fn build_runtime_config(
     }
     let (uid, gid) = parse_user(body.and_then(|b| b.user.as_deref()));
 
+    // Image Labels are metadata. Never promote runtime-control annotation
+    // keys (S-A1): an image must not set `run.oci.*`, CRIU config, wasm
+    // handler selection, or CRI sandbox type via Labels alone.
     let mut annotations = serde_json::Map::new();
     if let Some(labels) = body.and_then(|b| b.labels.as_ref()) {
         for (k, v) in labels {
-            annotations.insert(k.clone(), json!(v));
+            if label_safe_for_runtime_annotation(k) {
+                annotations.insert(k.clone(), json!(v));
+            }
         }
     }
 
@@ -257,4 +262,88 @@ fn parse_user(user: Option<&str>) -> (u32, u32) {
     let uid = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let gid = parts.next().and_then(|s| s.parse().ok()).unwrap_or(uid);
     (uid, gid)
+}
+
+/// Labels that would become OCI annotations and change runtime behaviour.
+///
+/// Prefixes match `libcrun` `UNSAFE_ANNOTATION_PREFIXES` / features JSON
+/// `potentiallyUnsafeConfigAnnotations` (plus a broader wasm-image prefix so
+/// any `module.wasm.image/…` label is kept out of the runtime config).
+fn label_safe_for_runtime_annotation(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "run.oci.",
+        "org.criu.",
+        "krun.",
+        "module.wasm.image/",
+        "io.kubernetes.cri.",
+    ];
+    !BLOCKED_PREFIXES.iter().any(|p| k.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_runtime_control_labels() {
+        assert!(!label_safe_for_runtime_annotation(
+            "run.oci.hooks.stdout"
+        ));
+        assert!(!label_safe_for_runtime_annotation(
+            "run.oci.keep_original_groups"
+        ));
+        assert!(!label_safe_for_runtime_annotation("run.oci.handler"));
+        assert!(!label_safe_for_runtime_annotation("run.oci.seccomp.plugins"));
+        assert!(!label_safe_for_runtime_annotation("org.criu.config"));
+        assert!(!label_safe_for_runtime_annotation(
+            "module.wasm.image/variant"
+        ));
+        assert!(!label_safe_for_runtime_annotation(
+            "io.kubernetes.cri.container-type"
+        ));
+        assert!(!label_safe_for_runtime_annotation("krun.use_passt"));
+        assert!(!label_safe_for_runtime_annotation("krun.nested_virt"));
+        assert!(!label_safe_for_runtime_annotation("krun.tap_name"));
+        // Case-insensitive: image authors can vary label case.
+        assert!(!label_safe_for_runtime_annotation("Run.OCI.Handler"));
+        assert!(!label_safe_for_runtime_annotation("Krun.Cpus"));
+    }
+
+    #[test]
+    fn allows_ordinary_labels() {
+        assert!(label_safe_for_runtime_annotation("maintainer"));
+        assert!(label_safe_for_runtime_annotation("org.opencontainers.image.title"));
+        assert!(label_safe_for_runtime_annotation("com.example.app"));
+    }
+
+    #[test]
+    fn build_runtime_config_drops_unsafe_labels() {
+        let image = ImageConfig {
+            architecture: None,
+            config: Some(ConfigBody {
+                user: None,
+                env: None,
+                entrypoint: None,
+                cmd: Some(vec!["/bin/true".into()]),
+                working_dir: None,
+                labels: Some(
+                    [
+                        ("maintainer".into(), "ok".into()),
+                        ("run.oci.handler".into(), "wasm".into()),
+                        ("org.criu.config".into(), "/tmp/evil".into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                exposed_ports: None,
+            }),
+            rootfs: None,
+        };
+        let cfg = build_runtime_config(&image, None).unwrap();
+        let ann = cfg["annotations"].as_object().unwrap();
+        assert_eq!(ann.get("maintainer").and_then(|v| v.as_str()), Some("ok"));
+        assert!(!ann.contains_key("run.oci.handler"));
+        assert!(!ann.contains_key("org.criu.config"));
+    }
 }

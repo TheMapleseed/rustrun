@@ -24,6 +24,9 @@ struct TokenResponse {
 
 /// Parameters of a `WWW-Authenticate: Bearer k="v",…` challenge, keys
 /// lowercased.
+///
+/// Commas inside quoted values (e.g. `scope="repository:ns/name:pull,push"`)
+/// are not treated as separators.
 pub(crate) fn parse_www_authenticate(header: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let header = header.trim();
@@ -31,7 +34,30 @@ pub(crate) fn parse_www_authenticate(header: &str) -> HashMap<String, String> {
         .strip_prefix("Bearer ")
         .or_else(|| header.strip_prefix("bearer "))
         .unwrap_or(header);
-    for part in rest.split(',') {
+
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut parts: Vec<String> = Vec::new();
+    for c in rest.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(c);
+            }
+            ',' if !in_quotes => {
+                let part = std::mem::take(&mut cur);
+                if !part.trim().is_empty() {
+                    parts.push(part);
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+
+    for part in parts {
         let part = part.trim();
         if let Some((k, v)) = part.split_once('=') {
             let v = v.trim().trim_matches('"');
@@ -163,18 +189,15 @@ pub(crate) fn validate_outbound_url(
         return Ok(());
     }
 
-    // Resolve twice and require a stable answer so a flapping resolver cannot
-    // pass a public A record here and dial a blocked address a moment later.
-    // Dial still re-filters blocked addresses via [`SafeOutboundResolver`].
+    // Resolve twice and reject if *either* answer includes a blocked address
+    // (DNS-rebinding probe that sometimes returns a private IP). The two sets
+    // need not be identical — CDN hosts rotate among public A/AAAA records
+    // (Docker Hub → CloudFront). Dial still re-filters via
+    // [`SafeOutboundResolver`].
     let first = resolve_host_addrs(dest_host)?;
     let second = resolve_host_addrs(dest_host)?;
-    if first != second {
-        return Err(RegistryError::Msg(format!(
-            "outbound host `{dest_host}` resolved inconsistently"
-        )));
-    }
-    for ip in first {
-        if let Some(reason) = blocked_address_reason(ip) {
+    for ip in first.iter().chain(second.iter()) {
+        if let Some(reason) = blocked_address_reason(*ip) {
             return Err(RegistryError::Msg(format!(
                 "outbound host `{dest_host}` resolves to a {reason} address"
             )));
@@ -865,6 +888,21 @@ mod tests {
         assert_eq!(
             map.get("realm").map(String::as_str),
             Some("https://auth.example/token")
+        );
+    }
+
+    #[test]
+    fn parse_www_authenticate_keeps_commas_inside_quoted_scope() {
+        let map = parse_www_authenticate(
+            r#"Bearer realm="https://auth.example/token",service="registry.example",scope="repository:lib/alpine:pull,push""#,
+        );
+        assert_eq!(
+            map.get("scope").map(String::as_str),
+            Some("repository:lib/alpine:pull,push")
+        );
+        assert_eq!(
+            map.get("service").map(String::as_str),
+            Some("registry.example")
         );
     }
 }

@@ -104,6 +104,7 @@ pub fn kill_container(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn normalize_signal(signal: &str) -> &str {
     let s = signal.strip_prefix("SIG").unwrap_or(signal);
     if s.chars().all(|c| c.is_ascii_digit()) {
@@ -112,7 +113,9 @@ fn normalize_signal(signal: &str) -> &str {
     s
 }
 
+/// Host-check stub: lifecycle kill needs the OCI runtime (Linux).
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub fn kill_container(
     _ctx: &(),
     _store_root: &Path,
@@ -155,7 +158,9 @@ pub fn exec_container(
         .map_err(|e| EngineError::Runtime(e.to_string()))
 }
 
+/// Host-check stub: lifecycle exec needs the OCI runtime (Linux).
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub fn exec_container(
     _ctx: &(),
     _store_root: &Path,
@@ -165,7 +170,9 @@ pub fn exec_container(
     Err(EngineError::Msg("exec is Linux-only".into()))
 }
 
+/// Host-check stub: lifecycle stop needs the OCI runtime (Linux).
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub fn stop_container(
     _ctx: &(),
     _store_root: &Path,
@@ -202,7 +209,9 @@ pub fn remove_container(
     network
 }
 
+/// Host-check stub: force-delete path is Linux-only; still drops store state.
 #[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
 pub fn remove_container(
     _ctx: &(),
     store_root: &Path,
@@ -371,6 +380,9 @@ fn schedule_restart(store_root: &Path, rec: &mut ContainerRecord) -> Result<(), 
         "--network".into(),
         rec.network.clone(),
     ];
+    // Replay concrete `-p` mappings only. `rec.publish` already includes any
+    // host ports expanded from a prior `-P`; also passing `-P` would allocate
+    // a second set and DNAT-publish duplicates.
     for p in &rec.publish {
         args.push("-p".into());
         args.push(p.clone());
@@ -400,9 +412,6 @@ fn schedule_restart(store_root: &Path, rec: &mut ContainerRecord) -> Result<(), 
     {
         args.push("--entrypoint".into());
         args.push(first.clone());
-    }
-    if rec.publish_all {
-        args.push("-P".into());
     }
     // Remove old record first so --name can reuse.
     let _ = cstore.remove(&rec.id);

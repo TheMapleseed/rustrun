@@ -126,12 +126,37 @@ fn split_registry_repo(name: &str) -> Result<(String, String), ReferenceError> {
     }
     match name.split_once('/') {
         Some((host, repository)) if looks_like_host(host) => {
+            validate_repository_path(repository)?;
             Ok((normalize_registry(host), repository.to_string()))
         }
-        Some(_) => Ok(("docker.io".into(), name.to_string())),
+        Some(_) => {
+            validate_repository_path(name)?;
+            Ok(("docker.io".into(), name.to_string()))
+        }
         None if looks_like_host(name) => Err(ReferenceError::Invalid(name.to_string())),
-        None => Ok(("docker.io".into(), format!("library/{name}"))),
+        None => {
+            validate_repository_path(name)?;
+            Ok(("docker.io".into(), format!("library/{name}")))
+        }
     }
+}
+
+/// Reject path traversal and other characters that must never reach a
+/// registry URL path (`/v2/<name>/…`).
+fn validate_repository_path(repository: &str) -> Result<(), ReferenceError> {
+    for component in repository.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains('\\')
+            || !component
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        {
+            return Err(ReferenceError::Invalid(repository.to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// A name component is a registry host when it has a `.` or a `:` port, or
@@ -191,7 +216,17 @@ mod tests {
             (r.registry.as_str(), r.repository.as_str()),
             ("docker.io", "foo/bar")
         );
-        for bad in ["localhost", "ghcr.io", "foo//bar", "/foo", "foo/"] {
+        for bad in [
+            "localhost",
+            "ghcr.io",
+            "foo//bar",
+            "/foo",
+            "foo/",
+            "foo/../etc",
+            "foo/./bar",
+            "foo\\bar",
+            "foo/bar baz",
+        ] {
             assert!(Reference::parse(bad).is_err(), "{bad}");
         }
     }

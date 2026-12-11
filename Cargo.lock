@@ -1248,6 +1248,7 @@ dependencies = [
 name = "rustrun-net"
 version = "0.0.0"
 dependencies = [
+ "fs2",
  "ipnet",
  "serde",
  "serde_json",

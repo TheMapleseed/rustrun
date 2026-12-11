@@ -265,8 +265,29 @@ impl RuntimeContext {
     }
 
     /// Update cgroup resources from a JSON file.
+    ///
+    /// Path `-` means stdin (C `read_all_file`; containerd/`go-runc` pass
+    /// `update --resources=-` and write the LinuxResources JSON on stdin).
     pub fn update_from_file(&self, id: &str, path: &str) -> Result<()> {
-        let content = std::fs::read_to_string(path)?;
+        let content = if path == "-" {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+                Error::Message(format!(
+                    "read resources from stdin: {}",
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?;
+            buf
+        } else {
+            std::fs::read_to_string(path).map_err(|e| {
+                Error::Message(format!(
+                    "open `{}`: {}",
+                    path,
+                    crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+                ))
+            })?
+        };
         self.update_from_json(id, &content)
     }
 

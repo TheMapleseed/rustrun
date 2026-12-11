@@ -391,6 +391,93 @@ fn absolute_bundle_path(bundle: &Path) -> PathBuf {
     }
 }
 
+/// Chown the container state directory to the host uid/gid mapped as container
+/// root so the child can create sync markers after `set_id_init`.
+///
+/// Required for both NEWUSER create and join-userns: file-based sync (unlike C's
+/// sync socket) needs directory write access as the mapped root. Skipping this
+/// for join-userns left `init-pid` unpublished; the parent dropped the mount SCM
+/// socket and the grandchild reported `recv mount fd count: unexpected EOF`.
+///
+/// Failures are fatal (same posture as notify-dir chown): a silent miss would
+/// reintroduce that EOF path. Call only while the absolute path is still
+/// visible (parent / pre-pivot); after pivot use
+/// [`chown_state_dirfd_to_mapped_root`].
+fn chown_state_dir_to_mapped_root(state_dir: &Path, uid: u32, gid: u32) -> Result<()> {
+    // Open the directory and chown via dirfd/`chownat(…, SYMLINK_NOFOLLOW)` so a
+    // planted symlink under the state dir cannot redirect ownership onto host
+    // paths (path-based `chown` follows links).
+    use libcrun_sys::rustix::fs::{AtFlags, Gid, Mode, OFlags, Uid, chownat, fchown, open};
+    let dirfd = open(
+        state_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        Error::Message(format!(
+            "open `{}` for chown: {}",
+            state_dir.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    fchown(&dirfd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(|e| {
+        Error::Message(format!(
+            "fchown `{}` to `{uid}:{gid}`: {}",
+            state_dir.display(),
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    let entries = fs::read_dir(state_dir).map_err(|e| {
+        Error::Message(format!(
+            "readdir `{}` for chown: {}",
+            state_dir.display(),
+            crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+        ))
+    })?;
+    for ent in entries {
+        let ent = ent.map_err(|e| {
+            Error::Message(format!(
+                "readdir `{}` for chown: {}",
+                state_dir.display(),
+                crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
+            ))
+        })?;
+        let name = ent.file_name();
+        chownat(
+            &dirfd,
+            name.as_os_str(),
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|e| {
+            Error::Message(format!(
+                "fchownat `{}` to `{uid}:{gid}`: {}",
+                ent.path().display(),
+                crun_utils::errno_message(e.raw_os_error())
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Like [`chown_state_dir_to_mapped_root`], but via an open directory fd so it
+/// still works after `pivot_root` when the absolute state path is gone.
+///
+/// Only the directory itself is chowned: that is enough for the child to
+/// create `create-sync`. Existing sync markers stay parent-owned; chowning
+/// them from inside a userns hits EPERM on host-root files.
+fn chown_state_dirfd_to_mapped_root(state_dir_fd: &OwnedFd, uid: u32, gid: u32) -> Result<()> {
+    use libcrun_sys::rustix::fs::{Gid, Uid, fchown};
+    fchown(state_dir_fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(|e| {
+        Error::Message(format!(
+            "fchown state dir to `{uid}:{gid}`: {}",
+            crun_utils::errno_message(e.raw_os_error())
+        ))
+    })?;
+    Ok(())
+}
+
 /// Parent sync markers (file stand-in for C sync-socket).
 ///
 /// Mode `0644`: after userns `set_id_init` the child is mapped root (not host
@@ -858,6 +945,15 @@ fn create_linux(
         .iter()
         .any(|s| s.type_name == "user" && s.path.is_some());
     let in_userns = need_userns || join_userns;
+    // Join-userns: mappings are already in the OCI config. Chown the state dir
+    // before clone so the child can publish `init-pid` / create-error after
+    // `set_id_init` (NEWUSER path chowns after writing id maps instead).
+    if join_userns
+        && let Some((uid, gid)) =
+            get_root_in_the_userns(prepared.container.spec.linux.as_ref(), 0, 0)
+    {
+        chown_state_dir_to_mapped_root(&state_dir_abs, uid, gid)?;
+    }
     let created_netns = unshare_flags & clone_flags::NEWNET != 0
         || specs
             .iter()
@@ -898,8 +994,9 @@ fn create_linux(
                 crun_utils::errno_message(e.raw_os_error().unwrap_or(0))
             ))
         })?;
-        // C `do_notify_socket`: chown notify dir to mapped root under NEWUSER.
-        if need_userns
+        // C `do_notify_socket`: chown notify dir to mapped root for NEWUSER or
+        // join-userns (child is mapped root after `set_id_init` either way).
+        if in_userns
             && let Some((uid, gid)) =
                 get_root_in_the_userns(prepared.container.spec.linux.as_ref(), 0, 0)
         {
@@ -1321,13 +1418,7 @@ fn create_linux(
                         .or(Some(prepared.container.host_gid))
                         .or(host_uid);
                     if let (Some(u), Some(g)) = (host_uid, host_gid) {
-                        use std::os::unix::fs::chown;
-                        let _ = chown(&state_dir_abs, Some(u), Some(g));
-                        if let Ok(entries) = fs::read_dir(&state_dir_abs) {
-                            for ent in entries.flatten() {
-                                let _ = chown(ent.path(), Some(u), Some(g));
-                            }
-                        }
+                        chown_state_dir_to_mapped_root(&state_dir_abs, u, g)?;
                     }
                     fs::write(&sync_maps, b"ok")?;
                     let _ = fs::remove_file(&sync_userns);
@@ -1371,14 +1462,16 @@ fn create_linux(
                             libcrun_sys::rustix::process::WaitOptions::NOHANG,
                         ) {
                             Ok(Some(_)) => {
-                                if let Some(delayed) = poll_pidns_marker(100) {
+                                // Intermediate `_exit` can race the init-pid
+                                // rename; allow longer than a single sched slice.
+                                if let Some(delayed) = poll_pidns_marker(500) {
                                     break delayed;
                                 }
                                 return Err(create_init_failed(&state_dir_abs));
                             }
                             Ok(None) => {}
                             Err(e) if e == libcrun_sys::rustix::io::Errno::CHILD => {
-                                if let Some(delayed) = poll_pidns_marker(100) {
+                                if let Some(delayed) = poll_pidns_marker(500) {
                                     break delayed;
                                 }
                             }
@@ -2288,14 +2381,27 @@ fn create_linux(
                     })? {
                         ForkResult::Parent(init) => {
                             let init_i = i64::from(init.as_raw_nonzero().get());
-                            // Absolute path first (host parent polls `state_dir_abs`);
-                            // dirfd write may fail after join-pidns on some hosts.
-                            let _ = write_file_atomic(
-                                &state_dir_abs.join("init-pid"),
-                                format!("{init_i}").as_bytes(),
-                            );
-                            let _ = write_state("init-pid", format!("{init_i}").as_bytes());
+                            let pid_bytes = format!("{init_i}").into_bytes();
+                            // Host parent polls `state_dir_abs/init-pid`. Prefer
+                            // dirfd (works after NEWNS); fall back to the absolute
+                            // path. Must not `_exit(0)` without a durable publish —
+                            // otherwise the parent aborts create, drops the mount
+                            // SCM socket, and the grandchild reports
+                            // `recv mount fd count: unexpected EOF` (podman
+                            // `--userns=auto`).
+                            let published = write_state("init-pid", &pid_bytes)
+                                .or_else(|_| {
+                                    write_file_atomic(&state_dir_abs.join("init-pid"), &pid_bytes)
+                                })
+                                .is_ok();
                             let _ = libcrun_sys::rustix::fs::fsync(&state_dir_fd);
+                            if !published {
+                                let _ = write_state(
+                                    "create-error",
+                                    b"failed to publish init-pid after early pidns fork",
+                                );
+                                libcrun_sys::exit_immediately(1);
+                            }
                             // C `_safe_exit` — must not run atexit/Drop after fork.
                             libcrun_sys::exit_immediately(0);
                         }
@@ -3220,15 +3326,16 @@ fn create_linux(
                     chdir_done
                 };
 
-                // C post–mount sync / pre–sync-4: publish create-ready so the
-                // parent can run prestart/createRuntime while this process still
-                // applies LSM/seccomp/caps (b53). Must run before setuid — the
-                // host-owned state dir is not writable after security drop.
-                write_state("create-sync", b"ok")?;
-
                 // C `container_init_setup` order after mounts: LSM → CLOEXEC →
                 // reopen_dev_null → chown → env → … → umask → apply_security.
                 // Scheduler / io_priority were set by the parent (b38).
+                //
+                // C sync 4 (create-ready) is sent only *after* container_init_setup
+                // returns — including the hard chdir retry. Publishing create-sync
+                // earlier let the parent finish create while init still failed on
+                // cwd, so podman saw attach-socket ENOENT (→ 127) instead of
+                // `chdir to …`. Write create-sync via the inherited state dirfd
+                // after hard chdir (fd remains usable post-setuid).
                 crun_linux::apply_process_lsm(&process, false)
                     .map_err(|e| Error::Message(e.to_string()))?;
                 // C soft-reports CLOEXEC failure via `libcrun_error_report_and_release`.
@@ -3307,12 +3414,13 @@ fn create_linux(
                         _ => Ok(None),
                     }
                 };
-                // Pre-open exec.fifo while still privileged (create-sync was
-                // already published). After `apply_process_security` the
-                // container uid cannot open the host-owned state dir. Open
-                // RDWR so the open does not block on `start`, and so a later
-                // read waits for a writer (Linux returns EOF on an
-                // O_RDONLY|O_NONBLOCK fifo that never had a writer).
+                // Pre-open exec.fifo while still privileged. After
+                // `apply_process_security` the container uid cannot open the
+                // host-owned state dir. Open RDWR so the open does not block
+                // on `start`, and so a later read waits for a writer (Linux
+                // returns EOF on an O_RDONLY|O_NONBLOCK fifo that never had a
+                // writer). Do not publish create-sync yet — C sync 4 is after
+                // hard chdir (below).
                 let fifo_rd = openat(
                     &state_dir_fd,
                     "exec.fifo",
@@ -3337,6 +3445,20 @@ fn create_linux(
                         .map_err(|e| Error::Message(e.to_string()))?;
                     if let Some(fd) = seccomp_receiver.take() {
                         std::mem::forget(fd);
+                    }
+                }
+
+                // File-based create-sync (stand-in for C's sync socket) must
+                // still be writable after setuid. After pivot the absolute
+                // state path is gone — fchown the inherited dirfd to the
+                // *namespace-local* process uid/gid (never host ids: we may
+                // already be inside the userns, where fchown interprets the
+                // arguments in that namespace).
+                {
+                    let euid = libcrun_sys::rustix::process::geteuid().as_raw();
+                    let egid = libcrun_sys::rustix::process::getegid().as_raw();
+                    if uid != euid || gid != egid {
+                        chown_state_dirfd_to_mapped_root(&state_dir_fd, uid, gid)?;
                     }
                 }
 
@@ -3389,6 +3511,12 @@ fn create_linux(
                     env.push(kv);
                     process.env = Some(env);
                 }
+
+                // C sync 4: create-ready only after container_init_setup succeeds
+                // (hard chdir + post-setuid find_executable included). Parent
+                // polls this file; use the inherited dirfd so setuid does not
+                // block the publish.
+                write_state("create-sync", b"ok")?;
 
                 // Built before blocking on the fifo so the time between
                 // `start` waking us and the final exec stays as short as
