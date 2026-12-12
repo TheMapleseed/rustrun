@@ -15,6 +15,7 @@ rustrun
      <a href="https://github.com/TheMapleseed/rustrun/actions/workflows/test.yaml"><img src="https://github.com/TheMapleseed/rustrun/actions/workflows/test.yaml/badge.svg" alt="test workflow status"></a>
      <a href="https://github.com/TheMapleseed/rustrun/actions/workflows/rust.yml"><img src="https://github.com/TheMapleseed/rustrun/actions/workflows/rust.yml/badge.svg" alt="rust workflow status"></a>
      <a href="https://github.com/TheMapleseed/rustrun/actions/workflows/release.yaml"><img src="https://github.com/TheMapleseed/rustrun/actions/workflows/release.yaml/badge.svg" alt="artifact and release workflow status"></a>
+     <a href="https://github.com/TheMapleseed/rustrun/actions/workflows/codeql-analysis.yml"><img src="https://github.com/TheMapleseed/rustrun/actions/workflows/codeql-analysis.yml/badge.svg" alt="CodeQL analysis status"></a>
      <a href="https://github.com/TheMapleseed/rustrun/releases"><img src="https://img.shields.io/github/v/release/TheMapleseed/rustrun?label=release" alt="latest release"></a>
      <a href="https://github.com/TheMapleseed/rustrun/pkgs/container/rustrun"><img src="https://img.shields.io/badge/ghcr.io-themapleseed%2Frustrun-2188ff?logo=docker&logoColor=white" alt="container image on GHCR"></a>
    </p>
@@ -181,10 +182,18 @@ How to read that table honestly:
   after every change. The full frozen suite on the x86-64 guest reference was
   last recorded at **540 pass / 0 fail / 38 skip** (2 December 2026; see
   ``testing/RUST_CONVERSION_TODO.md`` CP.6). An earlier nested OrbStack run
-  (453/1/86) was superseded by that guest close-out. Engine harnesses
-  (OCI localvalidation, podman ``--smoke``) were re-verified green on
-  9 December 2026.
-* **Only x86-64 Linux has been tested.**
+  (453/1/86) was superseded by that guest close-out.
+* **Full local battery (11–12 December 2026).** Against the current tree, the
+  Docker / OrbStack harnesses were also green: frozen ``--all`` **540 / 0**,
+  OCI localvalidation **PASSED**, engine smoke **OK**, Podman smoke and
+  ``--run-suite run`` (**125 / 0**), containerd smoke and full integration
+  (**0 fails**), ``cargo`` crate tests, C UNIT_TESTS (**12 / 0**), and C/Rust
+  parity compare. Details and how to re-run each suite are in
+  `testing/TESTING.rst <testing/TESTING.rst>`_ and `Building and testing`_
+  below. GitHub Actions runs the same families of checks on every push and
+  pull request (see `GitHub Actions`_).
+* **x86-64 is the parity reference.** Local harnesses also run on aarch64
+  (for example under OrbStack on Apple Silicon).
 * **Speed and memory have not been benchmarked** for rustrun. See
   `Performance`_.
 
@@ -282,30 +291,109 @@ are ``#![forbid(unsafe_code)]``; the only ``unsafe`` lives at two edges,
 for the Python and Lua bindings). There is no foreign-function call into the
 old crun C code.
 
-With Cargo (the primary way)
+Clone, build, and smoke-test
 ----------------------------
+
+You need a Rust toolchain (`rustup <https://rustup.rs/>`_; edition **2024**),
+a C linker (``gcc`` or ``clang``), and **Linux** to run containers. On macOS,
+build locally if you like, but run the Docker harnesses below (OrbStack or
+Docker Desktop) for anything that starts a container. Step-by-step notes are
+also in `docs/getting-started.rst <docs/getting-started.rst>`_.
 
 .. code-block:: console
 
+   $ git clone https://github.com/TheMapleseed/rustrun.git
+   $ cd rustrun
    $ cargo build --release -p rustrun --features seccomp,systemd,criu
    $ ./target/release/rustrun --version
 
-Running crun's test suites against it
--------------------------------------
+   $ cargo fmt --all -- --check
+   $ cargo clippy --workspace --all-targets -- -D warnings
+   $ cargo test --workspace
 
-The suites are crun's own and are not modified; you only point them at the
-binary:
+   # Quick frozen-suite smoke (works from macOS via Docker / OrbStack)
+   $ ./testing/tests/run-rust-tests-docker.sh --smoke
+
+The default build includes the optional **engine** (``pull`` / ``run`` /
+``compose``, and so on). For an OCI-runtime-only binary:
 
 .. code-block:: console
 
-   $ ./testing/tests/run-rust-tests-docker.sh --smoke   # Linux / Docker harness
+   $ cargo build --release -p rustrun --no-default-features --features seccomp,systemd,criu
+
+Running the full local battery
+------------------------------
+
+The suites are crun's own (and the ecosystem harnesses) and are not rewritten
+for rustrun; you point them at the Rust binary. Prefer the Docker wrappers
+from a host that may not be Linux:
+
+.. code-block:: console
+
+   $ ./testing/tests/run-rust-tests-docker.sh --all          # frozen OCI Python suite
+   $ ./testing/tests/run-rust-oci-validation-docker.sh      # OCI runtime-tools localvalidation
+   $ ./testing/tests/run-rust-engine-smoke-docker.sh        # engine pull / run / compose
+   $ ./testing/tests/run-rust-podman-docker.sh --smoke       # Podman e2e smoke
+   $ ./testing/tests/run-rust-podman-docker.sh --run-suite run
+   $ ./testing/tests/run-rust-containerd-docker.sh --smoke   # containerd integration smoke
+   $ ./testing/tests/run-rust-containerd-docker.sh           # full containerd integration
+   $ ./testing/tests/run-rust-parity-compare-docker.sh       # C vs Rust parity spots
+
+On Linux as root (or with user namespaces), you can also drive the frozen
+suite without Docker:
+
+.. code-block:: console
+
+   $ ./testing/tests/run-rust-tests.sh --all
    $ OCI_RUNTIME=$PWD/target/debug/rustrun python3 testing/tests/test_commands.py
 
-The frozen C unit-test sources live under ``testing/tests/libcrun/``. They are test
-fixtures, not part of the product.
+The frozen C unit-test sources live under ``testing/tests/libcrun/``. They are
+test fixtures, not part of the product binary. Every suite, what it covers,
+how CI runs it, and how to reproduce each job locally is in
+`testing/TESTING.rst <testing/TESTING.rst>`_.
 
-Every test suite in the repository, what it covers, how CI runs it and how to
-run it locally, is listed in `testing/TESTING.rst <testing/TESTING.rst>`_.
+GitHub Actions
+--------------
+
+Every push to ``main``, every tag, and every pull request runs the workflows
+under ``.github/workflows/``. Status badges are at the top of this page;
+live runs are at
+`github.com/TheMapleseed/rustrun/actions <https://github.com/TheMapleseed/rustrun/actions>`_.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 72
+
+   * - Workflow
+     - What it does
+   * - `rust.yml <https://github.com/TheMapleseed/rustrun/actions/workflows/rust.yml>`_
+     - ``cargo fmt``, ``clippy -D warnings``, ``cargo test --workspace``,
+       forbid ``unsafe`` outside ``libcrun-sys`` / ``libcrun-capi``, build
+       ``libcrun-capi`` and check exported symbols, and matrix builds of the
+       ``rustrun`` binary across feature sets.
+   * - `test.yaml <https://github.com/TheMapleseed/rustrun/actions/workflows/test.yaml>`_
+     - Cross builds, Automake ``check`` variants, Podman, containerd, OCI
+       validation, bindings, checkpoint/restore, fuzzing, Wasm/krun builds,
+       runc-integration, and related jobs via ``testing/tests/ci.sh``.
+   * - `release.yaml <https://github.com/TheMapleseed/rustrun/actions/workflows/release.yaml>`_
+     - Static musl binaries per architecture, source dist, GHCR image publish,
+       and signed build-provenance attestations on tags.
+   * - `codeql-analysis.yml <https://github.com/TheMapleseed/rustrun/actions/workflows/codeql-analysis.yml>`_
+     - CodeQL security analysis.
+   * - `actionlint.yml <https://github.com/TheMapleseed/rustrun/actions/workflows/actionlint.yml>`_
+     - Lints the workflow YAML itself.
+
+To reproduce a ``test.yaml`` job locally (same entry point CI uses):
+
+.. code-block:: console
+
+   $ ./testing/tests/ci.sh check          # example job name
+   $ ./testing/tests/ci.sh podman
+   $ ./testing/tests/ci.sh containerd
+   $ ./testing/tests/ci.sh oci-validation
+
+Job names and what each installs are listed under **Continuous integration**
+in `testing/TESTING.rst <testing/TESTING.rst>`_.
 
 With the Automake wrapper
 -------------------------

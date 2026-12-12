@@ -119,8 +119,12 @@ works from macOS:
 
    $ ./testing/tests/run-rust-tests-docker.sh --smoke
 
-The full list of suites, and how to run each one, is in
-`TESTING.rst <../testing/TESTING.rst>`_.
+The full local battery (frozen suite, OCI validation, engine smoke, Podman,
+containerd, parity) and how GitHub Actions maps onto those harnesses are in
+`README.rst <../README.rst>`_ under **Building and testing**. Every suite, and
+how to reproduce each CI job with ``testing/tests/ci.sh``, is in
+`TESTING.rst <../testing/TESTING.rst>`_. Live workflow status is at
+`github.com/TheMapleseed/rustrun/actions <https://github.com/TheMapleseed/rustrun/actions>`_.
 
 
 7. After you update
